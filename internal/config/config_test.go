@@ -1,0 +1,446 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDefault(t *testing.T) {
+	cfg := Default()
+
+	if cfg.Email != "" {
+		t.Errorf("Email = %q, want empty", cfg.Email)
+	}
+	if cfg.IMAPHost != "imap.gmail.com" {
+		t.Errorf("IMAPHost = %q, want imap.gmail.com", cfg.IMAPHost)
+	}
+	if cfg.DaysBack != 7 {
+		t.Errorf("DaysBack = %d, want 7", cfg.DaysBack)
+	}
+	if cfg.MaxEmails != 10 {
+		t.Errorf("MaxEmails = %d, want 10", cfg.MaxEmails)
+	}
+	if cfg.BodyChars != 1400 {
+		t.Errorf("BodyChars = %d, want 1400", cfg.BodyChars)
+	}
+	if cfg.MinIntervalMinutes != 240 {
+		t.Errorf("MinIntervalMinutes = %d, want 240", cfg.MinIntervalMinutes)
+	}
+	if cfg.DailyEmailLimit != 120 {
+		t.Errorf("DailyEmailLimit = %d, want 120", cfg.DailyEmailLimit)
+	}
+	if !cfg.OpenBrowser {
+		t.Error("OpenBrowser = false, want true")
+	}
+	if cfg.OpenOnNewMail {
+		t.Error("OpenOnNewMail = true, want false")
+	}
+	if cfg.LLM.Model != defaultModel {
+		t.Errorf("LLM.Model = %q, want %q", cfg.LLM.Model, defaultModel)
+	}
+	if cfg.LLM.MaxTokens != 12000 {
+		t.Errorf("LLM.MaxTokens = %d, want 12000", cfg.LLM.MaxTokens)
+	}
+	if cfg.LLM.BaseURL == "" {
+		t.Error("LLM.BaseURL is empty")
+	}
+	if cfg.LLM.APIKeyFile != "" || cfg.PasswordFile != "" {
+		t.Error("default config must not embed personal file paths")
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Error("Default().Validate() = nil, want an error because email is empty")
+	}
+}
+
+func TestLoadMissingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+
+	cfg, err := Load(path)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Load() error = %v, want os.ErrNotExist", err)
+	}
+	if cfg != Default() {
+		t.Fatalf("Load() = %+v, want Default()", cfg)
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Load created %q; stat error = %v", path, statErr)
+	}
+}
+
+func TestLoadFillsDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	writeFile(t, path, `{"email": "user@example.com", "days_back": 3}`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Email != "user@example.com" {
+		t.Errorf("Email = %q", cfg.Email)
+	}
+	if cfg.DaysBack != 3 {
+		t.Errorf("DaysBack = %d, want 3", cfg.DaysBack)
+	}
+	if cfg.MaxEmails != 10 {
+		t.Errorf("MaxEmails = %d, want default 10", cfg.MaxEmails)
+	}
+	if cfg.LLM.Model != defaultModel {
+		t.Errorf("LLM.Model = %q, want default %q", cfg.LLM.Model, defaultModel)
+	}
+}
+
+func TestLoadPythonConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	writeFile(t, path, `{
+  "email": "user@example.com",
+  "imap_host": "imap.example.com",
+  "password_file": "C:\\keys\\password",
+  "days_back": 14,
+  "cutoff_date": "2026-01-02",
+  "max_emails": 25,
+  "body_chars": 900,
+  "min_interval_minutes": 60,
+  "daily_email_limit": 50,
+  "open_browser": false,
+  "open_on_new_mail": true,
+  "llm": {
+    "base_url": "https://api.example.com/v1",
+    "api_key_env": "TEST_API_KEY",
+    "api_key_file": "C:\\keys\\api",
+    "model": "test-model",
+    "max_tokens": 4096
+  },
+  "telegram": {
+    "bot_token_env": "TEST_BOT_TOKEN",
+    "chat_id": "42"
+  }
+}`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Email != "user@example.com" {
+		t.Errorf("Email = %q", cfg.Email)
+	}
+	if cfg.IMAPHost != "imap.example.com" {
+		t.Errorf("IMAPHost = %q", cfg.IMAPHost)
+	}
+	if cfg.PasswordFile != `C:\keys\password` {
+		t.Errorf("PasswordFile = %q", cfg.PasswordFile)
+	}
+	if cfg.DaysBack != 14 || cfg.MaxEmails != 25 || cfg.BodyChars != 900 {
+		t.Errorf("numeric fields = %d/%d/%d", cfg.DaysBack, cfg.MaxEmails, cfg.BodyChars)
+	}
+	if cfg.CutoffDate != "2026-01-02" {
+		t.Errorf("CutoffDate = %q", cfg.CutoffDate)
+	}
+	if cfg.MinIntervalMinutes != 60 || cfg.DailyEmailLimit != 50 {
+		t.Errorf("intervals = %d/%d", cfg.MinIntervalMinutes, cfg.DailyEmailLimit)
+	}
+	if cfg.OpenBrowser || !cfg.OpenOnNewMail {
+		t.Errorf("browser flags = %t/%t", cfg.OpenBrowser, cfg.OpenOnNewMail)
+	}
+	if cfg.LLM.BaseURL != "https://api.example.com/v1" ||
+		cfg.LLM.APIKeyEnv != "TEST_API_KEY" ||
+		cfg.LLM.APIKeyFile != `C:\keys\api` ||
+		cfg.LLM.Model != "test-model" ||
+		cfg.LLM.MaxTokens != 4096 {
+		t.Errorf("LLM = %+v", cfg.LLM)
+	}
+	if cfg.Telegram.BotTokenEnv != "TEST_BOT_TOKEN" || cfg.Telegram.ChatID != "42" {
+		t.Errorf("Telegram = %+v", cfg.Telegram)
+	}
+}
+
+func TestLoadBrokenJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	writeFile(t, path, `{"email": `)
+
+	cfg, err := Load(path)
+	if err == nil {
+		t.Fatal("Load() error = nil, want a parse error")
+	}
+	if cfg != Default() {
+		t.Fatalf("Load() = %+v, want Default() on parse error", cfg)
+	}
+}
+
+func TestLoadErrors(t *testing.T) {
+	if _, err := Load("   "); err == nil {
+		t.Error("Load(empty path) error = nil")
+	}
+
+	dir := t.TempDir()
+	if _, err := Load(dir); err == nil {
+		t.Error("Load(directory) error = nil")
+	}
+}
+
+func TestSaveLoadRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nested", "config.json")
+
+	cfg := Default()
+	cfg.Email = "user@example.com"
+	cfg.DaysBack = 30
+	cfg.CutoffDate = "2026-03-04"
+	cfg.MaxEmails = 7
+	cfg.BodyChars = 800
+	cfg.OpenBrowser = false
+	cfg.OpenOnNewMail = true
+	cfg.LLM.APIKeyFile = "C:\\keys\\api"
+	cfg.LLM.Model = "custom-model"
+	cfg.Telegram.ChatID = "100"
+
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if loaded != cfg {
+		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", loaded, cfg)
+	}
+
+	leftovers, err := filepath.Glob(filepath.Join(filepath.Dir(path), "*.tmp-*"))
+	if err != nil {
+		t.Fatalf("Glob() error = %v", err)
+	}
+	if len(leftovers) != 0 {
+		t.Errorf("Save left temporary files: %v", leftovers)
+	}
+}
+
+func TestSaveOverwrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+
+	first := Default()
+	first.Email = "first@example.com"
+	second := Default()
+	second.Email = "second@example.com"
+
+	if err := Save(path, first); err != nil {
+		t.Fatalf("first Save() error = %v", err)
+	}
+	if err := Save(path, second); err != nil {
+		t.Fatalf("second Save() error = %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if loaded.Email != "second@example.com" {
+		t.Errorf("Email = %q, want the second value", loaded.Email)
+	}
+}
+
+func TestSaveErrors(t *testing.T) {
+	cfg := Default()
+	cfg.Email = "user@example.com"
+
+	if err := Save(" ", cfg); err == nil {
+		t.Error("Save(empty path) error = nil")
+	}
+
+	dir := t.TempDir()
+	if err := Save(dir, cfg); err == nil {
+		t.Error("Save(existing directory) error = nil")
+	}
+
+	blocker := filepath.Join(t.TempDir(), "blocker")
+	writeFile(t, blocker, "not a directory")
+	if err := Save(filepath.Join(blocker, "config.json"), cfg); err == nil {
+		t.Error("Save(path under a file) error = nil")
+	}
+}
+
+func TestValidate(t *testing.T) {
+	valid := func() Config {
+		cfg := Default()
+		cfg.Email = "user@example.com"
+		return cfg
+	}
+
+	tests := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{name: "valid", mutate: func(*Config) {}},
+		{
+			name:    "email required",
+			mutate:  func(c *Config) { c.Email = "  " },
+			wantErr: "email",
+		},
+		{
+			name:    "email has no at sign",
+			mutate:  func(c *Config) { c.Email = "user.example.com" },
+			wantErr: "не похож",
+		},
+		{
+			name:    "max emails low",
+			mutate:  func(c *Config) { c.MaxEmails = 0 },
+			wantErr: "max_emails",
+		},
+		{
+			name:    "max emails high",
+			mutate:  func(c *Config) { c.MaxEmails = 101 },
+			wantErr: "max_emails",
+		},
+		{
+			name:    "days back zero",
+			mutate:  func(c *Config) { c.DaysBack = 0 },
+			wantErr: "days_back",
+		},
+		{
+			name:    "body chars too small",
+			mutate:  func(c *Config) { c.BodyChars = 199 },
+			wantErr: "body_chars",
+		},
+		{
+			name:    "daily limit zero",
+			mutate:  func(c *Config) { c.DailyEmailLimit = 0 },
+			wantErr: "daily_email_limit",
+		},
+		{
+			name:    "cutoff wrong format",
+			mutate:  func(c *Config) { c.CutoffDate = "05.12.2026" },
+			wantErr: "cutoff_date",
+		},
+		{
+			name:    "cutoff impossible date",
+			mutate:  func(c *Config) { c.CutoffDate = "2026-02-30" },
+			wantErr: "cutoff_date",
+		},
+		{
+			name:    "cutoff valid leap day",
+			mutate:  func(c *Config) { c.CutoffDate = "2024-02-29" },
+			wantErr: "",
+		},
+		{
+			name:    "base url required",
+			mutate:  func(c *Config) { c.LLM.BaseURL = " " },
+			wantErr: "base_url",
+		},
+		{
+			name:    "model required",
+			mutate:  func(c *Config) { c.LLM.Model = "" },
+			wantErr: "model",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := valid()
+			tt.mutate(&cfg)
+			err := cfg.Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Validate() = nil, want an error containing %q", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("Validate() = %q, want it to contain %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestEffectiveMaxEmails(t *testing.T) {
+	tests := []struct {
+		value int
+		want  int
+	}{
+		{value: -100, want: 1},
+		{value: 0, want: 1},
+		{value: 1, want: 1},
+		{value: 10, want: 10},
+		{value: 100, want: 100},
+		{value: 101, want: 100},
+		{value: 10000, want: 100},
+	}
+	for _, tt := range tests {
+		cfg := Config{MaxEmails: tt.value}
+		if got := cfg.EffectiveMaxEmails(); got != tt.want {
+			t.Errorf("MaxEmails %d: EffectiveMaxEmails() = %d, want %d", tt.value, got, tt.want)
+		}
+	}
+}
+
+func TestCutoffTime(t *testing.T) {
+	empty := Default()
+	moment, ok, err := empty.CutoffTime()
+	if err != nil {
+		t.Fatalf("CutoffTime() error = %v", err)
+	}
+	if ok {
+		t.Error("CutoffTime() ok = true for an empty cutoff")
+	}
+	if !moment.IsZero() {
+		t.Errorf("CutoffTime() = %v, want zero time", moment)
+	}
+
+	cfg := Config{CutoffDate: " 2026-12-05 "}
+	moment, ok, err = cfg.CutoffTime()
+	if err != nil {
+		t.Fatalf("CutoffTime() error = %v", err)
+	}
+	if !ok {
+		t.Fatal("CutoffTime() ok = false, want true")
+	}
+	if want := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC); !moment.Equal(want) {
+		t.Errorf("CutoffTime() = %v, want %v", moment, want)
+	}
+	if moment.Location() != time.UTC {
+		t.Errorf("CutoffTime() location = %v, want UTC", moment.Location())
+	}
+
+	bad := Config{CutoffDate: "2026-13-01"}
+	if _, ok, err := bad.CutoffTime(); err == nil || ok {
+		t.Errorf("CutoffTime(invalid) = (ok %t, err %v), want an error", ok, err)
+	}
+}
+
+func TestSaveWritesJSONKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(path, Default()); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+	for _, key := range []string{
+		`"email"`, `"imap_host"`, `"password_file"`, `"days_back"`,
+		`"cutoff_date"`, `"max_emails"`, `"body_chars"`,
+		`"min_interval_minutes"`, `"daily_email_limit"`, `"open_browser"`,
+		`"open_on_new_mail"`, `"llm"`, `"base_url"`, `"api_key_env"`,
+		`"api_key_file"`, `"model"`, `"max_tokens"`, `"telegram"`,
+		`"bot_token_env"`, `"chat_id"`,
+	} {
+		if !strings.Contains(string(data), key) {
+			t.Errorf("config.json does not contain key %s", key)
+		}
+	}
+}
+
+// writeFile creates a file with the given content and fails the test on error.
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+}

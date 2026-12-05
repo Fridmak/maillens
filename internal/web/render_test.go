@@ -1,0 +1,497 @@
+package web
+
+import (
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Fridmak/maillens/internal/config"
+	"github.com/Fridmak/maillens/internal/domain"
+)
+
+// sampleDigest builds a digest with two cards and one history row.
+func sampleDigest() domain.Digest {
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 9, 30, 0, 0, now.Location())
+	yesterday := today.AddDate(0, 0, -1)
+	return domain.Digest{
+		Generated: today.Format(time.RFC3339),
+		Revision:  4,
+		Complete:  true,
+		Scanned:   2,
+		Target:    2,
+		Total:     2,
+		Mode:      "модель test-model · неактуально до 2026-12-01",
+		Source:    "llm",
+		Cutoff:    "2026-12-01",
+		Note:      "Показан прошлый дайджест.",
+		Items: []domain.Item{
+			{
+				Index:      1,
+				UID:        "uid-1",
+				MessageID:  "<one@example.com>",
+				Category:   domain.CategoryQuestion,
+				Importance: domain.ImportanceHigh,
+				Summary:    "Приглашение на собеседование.",
+				Action:     "Ответить в течение дня.",
+				From:       `"Иван Петров" <ivan@example.com>`,
+				Subject:    "Собеседование завтра",
+				Date:       today.Format(time.RFC3339),
+				DateShort:  "сегодня 09:30",
+				Link:       "https://mail.google.com/mail/u/0/#search/rfc822msgid:one",
+			},
+			{
+				Index:      2,
+				UID:        "uid-2",
+				Category:   domain.CategoryNewsletter,
+				Importance: domain.ImportanceMedium,
+				Summary:    "Дайджест новостей.",
+				From:       "news@example.com",
+				Subject:    "Новости недели",
+				Date:       yesterday.Format(time.RFC3339),
+				Link:       "https://mail.google.com/mail/u/0/#search/news",
+			},
+		},
+		History: []domain.HistoryEntry{
+			{
+				UID:        "uid-old",
+				Subject:    "Старое письмо",
+				Date:       yesterday.Format(time.RFC3339),
+				Importance: domain.ImportanceLow,
+				Category:   domain.CategoryNotice,
+				Summary:    "Краткое содержание.",
+				Action:     "Ничего не делать.",
+				Processed:  today.Format(time.RFC3339),
+			},
+		},
+	}
+}
+
+func TestRenderDigestContainsPageParts(t *testing.T) {
+	page := RenderDigest(sampleDigest(), nil)
+	markers := []string{
+		"<!doctype html>",
+		`<html lang="ru">`,
+		"Дайджест почты",
+		`class="topbar"`,
+		`id="noteBanner"`,
+		"Показан прошлый дайджест.",
+		`id="progressBanner"`,
+		`id="toolbar"`,
+		`id="filters"`,
+		`id="sortSelect"`,
+		`class="card high" data-uid="uid-1"`,
+		`class="card medium" data-uid="uid-2"`,
+		"Собеседование завтра",
+		"Иван Петров",
+		`Открыть в Gmail`,
+		`Прочитано`,
+		`class="card-date"`,
+		`сегодня 09:30`,
+		`id="stateEmpty"`,
+		`id="stateError"`,
+		`id="historySection"`,
+		`class="h-item"`,
+		`class="h-row low"`,
+		"Старое письмо",
+		"прочитано",
+		`id="toast"`,
+		`id="countChip"`,
+		"точка отсчёта: 2026-12-01",
+		"модель test-model",
+		`rel="icon" href="data:image/svg`,
+	}
+	for _, marker := range markers {
+		if !strings.Contains(page, marker) {
+			t.Errorf("digest page is missing marker %q", marker)
+		}
+	}
+	if !strings.Contains(page, `id="progressBanner" role="status" hidden`) {
+		t.Error("completed digest does not hide the progress banner")
+	}
+	if !strings.Contains(page, `id="stateEmpty" hidden`) {
+		t.Error("digest with cards still shows the empty state")
+	}
+	if !strings.Contains(page, "2 письма") {
+		t.Error("digest page does not contain the Russian plural count")
+	}
+}
+
+func TestRenderDigestEmbedsAssets(t *testing.T) {
+	page := RenderDigest(sampleDigest(), nil)
+	if !strings.Contains(digestCSS, ".card {") || !strings.Contains(digestCSS, "--accent") {
+		t.Fatal("embedded CSS does not look like digest.css")
+	}
+	if !strings.Contains(digestJS, "maillens.view") || !strings.Contains(digestJS, "/api/mark") {
+		t.Fatal("embedded JS does not look like digest.js")
+	}
+	if !strings.Contains(page, digestCSS) {
+		t.Error("digest page does not inline the stylesheet")
+	}
+	if !strings.Contains(page, digestJS) {
+		t.Error("digest page does not inline the script")
+	}
+	if CSS() != digestCSS {
+		t.Error("CSS() does not return the embedded stylesheet")
+	}
+	if JS() != digestJS {
+		t.Error("JS() does not return the embedded script")
+	}
+}
+
+func TestRenderDigestEmptyState(t *testing.T) {
+	digest := domain.Digest{
+		Generated: time.Now().Format(time.RFC3339),
+		Complete:  true,
+		Note:      "Новых писем нет.",
+	}
+	page := RenderDigest(digest, []domain.HistoryEntry{})
+	if !strings.Contains(page, "Новых писем нет") {
+		t.Error("empty digest page does not say that there is no mail")
+	}
+	state := tagWithID(t, page, "stateEmpty")
+	if strings.Contains(state, "hidden") {
+		t.Errorf("empty state is hidden: %s", state)
+	}
+	for _, id := range []string{"toolbar", "list"} {
+		if tag := tagWithID(t, page, id); !strings.Contains(tag, "hidden") {
+			t.Errorf("%s is visible without items: %s", id, tag)
+		}
+	}
+	if tag := tagWithID(t, page, "historySection"); !strings.Contains(tag, "hidden") {
+		t.Errorf("empty history section is visible: %s", tag)
+	}
+	if !strings.Contains(page, "Пока ничего не обработано.") {
+		t.Error("empty history placeholder is missing")
+	}
+}
+
+func TestRenderDigestEscapesUserData(t *testing.T) {
+	digest := domain.Digest{
+		Generated: time.Now().Format(time.RFC3339),
+		Complete:  true,
+		Note:      `<script>alert("note")</script>`,
+		Mode:      `<b>mode</b>`,
+		Cutoff:    `"><script>alert(3)</script>`,
+		Items: []domain.Item{
+			{
+				UID:        `uid"><script>alert("uid")</script>`,
+				Category:   domain.Category(`<script>alert("category")</script>`),
+				Importance: domain.ImportanceHigh,
+				Summary:    `<img src=x onerror=alert("summary")>`,
+				Action:     `'><script>alert("action")</script>`,
+				From:       `Evil" onmouseover="alert("from") <evil@example.com>`,
+				Subject:    `<script>alert("subject")</script>`,
+				Date:       time.Now().Format(time.RFC3339),
+				Link:       `javascript:alert("link")`,
+			},
+		},
+	}
+	page := RenderDigest(digest, []domain.HistoryEntry{{
+		Subject:    `<script>alert("history")</script>`,
+		Importance: domain.ImportanceLow,
+		Category:   domain.Category(`<b>cat</b>`),
+		Link:       `javascript:alert("history-link")`,
+		Summary:    `<svg onload=alert("history-summary")>`,
+		Processed:  time.Now().Format(time.RFC3339),
+	}})
+	rawPayloads := []string{
+		`<script>alert("subject")</script>`,
+		`<img src=x onerror=alert("summary")>`,
+		`<script>alert("action")</script>`,
+		`<script>alert("history")</script>`,
+		`<svg onload=alert("history-summary")>`,
+		`javascript:alert`,
+		`onmouseover="alert`,
+	}
+	for _, raw := range rawPayloads {
+		if strings.Contains(page, raw) {
+			t.Errorf("unescaped payload %q leaked into the page", raw)
+		}
+	}
+	escaped := []string{
+		`&lt;script&gt;alert(&#34;subject&#34;)&lt;/script&gt;`,
+		`&lt;img src=x onerror=alert(&#34;summary&#34;)&gt;`,
+		`#ZgotmplZ`,
+		`Evil&#34; onmouseover=&#34;alert(&#34;from&#34;)`,
+	}
+	for _, marker := range escaped {
+		if !strings.Contains(page, marker) {
+			t.Errorf("escaped marker %q is absent", marker)
+		}
+	}
+}
+
+func TestRenderDigestShowsProgress(t *testing.T) {
+	digest := sampleDigest()
+	digest.Complete = false
+	digest.Scanned = 3
+	digest.Target = 10
+	digest.Note = ""
+	page := RenderDigest(digest, nil)
+	banner := tagWithID(t, page, "progressBanner")
+	if strings.Contains(banner, "hidden") {
+		t.Errorf("running digest hides the progress banner: %s", banner)
+	}
+	if !strings.Contains(page, "Обработано 3 из 10 писем") {
+		t.Error("progress text is missing")
+	}
+	if !strings.Contains(page, `style="width:30%"`) {
+		t.Error("progress bar width is not 30%")
+	}
+	note := tagWithID(t, page, "noteBanner")
+	if !strings.Contains(note, "hidden") {
+		t.Errorf("empty note banner is visible: %s", note)
+	}
+}
+
+func TestRenderDigestUsesDigestHistoryWhenNil(t *testing.T) {
+	digest := sampleDigest()
+	page := RenderDigest(digest, nil)
+	if !strings.Contains(page, "Старое письмо") {
+		t.Error("nil history does not fall back to digest.History")
+	}
+}
+
+func TestRenderSettings(t *testing.T) {
+	cfg := config.Default()
+	cfg.LLM.Model = "test-model"
+	cfg.MaxEmails = 7
+	cfg.CutoffDate = "2026-12-01"
+	page := RenderSettings(cfg, `<script>alert("prompt")</script>`, `{"format": "<json>"}`)
+	markers := []string{
+		"Настройки",
+		`id="model" value="test-model"`,
+		`id="count" type="number" min="1" max="100" step="1" value="7"`,
+		`id="cutoff" type="date" value="2026-12-01"`,
+		`id="today"`,
+		`id="clear"`,
+		`id="prompt"`,
+		`id="contract"`,
+		`id="save"`,
+		`id="rebuild"`,
+		`id="status"`,
+		"Формат ответа — только чтение",
+		"Точка отсчёта: всё раньше 2026-12-01",
+		"/api/prompt",
+		"/api/refresh",
+	}
+	for _, marker := range markers {
+		if !strings.Contains(page, marker) {
+			t.Errorf("settings page is missing marker %q", marker)
+		}
+	}
+	if strings.Contains(page, `<script>alert("prompt")</script>`) {
+		t.Error("instructions are not escaped")
+	}
+	if !strings.Contains(page, `&lt;script&gt;alert(&#34;prompt&#34;)&lt;/script&gt;`) {
+		t.Error("escaped instructions are absent")
+	}
+	if !strings.Contains(page, "&lt;json&gt;") || strings.Contains(page, "<json>") {
+		t.Error("contract block is not escaped")
+	}
+}
+
+func TestRenderSettingsDefaults(t *testing.T) {
+	page := RenderSettings(config.Config{}, "", "")
+	if !strings.Contains(page, `value="deepseek-v4.1-flash"`) {
+		t.Error("empty config does not fall back to the default model")
+	}
+	if !strings.Contains(page, `value="10"`) {
+		t.Error("empty config does not fall back to the default limit")
+	}
+	if !strings.Contains(page, "Ограничения по дате нет.") {
+		t.Error("empty cutoff status is missing")
+	}
+	if !strings.Contains(page, `id="model" value="deepseek-v4.1-flash"`) {
+		t.Error("model input is not rendered")
+	}
+}
+
+func TestRenderCheck(t *testing.T) {
+	page := RenderCheck()
+	markers := []string{
+		"Проверка",
+		`id="run"`,
+		`id="run-llm"`,
+		`id="summary"`,
+		`<tbody id="results">`,
+		`/api/selfcheck`,
+		`method: 'POST'`,
+		"Проверить модель",
+		"ОШИБКА",
+	}
+	for _, marker := range markers {
+		if !strings.Contains(page, marker) {
+			t.Errorf("check page is missing marker %q", marker)
+		}
+	}
+	if !strings.Contains(page, "<table") {
+		t.Error("check page has no results table")
+	}
+}
+
+func TestFaviconSVG(t *testing.T) {
+	svg := FaviconSVG()
+	if len(svg) == 0 {
+		t.Fatal("favicon is empty")
+	}
+	text := string(svg)
+	if !strings.HasPrefix(text, "<svg") {
+		t.Errorf("favicon does not start with <svg: %q", text[:20])
+	}
+	if !strings.Contains(text, `viewBox="0 0 64 64"`) || !strings.Contains(text, "#2563eb") {
+		t.Error("favicon does not look like the MailLens icon")
+	}
+	svg[0] = 'X'
+	if FaviconSVG()[0] == 'X' {
+		t.Error("FaviconSVG does not return a copy")
+	}
+}
+
+func TestFormatHelpers(t *testing.T) {
+	now := time.Date(2026, 12, 5, 18, 0, 0, 0, time.Local)
+	today := time.Date(2026, 12, 5, 14, 32, 0, 0, time.Local)
+	if got := shortDateAt(today.Format(time.RFC3339), now); got != "сегодня 14:32" {
+		t.Errorf("shortDateAt(today) = %q", got)
+	}
+	if got := shortDateAt(today.AddDate(0, 0, -1).Format(time.RFC3339), now); got != "вчера 14:32" {
+		t.Errorf("shortDateAt(yesterday) = %q", got)
+	}
+	earlier := time.Date(2026, 11, 4, 9, 10, 0, 0, time.Local)
+	if got := shortDateAt(earlier.Format(time.RFC3339), now); got != "4 ноя" {
+		t.Errorf("shortDateAt(earlier this year) = %q", got)
+	}
+	old := time.Date(2025, 12, 4, 9, 10, 0, 0, time.Local)
+	if got := shortDateAt(old.Format(time.RFC3339), now); got != "04.12.2025" {
+		t.Errorf("shortDateAt(old) = %q", got)
+	}
+	if got := shortDateAt("not a date at all, really", now); got != "not a date at al" {
+		t.Errorf("shortDateAt(invalid) = %q", got)
+	}
+	if got := shortDateAt("", now); got != "" {
+		t.Errorf("shortDateAt(empty) = %q", got)
+	}
+	wantFull := today.Format("2 ") + monthsFull[today.Month()-1] + today.Format(" 2006, 15:04")
+	if got := fullDateTime(today.Format(time.RFC3339)); got != wantFull {
+		t.Errorf("fullDateTime(today) = %q, want %q", got, wantFull)
+	}
+	if got := fullDateTime("garbage value of some length"); got != "garbage value of" {
+		t.Errorf("fullDateTime(invalid) = %q", got)
+	}
+	if got := fullDateTime(""); got != "" {
+		t.Errorf("fullDateTime(empty) = %q", got)
+	}
+	if got := isoDate("Thu, 04 Dec 2026 09:10:00 +0300 (MSK)"); got == "" {
+		t.Error("isoDate did not parse an RFC 5322 date with a zone comment")
+	}
+	if got := isoDate("nonsense"); got != "" {
+		t.Errorf("isoDate(invalid) = %q", got)
+	}
+}
+
+func TestParseFrom(t *testing.T) {
+	cases := []struct {
+		raw   string
+		name  string
+		email string
+	}{
+		{`"Иван Петров" <ivan@example.com>`, "Иван Петров", "ivan@example.com"},
+		{`<ivan@example.com>`, "ivan", "ivan@example.com"},
+		{`ivan@example.com`, "ivan@example.com", ""},
+		{`  Просто имя  `, "Просто имя", ""},
+		{``, "", ""},
+	}
+	for _, test := range cases {
+		got := parseFrom(test.raw)
+		if got.Name != test.name || got.Email != test.email {
+			t.Errorf("parseFrom(%q) = %+v, want name %q email %q", test.raw, got, test.name, test.email)
+		}
+	}
+}
+
+func TestPluralRU(t *testing.T) {
+	cases := map[int]string{
+		0:   "писем",
+		1:   "письмо",
+		2:   "письма",
+		4:   "письма",
+		5:   "писем",
+		11:  "писем",
+		12:  "писем",
+		21:  "письмо",
+		22:  "письма",
+		25:  "писем",
+		111: "писем",
+	}
+	for count, want := range cases {
+		if got := pluralRU(count, "письмо", "письма", "писем"); got != want {
+			t.Errorf("pluralRU(%d) = %q, want %q", count, got, want)
+		}
+	}
+	if got := pluralRU(-1, "письмо", "письма", "писем"); got != "письмо" {
+		t.Errorf("pluralRU(-1) = %q", got)
+	}
+}
+
+func TestGmailLink(t *testing.T) {
+	if got := gmailLink("<one@example.com>", "ignored"); got != "https://mail.google.com/mail/u/0/#search/rfc822msgid%3A%3Cone%40example.com%3E" {
+		t.Errorf("gmailLink with Message-ID = %q", got)
+	}
+	if got := gmailLink("", "два слова"); !strings.HasSuffix(got, "%D0%B4%D0%B2%D0%B0%20%D1%81%D0%BB%D0%BE%D0%B2%D0%B0") {
+		t.Errorf("gmailLink with subject = %q", got)
+	}
+}
+
+func TestSplitMode(t *testing.T) {
+	label, cutoff := splitMode("модель X · неактуально до 2026-12-01")
+	if label != "модель X" || cutoff != "2026-12-01" {
+		t.Errorf("splitMode = %q, %q", label, cutoff)
+	}
+	label, cutoff = splitMode("локальный режим, без модели")
+	if label != "локальный режим, без модели" || cutoff != "" {
+		t.Errorf("splitMode without cutoff = %q, %q", label, cutoff)
+	}
+}
+
+func TestLevelHelpers(t *testing.T) {
+	if got := levelOf(domain.ImportanceHigh); got != levelHigh {
+		t.Errorf("levelOf(high) = %q", got)
+	}
+	if got := levelOf(domain.ImportanceMedium); got != levelMedium {
+		t.Errorf("levelOf(medium) = %q", got)
+	}
+	if got := levelOf(domain.ImportanceLow); got != levelLow {
+		t.Errorf("levelOf(low) = %q", got)
+	}
+	if got := levelOf("unknown"); got != levelLow {
+		t.Errorf("levelOf(unknown) = %q", got)
+	}
+	if got := levelLabel(levelHigh); got != "высокая" {
+		t.Errorf("levelLabel(high) = %q", got)
+	}
+	if got := levelLabel(levelMedium); got != "средняя" {
+		t.Errorf("levelLabel(medium) = %q", got)
+	}
+	if got := levelLabel("other"); got != "низкая" {
+		t.Errorf("levelLabel(other) = %q", got)
+	}
+	if got := badgeText(""); got != "низкая" {
+		t.Errorf("badgeText(empty) = %q", got)
+	}
+	if got := badgeText(domain.ImportanceHigh); got != "высокая" {
+		t.Errorf("badgeText(high) = %q", got)
+	}
+}
+
+// tagWithID returns the opening tag that carries the given id.
+func tagWithID(t *testing.T, page, id string) string {
+	t.Helper()
+	pattern := regexp.MustCompile(`<[^>]*\bid="` + regexp.QuoteMeta(id) + `"[^>]*>`)
+	match := pattern.FindString(page)
+	if match == "" {
+		t.Fatalf("page has no element with id %q", id)
+	}
+	return match
+}

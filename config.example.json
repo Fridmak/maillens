@@ -1,0 +1,24 @@
+{
+  "email": "you@gmail.com",
+  "imap_host": "imap.gmail.com",
+  "password_file": "C:\\Users\\you\\.gmail_app_password",
+  "days_back": 7,
+  "cutoff_date": "",
+  "max_emails": 10,
+  "body_chars": 1400,
+  "min_interval_minutes": 240,
+  "daily_email_limit": 120,
+  "open_browser": true,
+  "open_on_new_mail": false,
+  "llm": {
+    "base_url": "https://opencode.ai/inference/go/v1",
+    "api_key_env": "OPENCODE_API_KEY",
+    "api_key_file": "C:\\Users\\you\\.opencode-go.key",
+    "model": "deepseek-v4.1-flash",
+    "max_tokens": 12000
+  },
+  "telegram": {
+    "bot_token_env": "TELEGRAM_BOT_TOKEN",
+    "chat_id": ""
+  }
+}

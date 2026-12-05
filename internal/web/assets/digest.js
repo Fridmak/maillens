@@ -1,0 +1,435 @@
+(function () {
+  'use strict';
+
+  var MONTHS_SHORT = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+  var MONTHS_FULL = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
+  var LEVELS = { high: 'Высокая', medium: 'Средняя', low: 'Низкая' };
+  var ORDER = { high: 0, medium: 1, low: 2 };
+
+  var ICONS = {
+    gmail: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5.5" width="18" height="13" rx="3"></rect><path d="m4.5 8 7.5 5 7.5-5"></path></svg>',
+    check: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.6 4.4 4.4L19 7.4"></path></svg>',
+    chevron: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9.5 6 6 6-6"></path></svg>'
+  };
+
+  function pad2(value) { return value < 10 ? '0' + value : String(value); }
+  function startOfDay(date) { return new Date(date.getFullYear(), date.getMonth(), date.getDate()); }
+  function dayDiff(date) { return Math.round((startOfDay(new Date()) - startOfDay(date)) / 86400000); }
+  function clock(date) { return pad2(date.getHours()) + ':' + pad2(date.getMinutes()); }
+
+  function humanDate(date) {
+    var diff = dayDiff(date);
+    if (diff <= 0) return 'сегодня ' + clock(date);
+    if (diff === 1) return 'вчера ' + clock(date);
+    if (diff < 7) return date.getDate() + ' ' + MONTHS_SHORT[date.getMonth()];
+    return pad2(date.getDate()) + '.' + pad2(date.getMonth() + 1) + '.' + date.getFullYear();
+  }
+
+  function dayLabel(date) {
+    var diff = dayDiff(date);
+    if (diff <= 0) return 'сегодня';
+    if (diff === 1) return 'вчера';
+    if (diff < 7) return date.getDate() + ' ' + MONTHS_SHORT[date.getMonth()];
+    return pad2(date.getDate()) + '.' + pad2(date.getMonth() + 1) + '.' + date.getFullYear();
+  }
+
+  function fullDate(date) {
+    return date.getDate() + ' ' + MONTHS_FULL[date.getMonth()] + ' ' + date.getFullYear() + ', ' + clock(date);
+  }
+
+  function plural(count, one, few, many) {
+    var last = count % 10;
+    var lastTwo = count % 100;
+    if (last === 1 && lastTwo !== 11) return one;
+    if (last >= 2 && last <= 4 && (lastTwo < 10 || lastTwo >= 20)) return few;
+    return many;
+  }
+
+  function esc(value) {
+    return String(value === null || value === undefined ? '' : value)
+      .replace(/[&<>"']/g, function (ch) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+      });
+  }
+
+  function shorten(text, limit) {
+    return text.length > limit ? text.slice(0, limit - 1).trim() + '…' : text;
+  }
+
+  function parseFrom(raw) {
+    var match = /^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/.exec(String(raw || ''));
+    if (match) {
+      var name = match[1].trim();
+      return { name: name || match[2].split('@')[0], email: match[2].trim() };
+    }
+    return { name: String(raw || '').trim(), email: '' };
+  }
+
+  function levelOf(value) {
+    if (value === 'высокая') return 'high';
+    if (value === 'средняя') return 'medium';
+    return 'low';
+  }
+
+  function toDate(value) {
+    var date = new Date(value);
+    return isNaN(date.getTime()) ? new Date(0) : date;
+  }
+
+  function mapItem(item) {
+    return {
+      uid: String(item.uid || ''),
+      level: levelOf(item.importance),
+      category: item.category || 'другое',
+      subject: item.subject || '(без темы)',
+      from: item.from || '',
+      summary: item.summary || '',
+      action: item.action || '',
+      date: toDate(item.date),
+      link: item.link || '#'
+    };
+  }
+
+  function mapHistory(entry) {
+    return {
+      level: levelOf(entry.importance),
+      subject: entry.subject || '(без темы)',
+      category: entry.category || '',
+      summary: entry.summary || '',
+      action: entry.action || '',
+      link: entry.link || '',
+      date: toDate(entry.date),
+      processed: toDate(entry.processed)
+    };
+  }
+
+  var data = { items: [], history: [], total: 0, complete: true, scanned: 0, target: 0, note: '' };
+  var state = { filter: 'all', sort: 'important', hsort: 'important' };
+  try {
+    var saved = JSON.parse(localStorage.getItem('maillens.view') || '{}');
+    if (saved.filter) state.filter = saved.filter;
+    if (saved.sort) state.sort = saved.sort;
+    if (saved.hsort) state.hsort = saved.hsort;
+  } catch (error) { /* private mode */ }
+
+  function saveView() {
+    try { localStorage.setItem('maillens.view', JSON.stringify(state)); } catch (error) { /* ignore */ }
+  }
+
+  var list = document.getElementById('list');
+  var toolbar = document.getElementById('toolbar');
+  var listEmpty = document.getElementById('listEmpty');
+  var listEmptyText = document.getElementById('listEmptyText');
+  var resetFilter = document.getElementById('resetFilter');
+  var banner = document.getElementById('progressBanner');
+  var progressText = document.getElementById('progressText');
+  var progressBar = document.getElementById('progressBar');
+  var progressWrap = document.getElementById('progressBarWrap');
+  var stateEmpty = document.getElementById('stateEmpty');
+  var stateError = document.getElementById('stateError');
+  var historyList = document.getElementById('historyList');
+  var historySection = document.getElementById('historySection');
+  var historyCount = document.getElementById('historyCount');
+  var countChip = document.getElementById('countChip');
+  var liveStatus = document.getElementById('liveStatus');
+  var emptyText = document.getElementById('stateEmptyText');
+  var noteBanner = document.getElementById('noteBanner');
+  var noteText = document.getElementById('noteText');
+
+  function cardHtml(item) {
+    var sender = parseFrom(item.from);
+    var action = item.action
+      ? '<div class="action"><span class="action-label">Что сделать</span>' +
+        '<p class="action-text">' + esc(item.action) + '</p></div>'
+      : '';
+    var mark = item.uid
+      ? '<button class="btn btn-ghost mark" type="button" data-uid="' + esc(item.uid) + '">' +
+        ICONS.check + 'Прочитано</button>'
+      : '';
+
+    return '<details class="card ' + item.level + '" data-uid="' + esc(item.uid) + '">' +
+      '<summary>' +
+        '<span class="badge"><span class="badge-dot" aria-hidden="true"></span>' + LEVELS[item.level] + '</span>' +
+        '<span class="card-main">' +
+          '<span class="subject">' + esc(item.subject) + '</span>' +
+          '<span class="from" title="' + esc(sender.email) + '">' + esc(sender.name) + '</span>' +
+        '</span>' +
+        '<time class="card-date" datetime="' + item.date.toISOString() + '" title="' + esc(fullDate(item.date)) + '">' +
+          humanDate(item.date) +
+        '</time>' +
+        '<span class="chev" aria-hidden="true">' + ICONS.chevron + '</span>' +
+      '</summary>' +
+      '<div class="card-body">' +
+        '<p class="card-meta"><span class="cat">' + esc(item.category) + '</span>' +
+          '<span>' + esc(fullDate(item.date)) + '</span></p>' +
+        '<p class="card-summary">' + esc(item.summary) + '</p>' +
+        action +
+        '<div class="card-actions">' +
+          '<a class="btn btn-primary" href="' + esc(item.link) + '" target="_blank" rel="noopener">' +
+            ICONS.gmail + 'Открыть в Gmail</a>' +
+          mark +
+        '</div>' +
+      '</div>' +
+    '</details>';
+  }
+
+  function historyRowHtml(entry) {
+    var head = '<summary class="h-row ' + entry.level + '">' +
+      '<span class="h-dot" aria-hidden="true"></span>' +
+      '<span class="h-subject"><span class="sr-only">' + LEVELS[entry.level] + ' важность: </span>' +
+        esc(entry.subject) + '</span>' +
+      '<time class="h-date" datetime="' + entry.date.toISOString() + '">' + humanDate(entry.date) + '</time>' +
+      '<span class="chev" aria-hidden="true">' + ICONS.chevron + '</span>' +
+      '</summary>';
+    var meta = '';
+    if (entry.category) meta += '<span class="cat">' + esc(entry.category) + '</span>';
+    meta += '<span>получено ' + esc(fullDate(entry.date)) + '</span>';
+    meta += '<span>прочитано ' + esc(fullDate(entry.processed)) + '</span>';
+    var parts = '<p class="h-meta">' + meta + '</p>';
+    if (entry.summary) {
+      parts += '<p class="card-summary">' + esc(entry.summary) + '</p>';
+    } else {
+      parts += '<p class="h-note">Краткое содержание не сохранилось: ' +
+        'запись сделана до обновления.</p>';
+    }
+    if (entry.action) {
+      parts += '<div class="action"><span class="action-label">Что сделать</span>' +
+        '<p class="action-text">' + esc(entry.action) + '</p></div>';
+    }
+    var link = entry.link || ('https://mail.google.com/mail/u/0/#search/' + encodeURIComponent(entry.subject));
+    parts += '<div class="card-actions"><a class="btn btn-primary" href="' + esc(link) +
+      '" target="_blank" rel="noopener">' + ICONS.gmail + 'Открыть в Gmail</a></div>';
+    return '<li class="h-wrap"><details class="h-item">' + head +
+      '<div class="h-body">' + parts + '</div></details></li>';
+  }
+
+  function compare(mode, a, b) {
+    if (mode === 'important') return (ORDER[a.level] - ORDER[b.level]) || (b.date - a.date);
+    if (mode === 'newest') return b.date - a.date;
+    if (mode === 'oldest') return a.date - b.date;
+    if (mode === 'sender') return parseFrom(a.from).name.localeCompare(parseFrom(b.from).name, 'ru');
+    return 0;
+  }
+
+  function visibleItems() {
+    var items = data.items.slice();
+    if (state.filter !== 'all') {
+      items = items.filter(function (item) { return item.level === state.filter; });
+    }
+    items.sort(function (a, b) { return compare(state.sort, a, b); });
+    return items;
+  }
+
+  function renderFilters() {
+    var buttons = document.querySelectorAll('#filters .seg-btn');
+    for (var i = 0; i < buttons.length; i += 1) {
+      var key = buttons[i].getAttribute('data-filter');
+      var count = key === 'all'
+        ? data.items.length
+        : data.items.filter(function (item) { return item.level === key; }).length;
+      buttons[i].querySelector('.seg-count').textContent = count;
+      buttons[i].setAttribute('aria-pressed', state.filter === key ? 'true' : 'false');
+    }
+    var select = document.getElementById('sortSelect');
+    if (select) select.value = state.sort;
+  }
+
+  function renderList() {
+    var open = {};
+    var opened = list.querySelectorAll('details[open]');
+    for (var i = 0; i < opened.length; i += 1) open[opened[i].getAttribute('data-uid')] = true;
+
+    var shown = visibleItems();
+    list.innerHTML = shown.map(cardHtml).join('');
+
+    Object.keys(open).forEach(function (uid) {
+      var card = list.querySelector('details[data-uid="' + uid + '"]');
+      if (card) card.open = true;
+    });
+
+    var filteredOut = state.filter !== 'all' && shown.length === 0;
+    listEmpty.hidden = shown.length > 0 || data.items.length === 0;
+    listEmptyText.textContent = filteredOut
+      ? 'По фильтру «' + LEVELS[state.filter] + '» новых писем нет.'
+      : 'Новых писем не осталось — всё разобрано.';
+    resetFilter.hidden = !filteredOut;
+
+    if (liveStatus) {
+      liveStatus.textContent = shown.length
+        ? 'Показано ' + shown.length + ' ' + plural(shown.length, 'письмо', 'письма', 'писем')
+        : 'Список пуст';
+    }
+    return shown.length;
+  }
+
+  function renderHistory() {
+    var rows = data.history.slice();
+    rows.sort(function (a, b) {
+      if (state.hsort === 'important') return (ORDER[a.level] - ORDER[b.level]) || (b.date - a.date);
+      return b.date - a.date;
+    });
+    historyCount.textContent = rows.length;
+    historyList.innerHTML = rows.length
+      ? rows.map(historyRowHtml).join('')
+      : '<li class="h-empty">Пока ничего не обработано.</li>';
+    var buttons = document.querySelectorAll('#historySort .seg-btn');
+    for (var i = 0; i < buttons.length; i += 1) {
+      buttons[i].setAttribute(
+        'aria-pressed', buttons[i].getAttribute('data-hsort') === state.hsort ? 'true' : 'false'
+      );
+    }
+    historySection.hidden = rows.length === 0;
+  }
+
+  function renderEmptyState() {
+    var empty = data.items.length === 0;
+    stateEmpty.hidden = !empty;
+    if (empty && emptyText) {
+      emptyText.textContent = data.note || 'Новых писем нет. Показываем прошлый дайджест.';
+    }
+    toolbar.hidden = empty;
+    list.hidden = empty;
+    if (noteBanner) {
+      var text = data.note || '';
+      noteBanner.hidden = !text;
+      if (noteText) noteText.textContent = text;
+    }
+  }
+
+  function renderProgress() {
+    if (!banner) return;
+    var scanning = data.complete === false;
+    banner.hidden = !scanning;
+    if (!scanning) return;
+    var target = data.target || data.items.length;
+    var scanned = data.scanned || data.items.length;
+    progressText.textContent = 'Обработано ' + scanned + ' из ' + target + ' писем. Список обновится сам.';
+    progressWrap.setAttribute('aria-valuenow', String(scanned));
+    progressWrap.setAttribute('aria-valuemax', String(target));
+    progressBar.style.width = (target ? Math.round(scanned / target * 100) : 0) + '%';
+  }
+
+  function renderAll() {
+    renderFilters();
+    renderList();
+    renderHistory();
+    renderEmptyState();
+    renderProgress();
+    if (countChip) {
+      countChip.textContent = data.items.length + ' ' + plural(data.items.length, 'письмо', 'письма', 'писем');
+    }
+  }
+
+  function renderError() {
+    stateError.hidden = false;
+    stateEmpty.hidden = true;
+    toolbar.hidden = true;
+    list.hidden = true;
+    banner.hidden = true;
+  }
+
+  var lastKey = null;
+
+  async function refresh(forceRender) {
+    try {
+      var response = await fetch('/api/digest', { cache: 'no-store' });
+      if (!response.ok) throw new Error('status ' + response.status);
+      var payload = await response.json();
+      data = {
+        items: (payload.items || []).map(mapItem),
+        history: (payload.history || []).map(mapHistory),
+        total: payload.total || 0,
+        complete: payload.complete !== false,
+        scanned: payload.scanned || 0,
+        target: payload.target || 0,
+        note: payload.note || ''
+      };
+      var key = [payload.revision, data.items.length, data.note].join('|');
+      if (forceRender || lastKey === null || key !== lastKey) {
+        lastKey = key;
+        renderAll();
+      } else {
+        renderProgress();
+      }
+      stateError.hidden = true;
+      document.body.dataset.live = '1';
+    } catch (error) {
+      renderError();
+    }
+  }
+
+  var toastTimer = null;
+  function toast(text) {
+    var element = document.getElementById('toast');
+    if (!element) return;
+    element.textContent = text;
+    element.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { element.classList.remove('show'); }, 2600);
+  }
+
+  document.getElementById('filters').addEventListener('click', function (event) {
+    var button = event.target.closest('.seg-btn');
+    if (!button) return;
+    state.filter = button.getAttribute('data-filter');
+    saveView();
+    renderFilters();
+    renderList();
+  });
+
+  document.getElementById('sortSelect').addEventListener('change', function (event) {
+    state.sort = event.target.value;
+    saveView();
+    renderList();
+  });
+
+  document.getElementById('historySort').addEventListener('click', function (event) {
+    var button = event.target.closest('.seg-btn');
+    if (!button) return;
+    state.hsort = button.getAttribute('data-hsort');
+    saveView();
+    renderHistory();
+  });
+
+  resetFilter.addEventListener('click', function () {
+    state.filter = 'all';
+    saveView();
+    renderFilters();
+    renderList();
+  });
+
+  list.addEventListener('click', async function (event) {
+    var button = event.target.closest('.mark');
+    if (!button) return;
+    event.preventDefault();
+    var uid = button.getAttribute('data-uid');
+    var card = button.closest('details');
+    button.disabled = true;
+    if (card) card.classList.add('is-leaving');
+    try {
+      var response = await fetch('/api/mark', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: uid })
+      });
+      if (response.status === 409) {
+        toast('Идёт сбор дайджеста, попробуй через минуту.');
+        button.disabled = false;
+        if (card) card.classList.remove('is-leaving');
+        return;
+      }
+      if (!response.ok) throw new Error('status ' + response.status);
+      var item = data.items.filter(function (entry) { return entry.uid === uid; })[0];
+      if (item) toast('«' + shorten(item.subject, 40) + '» — в истории');
+      if (card) card.remove();
+      await refresh(true);
+    } catch (error) {
+      toast('Не удалось пометить письмо. Попробуй ещё раз.');
+      button.disabled = false;
+      if (card) card.classList.remove('is-leaving');
+    }
+  });
+
+  refresh(true);
+  setInterval(function () { refresh(false); }, 8000);
+})();

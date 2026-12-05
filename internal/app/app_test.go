@@ -1,0 +1,372 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Fridmak/maillens/internal/config"
+	"github.com/Fridmak/maillens/internal/digest"
+	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/httpapi"
+)
+
+type fakeMailbox struct {
+	uids     []string
+	messages map[string]domain.Message
+}
+
+func (f *fakeMailbox) SelectINBOX(context.Context) (string, error) { return "1", nil }
+func (f *fakeMailbox) SearchUnseenSince(context.Context, time.Time) ([]string, error) {
+	return f.uids, nil
+}
+func (f *fakeMailbox) Fetch(_ context.Context, uid string) (domain.Message, error) {
+	return f.messages[uid], nil
+}
+func (f *fakeMailbox) Close() error { return nil }
+
+type fakeModel struct{ err error }
+
+func (f fakeModel) Complete(context.Context, string) (digest.Completion, error) {
+	if f.err != nil {
+		return digest.Completion{}, f.err
+	}
+	return digest.Completion{Content: "ok", Tokens: 3}, nil
+}
+
+type fakeNotifier struct{ calls int }
+
+func (f *fakeNotifier) Notify(string, string, string) error {
+	f.calls++
+	return nil
+}
+
+func fakeParse(_ string, messages []domain.Message) ([]domain.Item, error) {
+	items := make([]domain.Item, 0, len(messages))
+	for index, message := range messages {
+		items = append(items, domain.Item{
+			Index: index + 1, UID: message.UID, MessageID: message.MessageID,
+			Subject: message.Subject, From: message.From, Date: message.DateRaw,
+			Importance: domain.ImportanceHigh, Category: domain.CategoryQuestion,
+			Summary: "суть", Link: message.Link,
+		})
+	}
+	return items, nil
+}
+
+func fakeLocal(messages []domain.Message) []domain.Item {
+	items, _ := fakeParse("", messages)
+	return items
+}
+
+type fixture struct {
+	app      *App
+	cfgPath  string
+	dir      string
+	now      *time.Time
+	mailbox  *fakeMailbox
+	notifier *fakeNotifier
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	passwordPath := filepath.Join(dir, "password")
+	if err := os.WriteFile(passwordPath, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(dir, "key")
+	if err := os.WriteFile(keyPath, []byte("key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Email = "user@example.com"
+	cfg.PasswordFile = passwordPath
+	cfg.LLM.APIKeyFile = keyPath
+	cfg.LLM.APIKeyEnv = "MAILDIGEST_TEST_MISSING"
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	mailbox := &fakeMailbox{
+		uids: []string{"u1"},
+		messages: map[string]domain.Message{
+			"u1": {
+				UID: "u1", MessageID: "<m1@example.com>", From: "HR <hr@example.com>",
+				Subject: "Приглашение", DateRaw: "Fri, 05 Dec 2026 10:00:00 +0500",
+				Date: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC),
+				Body: "Приглашаем вас на собеседование.", Link: "https://mail.google.com/x",
+			},
+		},
+	}
+	notifier := &fakeNotifier{}
+	now := time.Date(2026, 12, 5, 20, 0, 0, 0, time.UTC)
+	nowValue := &now
+
+	application, err := Build(cfgPath,
+		WithDialMailbox(func(context.Context) (digest.Mailbox, error) { return mailbox, nil }),
+		WithModel(fakeModel{}),
+		WithNotifier(notifier),
+		WithClock(func() time.Time { return *nowValue }),
+		WithParseItems(fakeParse),
+		WithLocalClassifier(fakeLocal),
+	)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	f := &fixture{app: application, cfgPath: cfgPath, dir: dir, now: nowValue, mailbox: mailbox, notifier: notifier}
+	t.Cleanup(func() { _ = application.Close() })
+	return f
+}
+
+func TestBuildRejectsInvalidConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := config.Default()
+	cfg.Email = ""
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Build(cfgPath); err == nil {
+		t.Fatal("expected validation error")
+	}
+}
+
+func TestRunOnceAndInterval(t *testing.T) {
+	f := newFixture(t)
+	result, err := f.app.RunOnce(context.Background(), false, false)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(result.Items) != 1 {
+		t.Fatalf("items=%d", len(result.Items))
+	}
+	if _, err := os.Stat(f.app.Paths().DigestJSON); err != nil {
+		t.Fatalf("digest: %v", err)
+	}
+	count, countErr := f.app.journal.Count(context.Background())
+	if countErr != nil || count != 1 {
+		t.Fatalf("journal: %v entries=%d", countErr, count)
+	}
+	if validity, _ := f.app.journal.UIDValidity(context.Background()); validity != "1" {
+		t.Fatalf("uidvalidity=%q", validity)
+	}
+	if _, err := f.app.RunOnce(context.Background(), false, false); !errors.Is(err, ErrTooSoon) {
+		t.Fatalf("expected ErrTooSoon, got %v", err)
+	}
+	*f.now = f.now.Add(5 * time.Hour)
+	if _, err := f.app.RunOnce(context.Background(), false, false); err != nil {
+		t.Fatalf("run after interval: %v", err)
+	}
+}
+
+func TestRunOnceBusy(t *testing.T) {
+	f := newFixture(t)
+	lock := f.app.lockPath
+	if err := os.WriteFile(lock, []byte("123"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(lock)
+	if _, err := f.app.RunOnce(context.Background(), false, true); !errors.Is(err, ErrBusy) {
+		t.Fatalf("expected ErrBusy, got %v", err)
+	}
+}
+
+func TestDigestAppliesCutoff(t *testing.T) {
+	f := newFixture(t)
+	d := domain.Digest{
+		Generated: "2026-12-05T18:00:00Z", Revision: 1, Total: 2,
+		Items: []domain.Item{
+			{Index: 1, Subject: "old", Date: "Wed, 02 Dec 2026 10:00:00 +0500"},
+			{Index: 2, Subject: "new", Date: "Fri, 05 Dec 2026 10:00:00 +0500"},
+		},
+	}
+	payload, _ := json.Marshal(d)
+	if err := os.MkdirAll(filepath.Dir(f.app.Paths().DigestJSON), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.app.Paths().DigestJSON, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := f.app.Config()
+	cfg.CutoffDate = "2026-12-05"
+	if err := f.app.SaveConfig(cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	loaded, err := f.app.Digest()
+	if err != nil {
+		t.Fatalf("digest: %v", err)
+	}
+	if loaded.Total != 1 || loaded.Items[0].Subject != "new" {
+		t.Fatalf("cutoff not applied: %+v", loaded.Items)
+	}
+	if !strings.Contains(loaded.Note, "только письма") {
+		t.Fatalf("note=%q", loaded.Note)
+	}
+
+	cfg.CutoffDate = "2027-01-01"
+	if err := f.app.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	empty, err := f.app.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.Total != 0 || !strings.Contains(empty.Note, "Писем с") {
+		t.Fatalf("empty cutoff: total=%d note=%q", empty.Total, empty.Note)
+	}
+}
+
+func TestMarkReadThroughApp(t *testing.T) {
+	f := newFixture(t)
+	d := domain.Digest{
+		Generated: "2026-12-05T18:00:00Z", Revision: 1, Total: 1,
+		Items: []domain.Item{{
+			Index: 1, UID: "42", MessageID: "<m42@x>", Subject: "Письмо",
+			Importance: domain.ImportanceHigh, Category: domain.CategoryQuestion,
+			Summary: "суть", Date: "Fri, 05 Dec 2026 10:00:00 +0500",
+		}},
+	}
+	payload, _ := json.Marshal(d)
+	if err := os.MkdirAll(filepath.Dir(f.app.Paths().DigestJSON), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.app.Paths().DigestJSON, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.app.MarkRead("42"); err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	second, err := f.app.MarkRead("42")
+	if err != nil || !second.Already {
+		t.Fatalf("second mark: %+v err=%v", second, err)
+	}
+	if _, err := f.app.MarkRead("404"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected not found, got %v", err)
+	}
+}
+
+func TestSelfcheck(t *testing.T) {
+	f := newFixture(t)
+	startup := filepath.Join(f.dir, "Startup")
+	if err := os.MkdirAll(startup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("APPDATA", f.dir)
+	if err := os.MkdirAll(filepath.Join(f.dir, "Microsoft", "Windows", "Start Menu", "Programs", "Startup"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.dir, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "MailLens.lnk"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.app.RunOnce(context.Background(), false, true); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	checks := f.app.Selfcheck(context.Background(), false)
+	if len(checks) < 9 {
+		t.Fatalf("checks=%d", len(checks))
+	}
+	found := map[string]bool{}
+	for _, check := range checks {
+		found[check.Name] = check.OK
+	}
+	for _, name := range []string{"config.json", "Пароль Gmail", "IMAP", "Ключ OpenCode Go", "Промпт", "Дайджест", "Журнал SQLite", "Запись в output"} {
+		ok, exists := found[name]
+		if !exists {
+			t.Fatalf("missing check %q", name)
+		}
+		if !ok {
+			t.Fatalf("check %q failed", name)
+		}
+	}
+}
+
+func TestImportLegacyState(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Email = "user@example.com"
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	statePayload := `{"uidvalidity":"9","seen":[{"uid":"legacy","message_id":"<legacy@x>","subject":"Из JSON","date":"Fri, 05 Dec 2026 10:00:00 +0500","importance":"высокая","category":"вопрос","processed":"2026-12-05T19:00:00Z"}]}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(statePayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	application, err := Build(cfgPath)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer application.Close()
+
+	count, err := application.journal.Count(context.Background())
+	if err != nil || count != 1 {
+		t.Fatalf("journal count=%d err=%v", count, err)
+	}
+	if validity, _ := application.journal.UIDValidity(context.Background()); validity != "9" {
+		t.Fatalf("uidvalidity=%q", validity)
+	}
+	history, err := application.journal.History(context.Background(), 5)
+	if err != nil || len(history) != 1 || history[0].Subject != "Из JSON" {
+		t.Fatalf("history=%+v err=%v", history, err)
+	}
+}
+
+func TestSaveConfigValidation(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.app.Config()
+	cfg.Email = ""
+	if err := f.app.SaveConfig(cfg); err == nil {
+		t.Fatal("expected validation error")
+	}
+}
+
+func TestRunAsyncWhileActive(t *testing.T) {
+	f := newFixture(t)
+	if err := os.WriteFile(f.app.lockPath, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(f.app.lockPath)
+	if err := f.app.RunAsync(false); !errors.Is(err, httpapi.ErrBusy) {
+		t.Fatalf("expected busy, got %v", err)
+	}
+}
+
+func TestLogWritesFile(t *testing.T) {
+	f := newFixture(t)
+	f.app.Log("hello")
+	payload, err := os.ReadFile(filepath.Join(f.dir, "dashboard.log"))
+	if err != nil {
+		t.Fatalf("log: %v", err)
+	}
+	if !strings.Contains(string(payload), "hello") {
+		t.Fatalf("log=%q", payload)
+	}
+}
+
+func TestServerFromApp(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.app.RunOnce(context.Background(), false, true); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	handler := f.app.NewServer().Handler()
+	if handler == nil {
+		t.Fatal("nil handler")
+	}
+	if f.app.BaseDir() != f.dir {
+		t.Fatalf("base dir=%q", f.app.BaseDir())
+	}
+	if f.app.DigestURL() == "" || f.app.Contract() == "" {
+		t.Fatal("empty URL or contract")
+	}
+	if f.app.Config().Email != "user@example.com" {
+		t.Fatal("config mismatch")
+	}
+}

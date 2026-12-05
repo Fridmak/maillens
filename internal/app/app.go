@@ -1,0 +1,589 @@
+// Package app wires configuration, services and transport together.
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Fridmak/maillens/internal/classify"
+	"github.com/Fridmak/maillens/internal/config"
+	"github.com/Fridmak/maillens/internal/digest"
+	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/httpapi"
+	"github.com/Fridmak/maillens/internal/imap"
+	"github.com/Fridmak/maillens/internal/journal/sqlite"
+	"github.com/Fridmak/maillens/internal/llm"
+	"github.com/Fridmak/maillens/internal/notify"
+	"github.com/Fridmak/maillens/internal/platform"
+	"github.com/Fridmak/maillens/internal/prompt"
+	"github.com/Fridmak/maillens/internal/secrets"
+	"github.com/Fridmak/maillens/internal/state"
+	"github.com/Fridmak/maillens/internal/web"
+)
+
+// ErrTooSoon means the previous run is inside the configured interval.
+var ErrTooSoon = errors.New("app: previous run is too recent")
+
+// ErrBusy means another digest run holds the lock.
+var ErrBusy = errors.New("app: digest run is active")
+
+// App owns the configured dependencies of one MailLens instance.
+type App struct {
+	cfg          config.Config
+	cfgPath      string
+	baseDir      string
+	promptPath   string
+	paths        digest.Paths
+	service      *digest.Service
+	journal      *sqlite.Store
+	dbPath       string
+	notifier     notify.Notifier
+	lockPath     string
+	digestURL    string
+	now          func() time.Time
+	dialMailbox  func(ctx context.Context) (digest.Mailbox, error)
+	logPath      string
+	historyLimit int
+}
+
+type options struct {
+	mailboxes    digest.MailboxFactory
+	model        digest.Model
+	notifier     notify.Notifier
+	now          func() time.Time
+	renderer     digest.Renderer
+	instructions func() (string, error)
+	dialMailbox  func(ctx context.Context) (digest.Mailbox, error)
+	parseItems   digest.ParseItems
+	local        digest.LocalClassifier
+}
+
+// Option customises App construction, mostly for tests.
+type Option func(*options)
+
+// WithMailboxes replaces the IMAP factory.
+func WithMailboxes(factory digest.MailboxFactory) Option {
+	return func(o *options) { o.mailboxes = factory }
+}
+
+// WithModel replaces the LLM model.
+func WithModel(model digest.Model) Option {
+	return func(o *options) { o.model = model }
+}
+
+// WithNotifier replaces the notifier.
+func WithNotifier(notifier notify.Notifier) Option {
+	return func(o *options) { o.notifier = notifier }
+}
+
+// WithClock replaces the clock.
+func WithClock(now func() time.Time) Option {
+	return func(o *options) { o.now = now }
+}
+
+// WithDialMailbox replaces the mailbox dialer used both by runs and selfcheck.
+func WithDialMailbox(dial func(ctx context.Context) (digest.Mailbox, error)) Option {
+	return func(o *options) { o.dialMailbox = dial }
+}
+
+// WithParseItems replaces the model answer parser.
+func WithParseItems(parse digest.ParseItems) Option {
+	return func(o *options) { o.parseItems = parse }
+}
+
+// WithLocalClassifier replaces the keyword fallback.
+func WithLocalClassifier(local digest.LocalClassifier) Option {
+	return func(o *options) { o.local = local }
+}
+
+// Build loads the config and constructs the application.
+func Build(cfgPath string, opts ...Option) (*App, error) {
+	absolute, err := filepath.Abs(cfgPath)
+	if err != nil {
+		return nil, fmt.Errorf("app: resolve config path: %w", err)
+	}
+	cfg, err := config.Load(absolute)
+	if err != nil {
+		return nil, fmt.Errorf("app: load config: %w", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("app: invalid config: %w", err)
+	}
+	baseDir := filepath.Dir(absolute)
+	outputDir := filepath.Join(baseDir, "output")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		return nil, fmt.Errorf("app: create output dir: %w", err)
+	}
+
+	application := &App{
+		cfg:          cfg,
+		cfgPath:      absolute,
+		baseDir:      baseDir,
+		promptPath:   filepath.Join(baseDir, "prompt.txt"),
+		lockPath:     filepath.Join(baseDir, "run.lock"),
+		digestURL:    "http://127.0.0.1:47821/",
+		now:          time.Now,
+		historyLimit: 15,
+		logPath:      filepath.Join(baseDir, "dashboard.log"),
+		dbPath:       filepath.Join(baseDir, "maillens.db"),
+		paths: digest.Paths{
+			DigestJSON: filepath.Join(outputDir, "digest.json"),
+			DigestHTML: filepath.Join(outputDir, "digest.html"),
+			DigestMD:   filepath.Join(outputDir, "digest.md"),
+			UsageJSON:  filepath.Join(baseDir, "usage.json"),
+			UsageLog:   filepath.Join(baseDir, "usage.log"),
+		},
+	}
+
+	journalStore, err := sqlite.Open(application.dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("app: open journal: %w", err)
+	}
+	application.journal = journalStore
+	if err := application.importLegacyState(context.Background()); err != nil {
+		_ = journalStore.Close()
+		return nil, err
+	}
+
+	dial := optsDial(opts)
+	if dial == nil {
+		host := cfg.IMAPHost
+		dial = func(ctx context.Context) (digest.Mailbox, error) {
+			password, err := secrets.Password(cfg)
+			if err != nil {
+				return nil, fmt.Errorf("app: password: %w", err)
+			}
+			return imap.Dial(ctx, imap.Options{
+				Host:     host,
+				Port:     993,
+				Email:    cfg.Email,
+				Password: password,
+				Timeout:  30 * time.Second,
+			})
+		}
+	}
+	application.dialMailbox = dial
+
+	custom := collectOptions(opts)
+	if custom.notifier != nil {
+		application.notifier = custom.notifier
+	} else {
+		application.notifier = notify.NewWindows()
+	}
+	if custom.now != nil {
+		application.now = custom.now
+	}
+	instructions := custom.instructions
+	if instructions == nil {
+		path := application.promptPath
+		instructions = func() (string, error) { return prompt.LoadInstructions(path) }
+	}
+	renderer := custom.renderer
+	if renderer == nil {
+		renderer = web.RenderDigest
+	}
+	var model digest.Model
+	if custom.model != nil {
+		model = custom.model
+	} else if key, err := secrets.APIKey(cfg); err == nil && key != "" {
+		client := llm.New(llm.Options{
+			BaseURL:   cfg.LLM.BaseURL,
+			APIKey:    key,
+			Model:     cfg.LLM.Model,
+			MaxTokens: cfg.LLM.MaxTokens,
+			Timeout:   180 * time.Second,
+		})
+		model = llmAdapter{client: client}
+	}
+
+	parseItems := custom.parseItems
+	if parseItems == nil {
+		parseItems = llm.ParseItems
+	}
+	local := custom.local
+	if local == nil {
+		local = classify.Local
+	}
+
+	application.service = digest.New(digest.Deps{
+		Mailboxes:    dial,
+		Model:        model,
+		ParseItems:   parseItems,
+		Local:        local,
+		BuildPrompt:  prompt.Build,
+		Instructions: instructions,
+		Renderer:     renderer,
+		Notifier:     application.notifier,
+		Journal:      application.journal,
+		Now:          application.now,
+	})
+	return application, nil
+}
+
+// importLegacyState copies state.json into an empty SQLite journal once.
+func (a *App) importLegacyState(ctx context.Context) error {
+	count, err := a.journal.Count(ctx)
+	if err != nil {
+		return fmt.Errorf("app: journal count: %w", err)
+	}
+	if count > 0 {
+		return nil
+	}
+	legacyPath := filepath.Join(a.baseDir, "state.json")
+	store := &state.Store{Path: legacyPath}
+	legacy, err := store.Load()
+	if err != nil {
+		return fmt.Errorf("app: load legacy state: %w", err)
+	}
+	if len(legacy.Seen) == 0 {
+		return nil
+	}
+	inserted, err := a.journal.ImportState(ctx, legacy)
+	if err != nil {
+		return fmt.Errorf("app: import legacy state: %w", err)
+	}
+	if inserted > 0 {
+		a.Log(fmt.Sprintf("imported %d processed messages from state.json", inserted))
+	}
+	return nil
+}
+
+// Close releases the journal database.
+func (a *App) Close() error {
+	if a.journal == nil {
+		return nil
+	}
+	return a.journal.Close()
+}
+
+func optsDial(opts []Option) func(ctx context.Context) (digest.Mailbox, error) {
+	custom := collectOptions(opts)
+	return custom.dialMailbox
+}
+
+func collectOptions(opts []Option) options {
+	var collected options
+	for _, option := range opts {
+		option(&collected)
+	}
+	return collected
+}
+
+type llmAdapter struct {
+	client *llm.Client
+}
+
+func (a llmAdapter) Complete(ctx context.Context, promptText string) (digest.Completion, error) {
+	result, err := a.client.Complete(ctx, promptText)
+	if err != nil {
+		return digest.Completion{}, err
+	}
+	return digest.Completion{Content: result.Content, Tokens: result.Usage.TotalTokens, Cost: result.Cost}, nil
+}
+
+// Config returns the loaded configuration.
+func (a *App) Config() config.Config { return a.cfg }
+
+// BaseDir returns the directory with config, state and output.
+func (a *App) BaseDir() string { return a.baseDir }
+
+// Paths returns digest file locations.
+func (a *App) Paths() digest.Paths { return a.paths }
+
+// DigestURL returns the local page URL.
+func (a *App) DigestURL() string { return a.digestURL }
+
+// SaveConfig validates and persists the configuration.
+func (a *App) SaveConfig(cfg config.Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if err := config.Save(a.cfgPath, cfg); err != nil {
+		return fmt.Errorf("app: save config: %w", err)
+	}
+	a.cfg = cfg
+	return nil
+}
+
+// Instructions returns the editable prompt instruction.
+func (a *App) Instructions() (string, error) {
+	return prompt.LoadInstructions(a.promptPath)
+}
+
+// SaveInstructions stores the editable prompt instruction.
+func (a *App) SaveInstructions(text string) error {
+	return prompt.SaveInstructions(a.promptPath, text)
+}
+
+// Contract returns the fixed answer format.
+func (a *App) Contract() string { return prompt.Contract }
+
+// RunActive reports whether a digest run is in progress.
+func (a *App) RunActive() bool {
+	return platform.Active(a.lockPath, 30*time.Minute)
+}
+
+// Digest returns the current digest limited by the configured cutoff.
+func (a *App) Digest() (domain.Digest, error) {
+	current, err := digest.LoadDigest(a.paths.DigestJSON)
+	if errors.Is(err, os.ErrNotExist) {
+		return domain.Digest{}, nil
+	}
+	if err != nil {
+		return domain.Digest{}, err
+	}
+	cutoff := strings.TrimSpace(a.cfg.CutoffDate)
+	items := digest.FilterByCutoff(current.Items, cutoff)
+	if cutoff != "" {
+		current.Note = cutoffNote(current.Note, cutoff, len(items))
+	}
+	current.Items = items
+	current.Total = len(items)
+	return current, nil
+}
+
+func cutoffNote(existing, cutoff string, visible int) string {
+	if visible == 0 {
+		return fmt.Sprintf("Писем с %s нет. Всё, что раньше, скрыто точкой отсчёта.", cutoff)
+	}
+	marker := fmt.Sprintf("Показаны только письма с %s.", cutoff)
+	if strings.Contains(existing, marker) {
+		return existing
+	}
+	if existing == "" {
+		return marker
+	}
+	return existing + " " + marker
+}
+
+// MarkRead moves one card into the processed journal.
+func (a *App) MarkRead(uid string) (digest.MarkResult, error) {
+	return a.service.MarkRead(context.Background(), uid, a.paths, a.historyLimit)
+}
+
+// RunOnce performs one digest run guarded by the lock and interval.
+func (a *App) RunOnce(ctx context.Context, dryRun, force bool) (digest.Result, error) {
+	if !force && a.tooSoon() {
+		return digest.Result{}, ErrTooSoon
+	}
+	lock, err := platform.Acquire(a.lockPath, 30*time.Minute)
+	if err != nil {
+		if a.RunActive() {
+			return digest.Result{}, ErrBusy
+		}
+		return digest.Result{}, fmt.Errorf("app: lock: %w", err)
+	}
+	defer func() { _ = lock.Release() }()
+
+	since := a.since()
+	result, err := a.service.Run(ctx, digest.RunOptions{
+		Paths:      a.paths,
+		Since:      since,
+		Limit:      a.cfg.EffectiveMaxEmails(),
+		Cutoff:     strings.TrimSpace(a.cfg.CutoffDate),
+		DailyLimit: a.cfg.DailyEmailLimit,
+		DryRun:     dryRun,
+		ModelLabel: a.cfg.LLM.Model,
+		DigestURL:  a.digestURL,
+	})
+	if err != nil {
+		a.Log(fmt.Sprintf("run failed: %v", err))
+		return digest.Result{}, err
+	}
+	return result, nil
+}
+
+// RunAsync starts a run in the background.
+func (a *App) RunAsync(force bool) error {
+	if a.RunActive() {
+		return httpapi.ErrBusy
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		if _, err := a.RunOnce(ctx, false, force); err != nil && !errors.Is(err, ErrTooSoon) {
+			a.Log(fmt.Sprintf("background run: %v", err))
+			_ = a.notifier.Notify("MailLens: ошибка сбора", err.Error()[:min(160, len(err.Error()))], a.digestURL)
+		}
+	}()
+	return nil
+}
+
+func (a *App) tooSoon() bool {
+	if a.cfg.MinIntervalMinutes <= 0 {
+		return false
+	}
+	payload, err := os.ReadFile(a.paths.UsageJSON)
+	if err != nil {
+		return false
+	}
+	var usage struct {
+		LastRun string `json:"last_run"`
+	}
+	if err := json.Unmarshal(payload, &usage); err != nil || usage.LastRun == "" {
+		return false
+	}
+	last, err := time.Parse(time.RFC3339, usage.LastRun)
+	if err != nil {
+		return false
+	}
+	return a.now().Sub(last) < time.Duration(a.cfg.MinIntervalMinutes)*time.Minute
+}
+
+func (a *App) since() time.Time {
+	if cutoff, ok, err := a.cfg.CutoffTime(); err == nil && ok {
+		return cutoff
+	}
+	days := a.cfg.DaysBack
+	if days <= 0 {
+		days = 7
+	}
+	return a.now().AddDate(0, 0, -days)
+}
+
+// Log appends one line to dashboard.log, ignoring write errors.
+func (a *App) Log(line string) {
+	if a.logPath == "" {
+		return
+	}
+	file, err := os.OpenFile(a.logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	_, _ = fmt.Fprintf(file, "%s %s\n", a.now().Format("2006-01-02 15:04:05"), line)
+}
+
+// NewServer builds the HTTP server bound to this application.
+func (a *App) NewServer() *httpapi.Server {
+	return httpapi.New(httpapi.Deps{
+		Version:          "1.0",
+		DigestURL:        a.digestURL,
+		LoadConfig:       func() (config.Config, error) { return a.cfg, nil },
+		SaveConfig:       a.SaveConfig,
+		Instructions:     a.Instructions,
+		SaveInstructions: a.SaveInstructions,
+		Contract:         prompt.Contract,
+		Digest:           a.Digest,
+		MarkRead:         a.MarkRead,
+		RunAsync:         a.RunAsync,
+		RunActive:        a.RunActive,
+		Selfcheck:        a.Selfcheck,
+		Favicon:          web.FaviconSVG,
+		CSS:              func() string { return web.CSS() },
+		Now:              a.now,
+		Logger:           a.Log,
+	})
+}
+
+// Selfcheck runs local diagnostics without touching the network unless asked.
+func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
+	checks := make([]httpapi.Check, 0, 12)
+	add := func(name string, ok bool, detail string) {
+		checks = append(checks, httpapi.Check{Name: name, OK: ok, Detail: detail})
+	}
+
+	if err := a.cfg.Validate(); err != nil {
+		add("config.json", false, err.Error())
+	} else {
+		add("config.json", true, "читается")
+	}
+	if cutoff, ok, err := a.cfg.CutoffTime(); err != nil {
+		add("Точка отсчёта", false, "не ISO-дата в config.json")
+	} else if !ok {
+		add("Точка отсчёта", true, "без ограничения")
+	} else {
+		add("Точка отсчёта", true, cutoff.Format("2006-01-02"))
+	}
+	add("Писем за запуск", true, fmt.Sprintf("лимит %d", a.cfg.EffectiveMaxEmails()))
+
+	if password, err := secrets.Password(a.cfg); err != nil {
+		add("Пароль Gmail", false, err.Error())
+	} else if password == "" {
+		add("Пароль Gmail", false, "пустой пароль")
+	} else {
+		add("Пароль Gmail", true, "найден")
+		if mailbox, err := a.dialMailbox(ctx); err != nil {
+			add("IMAP", false, err.Error())
+		} else {
+			defer mailbox.Close()
+			uidv, err := mailbox.SelectINBOX(ctx)
+			if err != nil {
+				add("IMAP", false, err.Error())
+			} else {
+				uids, err := mailbox.SearchUnseenSince(ctx, a.now().AddDate(0, 0, -7))
+				if err != nil {
+					add("IMAP", false, err.Error())
+				} else {
+					add("IMAP", true, fmt.Sprintf("вход выполнен, непрочитанных: %d, uidvalidity %s", len(uids), uidv))
+				}
+			}
+		}
+	}
+
+	if key, err := secrets.APIKey(a.cfg); err != nil || key == "" {
+		add("Ключ OpenCode Go", false, "нет файла или переменной")
+	} else {
+		add("Ключ OpenCode Go", true, "найден")
+	}
+
+	instructions, err := prompt.LoadInstructions(a.promptPath)
+	if err != nil {
+		add("Промпт", false, err.Error())
+	} else {
+		add("Промпт", strings.TrimSpace(instructions) != "", fmt.Sprintf("%d символов, формат закреплён в коде", len(instructions)))
+	}
+
+	if current, err := digest.LoadDigest(a.paths.DigestJSON); err != nil {
+		add("Дайджест", false, "output/digest.json отсутствует или сломан")
+	} else {
+		add("Дайджест", true, fmt.Sprintf("писем %d, revision %d, complete %v", current.Total, current.Revision, current.Complete))
+	}
+
+	dbCount, dbErr := a.journal.Count(ctx)
+	dbValidity, _ := a.journal.UIDValidity(ctx)
+	if dbErr != nil {
+		add("Журнал SQLite", false, dbErr.Error())
+	} else {
+		add("Журнал SQLite", true, fmt.Sprintf("%d обработанных, uidvalidity %s, файл %s", dbCount, dbValidity, a.dbPath))
+	}
+
+	probe := filepath.Join(filepath.Dir(a.paths.DigestJSON), ".write_test")
+	if err := os.WriteFile(probe, []byte("ok"), 0o600); err != nil {
+		add("Запись в output", false, err.Error())
+	} else {
+		_ = os.Remove(probe)
+		add("Запись в output", true, filepath.Dir(a.paths.DigestJSON))
+	}
+
+	startup := filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "MailLens.lnk")
+	if _, err := os.Stat(startup); err != nil {
+		add("Автозапуск", false, "ярлык не найден")
+	} else {
+		add("Автозапуск", true, startup)
+	}
+
+	if includeLLM {
+		if key, err := secrets.APIKey(a.cfg); err == nil && key != "" {
+			started := a.now()
+			client := llm.New(llm.Options{
+				BaseURL: a.cfg.LLM.BaseURL, APIKey: key, Model: a.cfg.LLM.Model,
+				MaxTokens: a.cfg.LLM.MaxTokens, Timeout: 60 * time.Second,
+			})
+			result, callErr := client.Complete(ctx, "Ответь одним словом: работает")
+			elapsed := int(a.now().Sub(started) / time.Millisecond)
+			if callErr != nil {
+				add("Модель", false, callErr.Error())
+			} else {
+				add("Модель", strings.TrimSpace(result.Content) != "", fmt.Sprintf("%s: %s (%d мс)", a.cfg.LLM.Model, strings.TrimSpace(result.Content), elapsed))
+			}
+		}
+	}
+	return checks
+}

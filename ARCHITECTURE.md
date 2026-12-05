@@ -1,0 +1,93 @@
+# MailLens Go — архитектура
+
+Порт Python-версии MailLens на Go. Только стандартная библиотека, без внешних зависимостей.
+Модуль: `maillens`. Go 1.27.
+
+## Правила
+
+- Один пакет — одна ответственность. Зависимости идут только вниз: `cmd` → `app`/`httpapi` → сервисы → `domain`.
+- Пакеты не знают о `main`, не читают глобальные переменные и не пишут в `stdout` без необходимости.
+- Все внешние эффекты (IMAP, LLM, файлы, уведомления, часы) скрыты за интерфейсами и подменяются в тестах.
+- Секретов в коде нет. Пароль Gmail и ключ API читаются из файлов или переменных окружения. `config.json`, `maillens.db`, `state.json`, `output/`, логи и `.exe` в `.gitignore`.
+- Источник истины — SQLite (`maillens.db`): обработанные письма, UIDVALIDITY, история. `state.json` читается только при миграции, `digest.json`/`digest.html` — производные артефакты для страницы.
+- Ошибки оборачиваются с контекстом: `fmt.Errorf("imap: select inbox: %w", err)`.
+- Документация — по-английски, комментарии к экспортируемым сущностям обязательны.
+- Тесты рядом с кодом: `X.go` → `X_test.go`. Цель — не ниже 75% покрытия по всему модулю.
+
+## Пакеты
+
+| Пакет | Ответственность |
+|---|---|
+| `internal/domain` | Общие типы: Message, Item, HistoryEntry, State, Digest, Importance, Category |
+| `internal/config` | `config.json`: загрузка, сохранение, дефолты, валидация |
+| `internal/journal` | Интерфейс журнала: UIDVALIDITY, дедупликация, история |
+| `internal/journal/sqlite` | SQLite-журнал: схема, транзакции, импорт `state.json` |
+| `internal/state` | Чтение старого `state.json` для миграции |
+| `internal/psrun` | Запуск PowerShell через UTF-16 `-EncodedCommand` |
+| `internal/secrets` | Пароль Gmail и ключ API из env или файла |
+| `internal/prompt` | Инструкция из `prompt.txt`, неизменяемый контракт формата, сборка промпта |
+| `internal/imap` | Минимальный IMAP-клиент: login, select, search unseen, fetch |
+| `internal/llm` | HTTP-клиент OpenAI-совместимого API, парсинг и валидация JSON |
+| `internal/classify` | Локальный резервный классификатор по ключевым словам |
+| `internal/digest` | Сценарий сборки: страницы, cutoff, дедуп, история, запись файлов, отметка «прочитано» |
+| `internal/web` | Встроенные CSS/JS и HTML-страницы дайджеста, настроек, проверки |
+| `internal/httpapi` | Локальный HTTP-сервер: маршруты, CSRF, самопроверка |
+| `internal/notify` | Уведомление Windows за интерфейсом |
+| `internal/platform` | Блокировка запуска, автозапуск |
+| `internal/app` | Сборка зависимостей и сценарий одного запуска |
+| `cmd/maillens` | Точка входа: флаги, конфиг, запуск сервера или одиночного прогона |
+
+## Контракты верхнего уровня
+
+```go
+// imap
+type Options struct { Host string; Port int; Email, Password string; Timeout time.Duration }
+type Client interface {
+    SelectINBOX(ctx context.Context) (uidValidity string, err error)
+    SearchUnseenSince(ctx context.Context, since time.Time) ([]string, error)
+    Fetch(ctx context.Context, uid string) (domain.Message, error)
+    Close() error
+}
+func Dial(ctx context.Context, opts Options) (*Client, error) // *Client реализует интерфейс
+
+// llm
+type Options struct { BaseURL, APIKey, Model string; MaxTokens int; Timeout time.Duration }
+type Result struct { Content string; Usage Usage; Cost float64 }
+func New(opts Options) *Client
+func (c *Client) Complete(ctx context.Context, prompt string) (Result, error) // повтор с удвоенным MaxTokens
+func ParseItems(content string, count int) ([]domain.Item, error)             // строгая валидация
+
+// prompt
+func LoadInstructions(path string) (string, error)
+func SaveInstructions(path, text string) error
+func Build(instructions string, messages []domain.Message) string
+const Contract = "..."   // неизменяемая часть
+
+// state
+type Store struct { Path string }
+func (s *Store) Load() (domain.State, error)
+func (s *Store) Save(domain.State) error
+func AddProcessed(state domain.State, entries []domain.HistoryEntry) domain.State // дедуп
+
+// config
+type Config struct { Email, IMAPHost, PasswordFile string; DaysBack, MaxEmails, BodyChars, MinIntervalMinutes, DailyEmailLimit int; CutoffDate string; OpenBrowser, OpenOnNewMail bool; LLM LLMConfig; Telegram TelegramConfig }
+func Load(path string) (Config, error)
+func Save(path string, cfg Config) error
+func Default() Config
+func (c Config) Validate() error
+
+// digest
+type Service struct { ... } // зависимости через интерфейсы
+func (s *Service) Run(ctx context.Context, opts RunOptions) (RunResult, error)
+func (s *Service) MarkRead(uid string) (MarkResult, error)
+
+// httpapi
+func New(deps Deps) *Server
+func (s *Server) Serve(addr string) error
+```
+
+## Секреты
+
+- `config.json`, `state.json`, `usage.json`, `usage.log`, `dashboard.log`, `output/`, `run.lock`, `*.exe`, `.env` — только локально.
+- Пароль и ключ хранятся в отдельных файлах вне репозитория (`%USERPROFILE%\.gmail_app_password`, `%USERPROFILE%\.opencode-go.key`) или в переменных `GMAIL_APP_PASSWORD`, `OPENCODE_API_KEY`.
+- В тестах и примерах только `example.com` и фиктивные ключи.

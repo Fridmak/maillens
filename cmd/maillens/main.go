@@ -1,0 +1,159 @@
+// Command maillens runs the local digest server or a single digest pass.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/Fridmak/maillens/internal/app"
+	"github.com/Fridmak/maillens/internal/platform"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "maillens:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	var (
+		configPath = flag.String("config", "config.json", "path to config.json")
+		once       = flag.Bool("once", false, "run one digest pass and exit")
+		dryRun     = flag.Bool("dry-run", false, "classify locally and write digest.dryrun.*")
+		force      = flag.Bool("force", false, "ignore the minimum interval")
+		noBrowser  = flag.Bool("no-browser", false, "do not open the digest page")
+		port       = flag.Int("port", 47821, "local HTTP port")
+		install    = flag.Bool("install-autostart", false, "create the Startup shortcut")
+		remove     = flag.Bool("remove-autostart", false, "remove the Startup shortcut")
+	)
+	flag.Parse()
+
+	application, err := app.Build(*configPath)
+	if err != nil {
+		return err
+	}
+	defer application.Close()
+
+	startupDir := filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+	if *install {
+		if err := installAutostart(application); err != nil {
+			return err
+		}
+		fmt.Println("Автозапуск установлен.")
+		return nil
+	}
+	if *remove {
+		if err := platform.RemoveShortcut(startupDir); err != nil {
+			return err
+		}
+		fmt.Println("Автозапуск удалён.")
+		return nil
+	}
+
+	if *once {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		result, err := application.RunOnce(ctx, *dryRun, *force)
+		if errors.Is(err, app.ErrTooSoon) {
+			fmt.Println("Слишком рано: прошлый запуск был меньше минимального интервала.")
+			return nil
+		}
+		if errors.Is(err, app.ErrBusy) {
+			fmt.Println("Сбор уже идёт: параллельный запуск пропущен.")
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Готово: писем %d, страниц %d, режим %s\n", len(result.Items), result.Pages, result.Source)
+		return nil
+	}
+
+	server := application.NewServer()
+	listener, err := server.Listen(*port)
+	if err != nil {
+		application.Log(err.Error())
+		return err
+	}
+	url := fmt.Sprintf("http://127.0.0.1:%d/", *port)
+	application.Log("serving " + url)
+	fmt.Println("Открыто:", url)
+	if !*noBrowser {
+		openBrowser(url)
+	}
+
+	go func() {
+		if _, runErr := application.RunOnce(context.Background(), false, false); runErr != nil &&
+			!errors.Is(runErr, app.ErrTooSoon) && !errors.Is(runErr, app.ErrBusy) {
+			application.Log("startup run: " + runErr.Error())
+		}
+	}()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- server.Serve(listener) }()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	select {
+	case err := <-errCh:
+		if err != nil {
+			application.Log("server: " + err.Error())
+			return err
+		}
+	case <-stop:
+		application.Log("stopped")
+	}
+	return listener.Close()
+}
+
+func openBrowser(url string) {
+	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	if err := cmd.Start(); err != nil {
+		return
+	}
+	_ = cmd.Process.Release()
+}
+
+// installAutostart writes an ASCII launcher and points the Startup shortcut at
+// cmd.exe. WScript.Shell stores shortcut strings through an ANSI API, so any
+// Cyrillic path in TargetPath, Arguments or WorkingDirectory becomes "?". The
+// launcher lives in %LOCALAPPDATA%\MailLens, switches the console to UTF-8
+// and starts the real executable with the Unicode project paths.
+func installAutostart(application *app.App) error {
+	localAppData := os.Getenv("LOCALAPPDATA")
+	if localAppData == "" {
+		return errors.New("LOCALAPPDATA is not set")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable: %w", err)
+	}
+	installDir := filepath.Join(localAppData, "MailLens")
+	if err := os.MkdirAll(installDir, 0o755); err != nil {
+		return fmt.Errorf("create install dir: %w", err)
+	}
+	configPath := filepath.Join(application.BaseDir(), "config.json")
+	launcher := filepath.Join(installDir, "start.cmd")
+	content := "@echo off\r\n" +
+		"chcp 65001 >nul\r\n" +
+		"cd /d \"" + application.BaseDir() + "\"\r\n" +
+		"start \"\" \"" + executable + "\" --config \"" + configPath + "\"\r\n"
+	if err := os.WriteFile(launcher, []byte(content), 0o755); err != nil {
+		return fmt.Errorf("write launcher: %w", err)
+	}
+	startupDir := filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+	commandProcessor := filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
+	if _, err := os.Stat(commandProcessor); err != nil {
+		commandProcessor = "cmd.exe"
+	}
+	return platform.EnsureShortcutTarget(commandProcessor, `/c "`+launcher+`"`, installDir, startupDir)
+}
