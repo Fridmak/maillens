@@ -85,6 +85,9 @@ Set-Content -Path (Join-Path $android "local.properties") -Value "sdk.dir=$sdkDi
 Write-Host "Building the debug APK..."
 Push-Location $android
 try {
+    # OneDrive can keep the previous APK open; Gradle then appends a new zip
+    # after the old one instead of truncating it. Start from a clean file.
+    Remove-Item (Join-Path $android "app\build\outputs\apk\debug\*.apk") -Force -ErrorAction SilentlyContinue
     & $gradle assembleDebug --no-daemon
     if ($LASTEXITCODE -ne 0) { throw "gradle assembleDebug failed with $LASTEXITCODE" }
 } finally {
