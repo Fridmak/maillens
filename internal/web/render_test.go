@@ -374,6 +374,13 @@ func TestRenderSettings(t *testing.T) {
 	}
 }
 
+func TestRenderSettingsVersion(t *testing.T) {
+	page := RenderSettingsVersion(config.Default(), "", "", false, false, "", "1.2.3")
+	if !strings.Contains(page, "<dt>Версия</dt>") || !strings.Contains(page, "<dd>1.2.3</dd>") {
+		t.Error("settings page does not show the build version")
+	}
+}
+
 func TestRenderSettingsDefaults(t *testing.T) {
 	page := RenderSettings(config.Config{}, "", "", false, false, "")
 	if !strings.Contains(page, `value="deepseek-v4.1-flash"`) {

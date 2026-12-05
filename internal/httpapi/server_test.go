@@ -35,6 +35,7 @@ type depsFixture struct {
 	modelsCalls     int
 	markUID         string
 	runCalls        int
+	runForce        bool
 	runBusy         bool
 	runErr          error
 	selfcheckLLM    bool
@@ -120,6 +121,7 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 		},
 		RunAsync: func(force bool) error {
 			fixture.runCalls++
+			fixture.runForce = force
 			return fixture.runErr
 		},
 		RunActive: func() bool { return fixture.runBusy },
@@ -346,6 +348,9 @@ func TestSaveSettings(t *testing.T) {
 	if fixture.runCalls != 1 {
 		t.Fatalf("run calls=%d", fixture.runCalls)
 	}
+	if !fixture.runForce {
+		t.Fatal("changing the cutoff and days back must force a rebuild")
+	}
 }
 
 func TestSaveSettingsKeepsOmittedSecrets(t *testing.T) {
@@ -358,6 +363,9 @@ func TestSaveSettingsKeepsOmittedSecrets(t *testing.T) {
 	}
 	if fixture.savedConfig.PasswordFile != "" || fixture.savedConfig.LLM.APIKeyFile != "" {
 		t.Fatalf("handler changed secret paths: %+v", fixture.savedConfig)
+	}
+	if fixture.runForce {
+		t.Fatal("unchanged window must not force a rebuild")
 	}
 
 	server2, fixture2 := newServer(t)

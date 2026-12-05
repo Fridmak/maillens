@@ -535,20 +535,47 @@ func (a *App) Digest() (domain.Digest, error) {
 	items := digest.FilterByCutoff(current.Items, cutoff)
 	if cutoff != "" {
 		current.Note = cutoffNote(current.Note, cutoff, len(items))
+	} else {
+		// Clearing the setting must also clear the old cutoff sentence;
+		// otherwise the page keeps claiming that older mail is hidden.
+		current.Note = clearCutoffNote(current.Note)
 	}
 	current.Items = items
 	current.Total = len(items)
+	current.Cutoff = cutoff
 	return current, nil
 }
 
+// clearCutoffNote removes the cutoff sentences added by cutoffNote while
+// keeping unrelated notes such as the previous-digest hint.
+func clearCutoffNote(existing string) string {
+	for _, prefix := range []string{
+		"Показаны только письма с ",
+		"Писем с ",
+		"Всё, что раньше, скрыто точкой отсчёта.",
+	} {
+		for {
+			index := strings.Index(existing, prefix)
+			if index < 0 {
+				break
+			}
+			end := strings.Index(existing[index:], ".")
+			if end < 0 {
+				existing = strings.TrimSpace(existing[:index])
+				break
+			}
+			existing = strings.TrimSpace(existing[:index] + existing[index+end+1:])
+		}
+	}
+	return strings.TrimSpace(existing)
+}
+
 func cutoffNote(existing, cutoff string, visible int) string {
+	existing = clearCutoffNote(existing)
 	if visible == 0 {
 		return fmt.Sprintf("Писем с %s нет. Всё, что раньше, скрыто точкой отсчёта.", cutoff)
 	}
 	marker := fmt.Sprintf("Показаны только письма с %s.", cutoff)
-	if strings.Contains(existing, marker) {
-		return existing
-	}
 	if existing == "" {
 		return marker
 	}
@@ -782,9 +809,9 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 	}
 
 	if key, err := secrets.APIKey(cfg); err != nil || key == "" {
-		add("Ключ OpenCode Go", false, "нет файла или переменной")
+		add("Ключ API", false, "нет файла или переменной")
 	} else {
-		add("Ключ OpenCode Go", true, "найден")
+		add("Ключ API", true, "найден")
 	}
 
 	instructions, err := prompt.LoadInstructions(a.promptPath)

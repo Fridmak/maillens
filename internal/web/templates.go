@@ -110,6 +110,7 @@ type settingsPage struct {
 	RunHint            string
 	RunTitle           string
 	Pending            int
+	Version            string
 	JS                 template.JS
 }
 
@@ -1122,6 +1123,8 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
   <section class="panel">
     <h2>Система</h2>
     <dl class="facts">
+      {{if .Version}}<dt>Версия</dt>
+      <dd>{{.Version}}</dd>{{end}}
       <dt>Автозапуск и уведомления</dt>
       <dd>Автозапуск - только на Windows. Уведомления - на обеих платформах.</dd>
       <dt>Фоновая работа</dt>

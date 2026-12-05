@@ -226,7 +226,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	passwordSet, apiKeySet := s.secretStatus()
-	writeHTML(w, renderSettings(cfg, instructions, s.deps.Contract, passwordSet, apiKeySet, s.maskedAPIKey()))
+	writeHTML(w, renderSettings(cfg, instructions, s.deps.Contract, passwordSet, apiKeySet, s.maskedAPIKey(), s.deps.Version))
 }
 
 func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
@@ -372,6 +372,8 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "config is not available"}, http.StatusInternalServerError)
 		return
 	}
+	previousCutoff := strings.TrimSpace(cfg.CutoffDate)
+	previousDays := cfg.DaysBack
 	applySettings(&cfg, payload)
 	if err := cfg.Validate(); err != nil {
 		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
@@ -395,10 +397,12 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "error", "detail": "Не удалось сохранить настройки: " + err.Error()}, http.StatusInternalServerError)
 		return
 	}
-	// A run may already be active or too recent. The settings are saved
-	// either way, so a refused start must not turn the save into an error.
+	// A changed date window must rebuild the digest immediately; otherwise
+	// the page keeps the previous cutoff until the interval expires. A run
+	// may already be active, so a refused start must not fail the save.
+	force := strings.TrimSpace(cfg.CutoffDate) != previousCutoff || cfg.DaysBack != previousDays
 	if s.deps.RunAsync != nil {
-		_ = s.deps.RunAsync(false)
+		_ = s.deps.RunAsync(force)
 	}
 	passwordSet, apiKeySet := s.secretStatus()
 	writeJSON(w, map[string]any{
@@ -833,8 +837,8 @@ func renderDigest(d domain.Digest) string {
 	return web.RenderDigest(d, nil)
 }
 
-func renderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked string) string {
-	return web.RenderSettings(cfg, instructions, contract, passwordSet, apiKeySet, apiKeyMasked)
+func renderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked, version string) string {
+	return web.RenderSettingsVersion(cfg, instructions, contract, passwordSet, apiKeySet, apiKeyMasked, version)
 }
 
 func renderCheck() string {

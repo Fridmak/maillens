@@ -124,6 +124,12 @@ func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
 // caller decides whether that is an error. The contract block is read-only and
 // always comes from the prompt package, never from the textarea.
 func RenderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked string) string {
+	return RenderSettingsVersion(cfg, instructions, contract, passwordSet, apiKeySet, apiKeyMasked, "")
+}
+
+// RenderSettingsVersion is RenderSettings with the build version shown in the
+// System panel, so an installed APK can be identified without /health.
+func RenderSettingsVersion(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked, version string) string {
 	defaults := config.Default()
 	imapHost := strings.TrimSpace(cfg.IMAPHost)
 	if imapHost == "" {
@@ -184,6 +190,7 @@ func RenderSettings(cfg config.Config, instructions, contract string, passwordSe
 		RunFirst:           false,
 		RunHint:            "Собери свежий дайджест. Ход сбора виден на этой странице.",
 		RunTitle:           "Дайджест",
+		Version:            strings.TrimSpace(version),
 		JS:                 template.JS(runJS + "\n" + settingsScript),
 	}
 	return executePage("settings", page)

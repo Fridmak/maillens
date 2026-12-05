@@ -187,6 +187,7 @@ func TestDigestAppliesCutoff(t *testing.T) {
 	f := newFixture(t)
 	d := domain.Digest{
 		Generated: "2026-12-05T18:00:00Z", Revision: 1, Total: 2,
+		Note: "Показаны только письма с 2026-12-05.",
 		Items: []domain.Item{
 			{Index: 1, Subject: "old", Date: "Wed, 02 Dec 2026 10:00:00 +0500"},
 			{Index: 2, Subject: "new", Date: "Fri, 05 Dec 2026 10:00:00 +0500"},
@@ -211,8 +212,23 @@ func TestDigestAppliesCutoff(t *testing.T) {
 	if loaded.Total != 1 || loaded.Items[0].Subject != "new" {
 		t.Fatalf("cutoff not applied: %+v", loaded.Items)
 	}
+	if loaded.Cutoff != "2026-12-05" {
+		t.Fatalf("digest cutoff=%q, want the saved value", loaded.Cutoff)
+	}
 	if !strings.Contains(loaded.Note, "только письма") {
 		t.Fatalf("note=%q", loaded.Note)
+	}
+
+	cfg.CutoffDate = "2026-12-04"
+	if err := f.app.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := f.app.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(changed.Note, "2026-12-05") || !strings.Contains(changed.Note, "2026-12-04") {
+		t.Fatalf("note did not follow the new cutoff: %q", changed.Note)
 	}
 
 	cfg.CutoffDate = "2027-01-01"
@@ -225,6 +241,25 @@ func TestDigestAppliesCutoff(t *testing.T) {
 	}
 	if empty.Total != 0 || !strings.Contains(empty.Note, "Писем с") {
 		t.Fatalf("empty cutoff: total=%d note=%q", empty.Total, empty.Note)
+	}
+	if empty.Cutoff != "2027-01-01" {
+		t.Fatalf("empty cutoff=%q, want the saved value", empty.Cutoff)
+	}
+
+	cfg.CutoffDate = ""
+	if err := f.app.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	unfiltered, err := f.app.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unfiltered.Cutoff != "" || unfiltered.Total != 2 {
+		t.Fatalf("cleared cutoff: cutoff=%q total=%d", unfiltered.Cutoff, unfiltered.Total)
+	}
+	if strings.Contains(unfiltered.Note, "точкой отсчёта") ||
+		strings.Contains(unfiltered.Note, "Показаны только письма") {
+		t.Fatalf("stale cutoff note=%q", unfiltered.Note)
 	}
 }
 
@@ -281,7 +316,7 @@ func TestSelfcheck(t *testing.T) {
 	for _, check := range checks {
 		found[check.Name] = check.OK
 	}
-	for _, name := range []string{"config.json", "Пароль Gmail", "IMAP", "Ключ OpenCode Go", "Промпт", "Дайджест", "Журнал SQLite", "Запись в output"} {
+	for _, name := range []string{"config.json", "Пароль Gmail", "IMAP", "Ключ API", "Промпт", "Дайджест", "Журнал SQLite", "Запись в output"} {
 		ok, exists := found[name]
 		if !exists {
 			t.Fatalf("missing check %q", name)
