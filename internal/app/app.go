@@ -64,6 +64,7 @@ type App struct {
 	historyLimit int
 	attemptMu    sync.Mutex
 	lastFailure  time.Time
+	lastAttempt  time.Time
 	wake         chan struct{}
 }
 
@@ -648,6 +649,7 @@ func (a *App) RunOnce(ctx context.Context, dryRun, force bool) (digest.Result, e
 		return digest.Result{}, fmt.Errorf("app: lock: %w", err)
 	}
 	defer func() { _ = lock.Release() }()
+	a.markAttempt(a.now())
 
 	stopHeartbeat := make(chan struct{})
 	defer close(stopHeartbeat)
@@ -769,7 +771,7 @@ func (a *App) tooSoon(cfg config.Config) bool {
 	if cfg.MinIntervalMinutes <= 0 {
 		return false
 	}
-	last := a.lastRunAt()
+	last := a.lastAttemptAt()
 	if last.IsZero() {
 		return false
 	}
@@ -817,7 +819,7 @@ func (a *App) NextRunDelay() time.Duration {
 		}
 		return remaining
 	}
-	last := a.lastRunAt()
+	last := a.lastAttemptAt()
 	if last.IsZero() {
 		return 0
 	}
@@ -826,6 +828,28 @@ func (a *App) NextRunDelay() time.Duration {
 		return 0
 	}
 	return remaining
+}
+
+// lastAttemptAt reports when the last digest run started.
+//
+// The timestamp is kept in memory and seeded from usage.json, because a run
+// that finds no new mail does not rewrite usage and must not be treated as
+// overdue. Without this, an empty mailbox would make the scheduler retry as
+// fast as it can.
+func (a *App) lastAttemptAt() time.Time {
+	a.attemptMu.Lock()
+	defer a.attemptMu.Unlock()
+	if a.lastAttempt.IsZero() {
+		a.lastAttempt = a.lastRunAt()
+	}
+	return a.lastAttempt
+}
+
+// markAttempt records the start of a digest run.
+func (a *App) markAttempt(at time.Time) {
+	a.attemptMu.Lock()
+	a.lastAttempt = at
+	a.attemptMu.Unlock()
 }
 
 // failureBackoff is how long the scheduler waits after a failed run.

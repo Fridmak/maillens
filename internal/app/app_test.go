@@ -204,6 +204,18 @@ func TestSchedulerFollowsConfiguredInterval(t *testing.T) {
 	if delay := f.app.NextRunDelay(); delay != 0 {
 		t.Fatalf("delay=%v, want 0", delay)
 	}
+
+	// A run that finds no new mail must still count as an attempt, otherwise
+	// the scheduler would consider itself permanently overdue.
+	if _, err := f.app.RunOnce(context.Background(), false, false); err != nil {
+		t.Fatalf("empty run: %v", err)
+	}
+	if f.app.Due() {
+		t.Fatal("empty run left the scheduler due")
+	}
+	if delay := f.app.NextRunDelay(); delay <= time.Minute {
+		t.Fatalf("delay=%v after an empty run", delay)
+	}
 }
 
 func TestSchedulerBacksOffAfterFailure(t *testing.T) {
