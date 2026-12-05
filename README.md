@@ -228,6 +228,10 @@ go test ./... -coverprofile coverage.out
 go tool cover -func coverage.out
 ```
 
+Статус сборок: [CI](https://github.com/Fridmak/maillens/actions/workflows/ci.yml) и
+[Android APK](https://github.com/Fridmak/maillens/actions/workflows/android.yml) во
+вкладке Actions.
+
 Покрытие — около 82% при пороге 80%. В CI также выполняются:
 
 - `go test -race` (локально может требовать cgo);
