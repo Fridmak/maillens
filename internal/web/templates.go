@@ -170,7 +170,9 @@ const checkCSS = `
     vertical-align: top;
   }
   .check-table tbody tr:first-child td { border-top: 0; }
-  .check-table tbody tr:hover { background: var(--surface-2); }
+  @media (hover: hover) and (pointer: fine) {
+    .check-table tbody tr:hover { background: var(--surface-2); }
+  }
   .check-state { font-weight: 700; font-size: 12px; white-space: nowrap; }
   .check-state.ok { color: var(--ok); }
   .check-state.bad { color: var(--high); }
@@ -187,8 +189,10 @@ const checkCSS = `
 //
 // The connection form posts every editable field to /api/settings: the server
 // validates them and stores non-empty secrets in separate files. The prompt
-// form posts only the textarea to /api/prompt. The script is static and
-// contains no user data.
+// form posts only the textarea to /api/prompt. The model list comes from
+// /api/models and only fills a datalist: a provider failure leaves the current
+// model in place and says that manual input still works. The script is static
+// and contains no user data.
 const settingsScript = `
   const connectionForm = document.getElementById('connection-form');
   const connectionStatus = document.getElementById('connection-status');
@@ -196,9 +200,15 @@ const settingsScript = `
   const apiKeyInput = document.getElementById('api-key');
   const passwordState = document.getElementById('password-state');
   const apiKeyState = document.getElementById('api-key-state');
+  const modelBox = document.getElementById('model');
+  const modelOptions = document.getElementById('model-options');
+  const modelHint = document.getElementById('model-hint');
+  const modelsButton = document.getElementById('models-refresh');
   const promptBox = document.getElementById('prompt');
   const cutoffBox = document.getElementById('cutoff');
   const status = document.getElementById('status');
+  const modelHintFailed = 'Список моделей недоступен, можно вписать вручную.';
+  const modelHintEmpty = 'Провайдер не вернул моделей, можно вписать вручную.';
 
   function field(id) {
     return document.getElementById(id);
@@ -216,6 +226,42 @@ const settingsScript = `
     }
   }
 
+  async function readError(response) {
+    try {
+      return await response.json();
+    } catch (error) {
+      return {};
+    }
+  }
+
+  function fillModels(models) {
+    modelOptions.textContent = '';
+    models.forEach(function (id) {
+      const option = document.createElement('option');
+      option.value = id;
+      modelOptions.appendChild(option);
+    });
+  }
+
+  async function refreshModels(showProgress) {
+    if (showProgress) modelHint.textContent = 'Загружаю список моделей...';
+    try {
+      const response = await fetch('/api/models');
+      if (!response.ok) {
+        modelHint.textContent = modelHintFailed;
+        return;
+      }
+      const data = await response.json();
+      const models = Array.isArray(data.models) ? data.models : [];
+      fillModels(models);
+      modelHint.textContent = models.length
+        ? 'Моделей в списке: ' + models.length + '. Начни вводить, браузер подскажет.'
+        : modelHintEmpty;
+    } catch (error) {
+      modelHint.textContent = modelHintFailed;
+    }
+  }
+
   function connectionBody() {
     return {
       email: field('email').value.trim(),
@@ -226,19 +272,11 @@ const settingsScript = `
       cutoff_date: field('cutoff').value,
       llm: {
         base_url: field('base-url').value.trim(),
-        model: field('model').value.trim()
+        model: modelBox.value.trim()
       },
       password: passwordInput.value,
       api_key: apiKeyInput.value
     };
-  }
-
-  async function readError(response) {
-    try {
-      return await response.json();
-    } catch (error) {
-      return {};
-    }
   }
 
   async function saveConnection() {
@@ -259,6 +297,7 @@ const settingsScript = `
       passwordInput.value = '';
       apiKeyInput.value = '';
       connectionStatus.textContent = 'Сохранено. Дайджест обновится после сбора.';
+      refreshModels(false);
     } catch (error) {
       connectionStatus.textContent = 'Сервер не ответил. Настройки не сохранены.';
     }
@@ -286,6 +325,9 @@ const settingsScript = `
   connectionForm.addEventListener('submit', function (event) {
     event.preventDefault();
     saveConnection();
+  });
+  modelsButton.addEventListener('click', function () {
+    refreshModels(true);
   });
   document.getElementById('save').addEventListener('click', savePrompt);
   document.getElementById('today').addEventListener('click', function () {
@@ -316,6 +358,7 @@ const settingsScript = `
   });
 
   load();
+  refreshModels(false);
 `
 
 // checkScript is the page script for the self-check page.
@@ -600,8 +643,12 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
         </div>
         <div>
           <label class="field" for="model">Модель</label>
-          <input class="input" id="model" type="text" value="{{.Model}}" autocapitalize="off" autocorrect="off" spellcheck="false">
-          <p class="hint">Идентификатор модели передаётся в каждом запросе к API.</p>
+          <input class="input" id="model" type="text" list="model-options" value="{{.Model}}" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="model-hint">
+          <datalist id="model-options"></datalist>
+          <div class="row">
+            <button class="btn btn-ghost" id="models-refresh" type="button" aria-label="Обновить список моделей">Обновить список</button>
+          </div>
+          <p class="hint" id="model-hint" role="status">Модель передаётся в каждом запросе к API. Список моделей подгружается с сервера, можно вписать вручную.</p>
         </div>
       </div>
 

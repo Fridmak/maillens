@@ -14,6 +14,7 @@ import (
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/digest"
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/llm"
 )
 
 type depsFixture struct {
@@ -23,10 +24,14 @@ type depsFixture struct {
 	savedAPIKey     string
 	setupCalls      int
 	setupErr        error
+	configSaves     int
 	passwordSet     bool
 	apiKeySet       bool
 	loadConfigErr   error
 	instructionsErr error
+	models          []string
+	modelsErr       error
+	modelsCalls     int
 	markUID         string
 	runCalls        int
 	runBusy         bool
@@ -68,6 +73,7 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 			return cfg, nil
 		},
 		SaveConfig: func(cfg config.Config) error {
+			fixture.configSaves++
 			fixture.savedConfig = cfg
 			return nil
 		},
@@ -83,6 +89,10 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 		},
 		SecretStatus: func() (passwordSet, apiKeySet bool) {
 			return fixture.passwordSet, fixture.apiKeySet
+		},
+		Models: func(context.Context) ([]string, error) {
+			fixture.modelsCalls++
+			return fixture.models, fixture.modelsErr
 		},
 		Instructions: func() (string, error) { return "инструкция", fixture.instructionsErr },
 		SaveInstructions: func(text string) error {
@@ -181,6 +191,27 @@ func TestSettingsAndPrompt(t *testing.T) {
 	foreign := do(t, server, http.MethodPost, "/api/prompt", `{"cutoff":""}`, map[string]string{"Origin": "http://evil.example"})
 	if foreign.Code != http.StatusForbidden {
 		t.Fatalf("foreign origin: %d", foreign.Code)
+	}
+}
+
+func TestSavePromptWithoutConfig(t *testing.T) {
+	server, fixture := newServer(t)
+	// The prompt form sends only the textarea: it must work before the
+	// account is filled in, so SaveConfig is not called at all.
+	if response := do(t, server, http.MethodPost, "/api/prompt", `{"prompt":"только промпт"}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("prompt only: %d %s", response.Code, response.Body.String())
+	}
+	if fixture.savedPrompt != "только промпт" {
+		t.Fatalf("prompt=%q", fixture.savedPrompt)
+	}
+	if fixture.configSaves != 0 {
+		t.Fatalf("prompt-only save touched config %d times", fixture.configSaves)
+	}
+	if response := do(t, server, http.MethodPost, "/api/prompt", `{"prompt":"с моделью","model":"m3"}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("prompt with model: %d", response.Code)
+	}
+	if fixture.configSaves != 1 || fixture.savedConfig.LLM.Model != "m3" {
+		t.Fatalf("legacy client did not save the model: calls=%d cfg=%+v", fixture.configSaves, fixture.savedConfig)
 	}
 }
 
@@ -419,6 +450,107 @@ func TestSettingsPageDoesNotEchoSecrets(t *testing.T) {
 	}
 	if !strings.Contains(body, `id="api-key-state">не задан</span>`) {
 		t.Error("api key status is not shown as missing")
+	}
+}
+
+func TestModelsEndpoint(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.models = []string{"model-b", "model-a"}
+	response := do(t, server, http.MethodGet, "/api/models", "", nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("models: %d %s", response.Code, response.Body.String())
+	}
+	var payload struct {
+		Models []string `json:"models"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("models json: %v", err)
+	}
+	if len(payload.Models) != 2 || payload.Models[0] != "model-b" || payload.Models[1] != "model-a" {
+		t.Fatalf("models=%v", payload.Models)
+	}
+	if fixture.modelsCalls != 1 {
+		t.Fatalf("models calls=%d", fixture.modelsCalls)
+	}
+}
+
+func TestModelsEmptyList(t *testing.T) {
+	server, _ := newServer(t)
+	response := do(t, server, http.MethodGet, "/api/models", "", nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("models: %d", response.Code)
+	}
+	if !strings.Contains(response.Body.String(), `"models":[]`) {
+		t.Fatalf("empty list must be an array: %s", response.Body.String())
+	}
+}
+
+func TestModelsMissingKey(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.modelsErr = llm.ErrMissingAPIKey
+	response := do(t, server, http.MethodGet, "/api/models", "", nil)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("missing key: %d %s", response.Code, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), "Ключ API не задан") {
+		t.Fatalf("body=%s", response.Body.String())
+	}
+}
+
+func TestModelsProviderError(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.modelsErr = errors.New("llm: models http 503 Service Unavailable")
+	response := do(t, server, http.MethodGet, "/api/models", "", nil)
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("provider error: %d %s", response.Code, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), `"detail"`) || !strings.Contains(response.Body.String(), "503") {
+		t.Fatalf("body=%s", response.Body.String())
+	}
+}
+
+func TestModelsNotConfigured(t *testing.T) {
+	server, _ := newServer(t)
+	server.deps.Models = nil
+	response := do(t, server, http.MethodGet, "/api/models", "", nil)
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("models without callback: %d", response.Code)
+	}
+}
+
+func TestAPIKeyNeverInResponses(t *testing.T) {
+	server, fixture := newServer(t)
+	const apiKey = "super-secret-api-key"
+	fixture.savedConfig = config.Default()
+	fixture.savedConfig.Email = "user@example.com"
+	fixture.savedConfig.LLM.APIKeyFile = `C:\private\api.key`
+	fixture.savedAPIKey = apiKey
+	fixture.apiKeySet = true
+	fixture.models = []string{"model-a"}
+	fixture.modelsErr = errors.New("llm: models http 500 Internal Server Error")
+
+	requests := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/settings", ""},
+		{http.MethodGet, "/api/settings", ""},
+		{http.MethodGet, "/api/models", ""},
+		{http.MethodGet, "/api/prompt", ""},
+		{http.MethodGet, "/api/digest", ""},
+		{http.MethodGet, "/health", ""},
+		{http.MethodPost, "/api/settings", `{"email":"user@example.com","api_key":"super-secret-api-key"}`},
+		{http.MethodPost, "/api/prompt", `{"prompt":"инструкция"}`},
+	}
+	for _, request := range requests {
+		response := do(t, server, request.method, request.path, request.body, nil)
+		if request.path == "/api/models" && response.Code != http.StatusBadGateway {
+			t.Fatalf("%s %s: %d", request.method, request.path, response.Code)
+		}
+		if strings.Contains(response.Body.String(), apiKey) || strings.Contains(response.Body.String(), `C:\private`) {
+			t.Errorf("%s %s leaks the key or its path: %s", request.method, request.path, response.Body.String())
+		}
 	}
 }
 

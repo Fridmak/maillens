@@ -46,6 +46,7 @@ type App struct {
 	journal      *sqlite.Store
 	dbPath       string
 	customModel  digest.Model
+	listModels   func(ctx context.Context, cfg config.Config) ([]string, error)
 	notifier     notify.Notifier
 	lockPath     string
 	digestURL    string
@@ -65,6 +66,7 @@ type options struct {
 	dialMailbox  func(ctx context.Context) (digest.Mailbox, error)
 	parseItems   digest.ParseItems
 	local        digest.LocalClassifier
+	listModels   func(ctx context.Context, cfg config.Config) ([]string, error)
 	lenient      bool
 }
 
@@ -104,6 +106,15 @@ func WithParseItems(parse digest.ParseItems) Option {
 // WithLocalClassifier replaces the keyword fallback.
 func WithLocalClassifier(local digest.LocalClassifier) Option {
 	return func(o *options) { o.local = local }
+}
+
+// WithModelLister replaces the provider model listing.
+//
+// The lister receives the current configuration snapshot on every call, so a
+// base URL or key saved on the settings page applies without a restart. Tests
+// use it to inspect the configuration without a network request.
+func WithModelLister(lister func(ctx context.Context, cfg config.Config) ([]string, error)) Option {
+	return func(o *options) { o.listModels = lister }
 }
 
 // WithLenientConfig lets the server start with an incomplete configuration.
@@ -176,7 +187,7 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		return nil, err
 	}
 
-	dial := custom.dialMailbox
+	dial := optsDial(opts)
 	if dial == nil {
 		dial = func(ctx context.Context) (digest.Mailbox, error) {
 			// Read the configuration on every dial: the settings page can
@@ -226,6 +237,7 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 	}
 
 	application.customModel = custom.model
+	application.listModels = custom.listModels
 	application.baseDeps = digest.Deps{
 		Mailboxes:    dial,
 		ParseItems:   parseItems,
@@ -385,7 +397,7 @@ func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error {
 }
 
 // saveSecret writes one credential file under the data directory and returns
-// its absolute path. The directory and file are private to the user.
+// its absolute path. The directory and the file are private to the user.
 func (a *App) saveSecret(name, value string) (string, error) {
 	dir := filepath.Join(a.dataDir, "credentials")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -434,6 +446,30 @@ func (a *App) SecretStatus() (passwordSet, apiKeySet bool) {
 	password, passwordErr := secrets.Password(cfg)
 	apiKey, apiKeyErr := secrets.APIKey(cfg)
 	return passwordErr == nil && password != "", apiKeyErr == nil && apiKey != ""
+}
+
+// Models returns the model identifiers the configured provider advertises.
+//
+// The current configuration snapshot is read on every call, so a base URL,
+// model or key saved on the settings page applies without a restart. A missing
+// key returns an error that wraps llm.ErrMissingAPIKey; a provider failure is
+// returned as is and never contains the key.
+func (a *App) Models(ctx context.Context) ([]string, error) {
+	cfg := a.configSnapshot()
+	if a.listModels != nil {
+		return a.listModels(ctx, cfg)
+	}
+	key, err := secrets.APIKey(cfg)
+	if err != nil || strings.TrimSpace(key) == "" {
+		return nil, fmt.Errorf("app: API key is not configured: %w", llm.ErrMissingAPIKey)
+	}
+	client := llm.New(llm.Options{
+		BaseURL:   cfg.LLM.BaseURL,
+		APIKey:    key,
+		Model:     cfg.LLM.Model,
+		MaxTokens: cfg.LLM.MaxTokens,
+	})
+	return client.Models(ctx)
 }
 
 // Instructions returns the editable prompt instruction.
@@ -644,6 +680,7 @@ func (a *App) NewServer() *httpapi.Server {
 		SaveConfig:       a.SaveConfig,
 		SaveSetup:        a.SaveSetup,
 		SecretStatus:     a.SecretStatus,
+		Models:           a.Models,
 		Instructions:     a.Instructions,
 		SaveInstructions: a.SaveInstructions,
 		Contract:         prompt.Contract,

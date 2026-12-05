@@ -20,6 +20,7 @@ import (
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/digest"
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/llm"
 	"github.com/Fridmak/maillens/internal/web"
 )
 
@@ -49,6 +50,7 @@ type Deps struct {
 	SaveConfig       func(config.Config) error
 	SaveSetup        func(config.Config, string, string) error
 	SecretStatus     func() (passwordSet, apiKeySet bool)
+	Models           func(ctx context.Context) ([]string, error)
 	Instructions     func() (string, error)
 	SaveInstructions func(text string) error
 	Contract         string
@@ -127,6 +129,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/digest", s.handleDigest)
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	mux.HandleFunc("POST /api/settings", s.handleSaveSettings)
+	mux.HandleFunc("GET /api/models", s.handleModels)
 	mux.HandleFunc("GET /api/prompt", s.handleGetPrompt)
 	mux.HandleFunc("POST /api/prompt", s.handleSavePrompt)
 	mux.HandleFunc("POST /api/mark", s.handleMark)
@@ -374,6 +377,31 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		_ = s.deps.RunAsync(false)
 	}
 	writeJSON(w, map[string]string{"status": "ok"}, http.StatusOK)
+}
+
+// handleModels lists the models the configured provider advertises.
+//
+// A missing key is a user error with an actionable message; a provider
+// failure is a gateway error that carries the provider text. Neither answer
+// contains the key.
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Models == nil {
+		writeJSON(w, map[string]string{"detail": "Список моделей не настроен."}, http.StatusInternalServerError)
+		return
+	}
+	models, err := s.deps.Models(r.Context())
+	if err != nil {
+		if errors.Is(err, llm.ErrMissingAPIKey) {
+			writeJSON(w, map[string]string{"detail": "Ключ API не задан. Впишите его в настройках."}, http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, map[string]string{"detail": err.Error()}, http.StatusBadGateway)
+		return
+	}
+	if models == nil {
+		models = []string{}
+	}
+	writeJSON(w, map[string]any{"models": models}, http.StatusOK)
 }
 
 // applySettings copies the present payload fields onto cfg.

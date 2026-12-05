@@ -55,6 +55,7 @@ type Options struct { BaseURL, APIKey, Model string; MaxTokens int; Timeout time
 type Result struct { Content string; Usage Usage; Cost float64 }
 func New(opts Options) *Client
 func (c *Client) Complete(ctx context.Context, prompt string) (Result, error) // повтор с удвоенным MaxTokens
+func (c *Client) Models(ctx context.Context) ([]string, error) // GET /models, 20 с, 1 MiB, сортировка и дедупликация
 func ParseItems(content string, messages []domain.Message) ([]domain.Item, error) // строгая валидация
 
 // prompt
@@ -97,17 +98,33 @@ func (s *Service) MarkRead(ctx context.Context, uid string, paths Paths, history
 func New(deps Deps) *Server
 func (s *Server) SetToken(token string) // мобильная сессия: header -> HttpOnly cookie
 func (s *Server) Handler() http.Handler // все маршруты под Host/Origin guard, token и security headers
-func (s *Server) Listen(port int) (net.Listener, error) // 0 выбирает свободный порт
+func (s *Server) Listen(port int) (net.Listener, error)
 func (s *Server) Serve(listener net.Listener) error
+
+// app
+func Build(cfgPath string, opts ...Option) (*App, error)
+func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error // сначала валидация, потом секреты и config.json
+func (a *App) SecretStatus() (passwordSet, apiKeySet bool) // только флаги, без значений
+func (a *App) Models(ctx context.Context) ([]string, error) // текущий снимок конфига и ключ из secrets.APIKey
 ```
+
+## Настройки
+
+- `GET /api/settings` отдаёт `email`, `imap_host`, `days_back`, `cutoff_date`, `max_emails`, `body_chars`, `min_interval_minutes`, `daily_email_limit`, `llm` и флаги `password_set`, `api_key_set`. Полей с путями и значениями секретов в ответе нет.
+- `POST /api/settings` принимает частичный набор: `nil` сохраняет текущее значение, пустые `password` и `api_key` оставляют прежние файлы. Обработчик валидирует конфиг до `SaveSetup`, поэтому отклонённая форма не трогает ни конфиг, ни секреты.
+- `SaveSetup` пишет `credentials/gmail.password` и `credentials/api.key` с правами 0600 и кладёт в `config.json` только пути.
+- `GET /api/models` идёт через `Deps.Models`: 200 с `{"models":[...]}`, 400 без ключа, 502 при ошибке провайдера с `{"detail":"..."}`. Ключ не попадает ни в ответ, ни в текст ошибки.
+- `POST /api/prompt` сначала сохраняет инструкцию и вызывает `SaveConfig` только для legacy-полей `model`, `cutoff`, `max_emails`: промпт можно сохранить до заполнения аккаунта.
+- Список моделей на странице только заполняет `datalist`: ручной ввод остаётся рабочим, при ошибке модели остаётся текущее значение.
 
 ## Android
 
-`mobile.Start(dataDir)` создаёт `config.json` при первом запуске, поднимает приложение с неполным конфигом (`app.WithLenientConfig`), слушает `127.0.0.1:0` и отдаёт Java-стороне URL и токен.
+`mobile.Start(dataDir)` создаёт `config.json` при первом запуске, поднимает приложение с неполным конфигом (`app.WithLenientConfig`), слушает `127.0.0.1:0` и отдаёт Java-стороне URL, токен и часовой пояс.
 
 - `gomobile bind` собирает `mobile/android/app/libs/maillens.aar` для `android/arm64`, Gradle кладёт его в WebView-приложение `com.fridmak.maillens`.
 - Первый запрос WebView несёт `X-Maillens-Token`; сервер ставит HttpOnly-cookie `maillens_session` и проверяет её на каждом маршруте сравнением constant-time.
 - `MainActivity` держит в WebView только origin приложения, остальные http(s)-ссылки открывает в браузере, а `file:`, `intent:`, `javascript:` блокирует. `allowBackup=false`, cleartext разрешён только для `127.0.0.1`.
+- `StartAt` получает IANA-зону и запасное смещение из Java: Go на Android считает `time.Local` равным UTC, а встроенный tzdata может быть недоступен.
 - `app.SaveSetup` пишет `credentials/gmail.password` и `credentials/api.key` с правами 0600 и обновляет `config.json`; `SecretStatus` отдаёт только булевы флаги.
 - Фоновой службы нет: сервер живёт, пока открыта Activity, и останавливается в `onDestroy`.
 

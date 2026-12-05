@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +17,7 @@ import (
 	"github.com/Fridmak/maillens/internal/digest"
 	"github.com/Fridmak/maillens/internal/domain"
 	"github.com/Fridmak/maillens/internal/httpapi"
+	"github.com/Fridmak/maillens/internal/llm"
 )
 
 type fakeMailbox struct {
@@ -358,7 +361,7 @@ func TestSaveSetupWritesCredentials(t *testing.T) {
 		t.Fatalf("api key file=%q err=%v", apiKey, err)
 	}
 	// Windows reports a synthesized file mode, so the permission bits are
-	// only meaningful on Unix-like systems, including Android.
+	// only meaningful on Unix-like systems.
 	if runtime.GOOS != "windows" {
 		for _, path := range []string{passwordPath, apiKeyPath} {
 			info, statErr := os.Stat(path)
@@ -417,6 +420,163 @@ func TestSaveSetupRejectsInvalidConfig(t *testing.T) {
 	}
 	if loaded.Email != "user@example.com" {
 		t.Fatalf("config was changed after a rejected save: %+v", loaded)
+	}
+}
+
+func TestSettingsAndModelsThroughServer(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Email = "user@example.com"
+	cfg.LLM.APIKeyFile = ""
+	cfg.LLM.APIKeyEnv = "MAILDIGEST_TEST_MISSING"
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	application, err := Build(cfgPath, WithModelLister(func(context.Context, config.Config) ([]string, error) {
+		return []string{"model-a", "model-b"}, nil
+	}))
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer application.Close()
+	// A recent run keeps the background start after a settings save on the
+	// interval check, so the test never dials IMAP.
+	usage := `{"last_run":"` + time.Now().UTC().Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(application.Paths().UsageJSON, []byte(usage), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := application.NewServer().Handler()
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
+		request.Host = "127.0.0.1:47821"
+		if body != "" {
+			request.Header.Set("Content-Type", "application/json")
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	save := call(http.MethodPost, "/api/settings", `{
+		"email": "user@example.com",
+		"password": "app-password",
+		"api_key": "api-key",
+		"llm": {"model": "model-2"}
+	}`)
+	if save.Code != http.StatusOK {
+		t.Fatalf("save settings: %d %s", save.Code, save.Body.String())
+	}
+	passwordPath := filepath.Join(application.dataDir, "credentials", "gmail.password")
+	apiKeyPath := filepath.Join(application.dataDir, "credentials", "api.key")
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if reloaded.PasswordFile != passwordPath || reloaded.LLM.APIKeyFile != apiKeyPath {
+		t.Fatalf("stored paths: %q %q", reloaded.PasswordFile, reloaded.LLM.APIKeyFile)
+	}
+	if reloaded.LLM.Model != "model-2" {
+		t.Fatalf("stored model=%q", reloaded.LLM.Model)
+	}
+	if passwordSet, apiKeySet := application.SecretStatus(); !passwordSet || !apiKeySet {
+		t.Fatalf("statuses: password=%v api_key=%v", passwordSet, apiKeySet)
+	}
+
+	settings := call(http.MethodGet, "/api/settings", "")
+	if settings.Code != http.StatusOK {
+		t.Fatalf("get settings: %d", settings.Code)
+	}
+	if !strings.Contains(settings.Body.String(), `"password_set":true`) ||
+		!strings.Contains(settings.Body.String(), `"api_key_set":true`) {
+		t.Fatalf("settings do not report the saved secrets: %s", settings.Body.String())
+	}
+	if !strings.Contains(settings.Body.String(), `"model":"model-2"`) {
+		t.Fatalf("settings do not report the saved model: %s", settings.Body.String())
+	}
+
+	models := call(http.MethodGet, "/api/models", "")
+	if models.Code != http.StatusOK || !strings.Contains(models.Body.String(), `"model-a"`) {
+		t.Fatalf("models: %d %s", models.Code, models.Body.String())
+	}
+	for _, response := range []*httptest.ResponseRecorder{save, settings, models} {
+		body := response.Body.String()
+		if strings.Contains(body, "app-password") || strings.Contains(body, "MAILDIGEST_TEST_MISSING") {
+			t.Fatalf("response leaks a secret: %s", body)
+		}
+		if strings.Contains(body, passwordPath) || strings.Contains(body, apiKeyPath) {
+			t.Fatalf("response leaks a secret path: %s", body)
+		}
+	}
+}
+
+func TestModelsUsesCurrentConfig(t *testing.T) {
+	var seen config.Config
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Email = "user@example.com"
+	cfg.LLM.Model = "model-before"
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	application, err := Build(cfgPath, WithModelLister(func(_ context.Context, current config.Config) ([]string, error) {
+		seen = current
+		return []string{"model-a", "model-before"}, nil
+	}))
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer application.Close()
+
+	models, err := application.Models(context.Background())
+	if err != nil {
+		t.Fatalf("models: %v", err)
+	}
+	if len(models) != 2 || models[1] != "model-before" {
+		t.Fatalf("models = %v", models)
+	}
+	if seen.LLM.Model != "model-before" {
+		t.Fatalf("lister saw model %q", seen.LLM.Model)
+	}
+
+	// A settings save must be visible to the next listing without a restart.
+	updated := application.Config()
+	updated.LLM.Model = "model-after"
+	if err := application.SaveConfig(updated); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	if _, err := application.Models(context.Background()); err != nil {
+		t.Fatalf("models after save: %v", err)
+	}
+	if seen.LLM.Model != "model-after" {
+		t.Fatalf("lister saw stale model %q", seen.LLM.Model)
+	}
+}
+
+func TestModelsRequiresAPIKey(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Email = "user@example.com"
+	cfg.LLM.APIKeyEnv = "MAILDIGEST_TEST_MISSING"
+	cfg.LLM.APIKeyFile = ""
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	application, err := Build(cfgPath)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer application.Close()
+
+	models, err := application.Models(context.Background())
+	if err == nil || !errors.Is(err, llm.ErrMissingAPIKey) {
+		t.Fatalf("models=%v error=%v, want ErrMissingAPIKey", models, err)
+	}
+	if strings.Contains(err.Error(), "MAILDIGEST_TEST_MISSING") {
+		t.Fatalf("error leaks the key source: %v", err)
 	}
 }
 

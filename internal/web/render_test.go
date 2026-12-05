@@ -263,7 +263,7 @@ func TestRenderSettings(t *testing.T) {
 	markers := []string{
 		"Настройки",
 		"Подключение",
-		`id="model" type="text" value="test-model"`,
+		`id="model" type="text" list="model-options" value="test-model"`,
 		`id="count" type="number" min="1" max="100" step="1" value="7"`,
 		`id="cutoff" type="date" value="2026-12-01"`,
 		`id="today"`,
@@ -308,7 +308,7 @@ func TestRenderSettingsDefaults(t *testing.T) {
 	if !strings.Contains(page, "Ограничения по дате нет.") {
 		t.Error("empty cutoff status is missing")
 	}
-	if !strings.Contains(page, `id="model" type="text" value="deepseek-v4.1-flash"`) {
+	if !strings.Contains(page, `id="model" type="text" list="model-options" value="deepseek-v4.1-flash"`) {
 		t.Error("model input is not rendered")
 	}
 	if !strings.Contains(page, `value="imap.gmail.com"`) {
@@ -316,6 +316,9 @@ func TestRenderSettingsDefaults(t *testing.T) {
 	}
 	if !strings.Contains(page, `id="email" type="email" required placeholder="you@gmail.com" value=""`) {
 		t.Error("empty email is not rendered as an empty required field")
+	}
+	if !strings.Contains(page, `value="https://opencode.ai/inference/go/v1"`) {
+		t.Error("empty config does not fall back to the default API address")
 	}
 }
 
@@ -362,6 +365,34 @@ func TestRenderSettingsConnectionPanel(t *testing.T) {
 		if strings.Contains(tag, "value=") {
 			t.Errorf("secret input %q carries a value attribute: %s", id, tag)
 		}
+	}
+}
+
+func TestRenderSettingsModelList(t *testing.T) {
+	cfg := config.Default()
+	cfg.LLM.Model = "current-model"
+	page := RenderSettings(cfg, "", "", false, false)
+	markers := []string{
+		`<datalist id="model-options"></datalist>`,
+		`id="models-refresh" type="button"`,
+		`aria-describedby="model-hint"`,
+		`aria-label="Обновить список моделей"`,
+		`id="model-hint" role="status"`,
+		`value="current-model"`,
+		"/api/models",
+	}
+	for _, marker := range markers {
+		if !strings.Contains(page, marker) {
+			t.Errorf("settings page is missing marker %q", marker)
+		}
+	}
+	// The input keeps the manual value: the datalist only suggests options.
+	modelTag := tagWithID(t, page, "model")
+	if !strings.Contains(modelTag, `list="model-options"`) || !strings.Contains(modelTag, `value="current-model"`) {
+		t.Errorf("model input does not keep the current value and the datalist link: %s", modelTag)
+	}
+	if strings.Contains(modelTag, "<select") {
+		t.Error("model input became a strict select")
 	}
 }
 

@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -442,5 +443,195 @@ func TestCompleteTimeout(t *testing.T) {
 	_, err := client.Complete(context.Background(), "prompt")
 	if err == nil || !strings.Contains(err.Error(), "send request") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestModelsSuccess(t *testing.T) {
+	rec := &recorder{}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		rec.capture(request)
+		writeJSON(writer, `{"data":[
+			{"id": "model-b"},
+			{"id": "model-a"},
+			{"id": "model-b"},
+			{"id": "   "},
+			{"id": ""}
+		]}`)
+	}))
+	defer server.Close()
+
+	client := New(Options{BaseURL: server.URL + "/", APIKey: "sk-test", Timeout: 5 * time.Second})
+	models, err := client.Models(context.Background())
+	if err != nil {
+		t.Fatalf("Models: %v", err)
+	}
+	if len(models) != 2 || models[0] != "model-a" || models[1] != "model-b" {
+		t.Fatalf("models = %v", models)
+	}
+
+	requests := rec.all()
+	if len(requests) != 1 {
+		t.Fatalf("requests = %d", len(requests))
+	}
+	request := requests[0]
+	if request.method != http.MethodGet || request.path != "/models" {
+		t.Fatalf("request = %s %s", request.method, request.path)
+	}
+	if got := request.header.Get("Authorization"); got != "Bearer sk-test" {
+		t.Fatalf("Authorization = %q", got)
+	}
+	if got := request.header.Get("Accept"); got != "application/json" {
+		t.Fatalf("Accept = %q", got)
+	}
+	if len(request.body) != 0 {
+		t.Fatalf("body = %q, want empty", request.body)
+	}
+}
+
+func TestModelsAlternativeShapes(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want []string
+	}{
+		{"strings", `{"models":["z-model","a-model","a-model",""]}`, []string{"a-model", "z-model"}},
+		{"objects", `{"models":[{"id":"m-model"},{"id":"b-model"}]}`, []string{"b-model", "m-model"}},
+		{"both", `{"data":[{"id":"data-model"}],"models":["list-model"]}`, []string{"data-model", "list-model"}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				writeJSON(writer, testCase.body)
+			}))
+			defer server.Close()
+
+			client := New(Options{BaseURL: server.URL, APIKey: "sk-test", Timeout: 5 * time.Second})
+			models, err := client.Models(context.Background())
+			if err != nil {
+				t.Fatalf("Models: %v", err)
+			}
+			if strings.Join(models, ",") != strings.Join(testCase.want, ",") {
+				t.Fatalf("models = %v, want %v", models, testCase.want)
+			}
+		})
+	}
+}
+
+func TestModelsEmptyList(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writeJSON(writer, `{"data":[]}`)
+	}))
+	defer server.Close()
+
+	client := New(Options{BaseURL: server.URL, APIKey: "sk-test", Timeout: 5 * time.Second})
+	models, err := client.Models(context.Background())
+	if err != nil {
+		t.Fatalf("Models: %v", err)
+	}
+	if len(models) != 0 {
+		t.Fatalf("models = %v", models)
+	}
+}
+
+func TestModelsUnauthorized(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(writer, "unauthorized key sk-test")
+	}))
+	defer server.Close()
+
+	client := New(Options{BaseURL: server.URL, APIKey: "sk-test", Timeout: 5 * time.Second})
+	_, err := client.Models(context.Background())
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	message := err.Error()
+	if !strings.Contains(message, "401") {
+		t.Fatalf("error = %q, want the status", message)
+	}
+	if strings.Contains(message, "sk-test") || strings.Contains(message, "unauthorized") {
+		t.Fatalf("error leaks the key or the body: %q", message)
+	}
+}
+
+func TestModelsBrokenJSON(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writeJSON(writer, `{"data": [`)
+	}))
+	defer server.Close()
+
+	client := New(Options{BaseURL: server.URL, APIKey: "sk-test", Timeout: 5 * time.Second})
+	_, err := client.Models(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "decode models") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestModelsUnexpectedEntry(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writeJSON(writer, `{"models":[42]}`)
+	}))
+	defer server.Close()
+
+	client := New(Options{BaseURL: server.URL, APIKey: "sk-test", Timeout: 5 * time.Second})
+	_, err := client.Models(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "unexpected models entry") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestModelsTooLarge(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		_, _ = io.WriteString(writer, strings.Repeat("x", modelsBodyLimit+1))
+	}))
+	defer server.Close()
+
+	client := New(Options{BaseURL: server.URL, APIKey: "sk-test", Timeout: 5 * time.Second})
+	_, err := client.Models(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestModelsRefusesForeignRedirect(t *testing.T) {
+	foreignCalled := make(chan struct{}, 1)
+	foreign := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		foreignCalled <- struct{}{}
+		writeJSON(writer, `{"data":[{"id":"leak"}]}`)
+	}))
+	defer foreign.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, foreign.URL+"/models", http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+
+	client := New(Options{BaseURL: server.URL, APIKey: "sk-test", Timeout: 5 * time.Second})
+	_, err := client.Models(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "redirect to another host refused") {
+		t.Fatalf("error = %v", err)
+	}
+	select {
+	case <-foreignCalled:
+		t.Fatal("the key was sent to a foreign host")
+	default:
+	}
+}
+
+func TestModelsRequiresKey(t *testing.T) {
+	client := New(Options{BaseURL: "https://example.com/v1", Timeout: time.Second})
+	_, err := client.Models(context.Background())
+	if !errors.Is(err, ErrMissingAPIKey) {
+		t.Fatalf("error = %v, want ErrMissingAPIKey", err)
+	}
+}
+
+func TestModelsRequestErrors(t *testing.T) {
+	empty := New(Options{APIKey: "sk-test", Timeout: time.Second})
+	if _, err := empty.Models(context.Background()); err == nil || !strings.Contains(err.Error(), "base url is empty") {
+		t.Fatalf("empty base url error = %v", err)
+	}
+	broken := New(Options{BaseURL: "://bad", APIKey: "sk-test", Timeout: time.Second})
+	if _, err := broken.Models(context.Background()); err == nil || !strings.Contains(err.Error(), "create models request") {
+		t.Fatalf("broken base url error = %v", err)
 	}
 }
