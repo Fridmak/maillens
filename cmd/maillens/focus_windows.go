@@ -33,6 +33,12 @@ var (
 	focusFound          uintptr
 )
 
+// detachConsole releases the console window so the server keeps running
+// without a visible terminal.
+func detachConsole() {
+	procFreeConsole.Call()
+}
+
 // focusMailLens focuses the existing MailLens app window, or opens a new
 // app-mode window when none is visible.
 func focusMailLens(args []string) {

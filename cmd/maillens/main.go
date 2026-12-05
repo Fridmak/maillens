@@ -37,6 +37,7 @@ func run() error {
 		remove     = flag.Bool("remove-autostart", false, "remove the Startup shortcut")
 		showVer    = flag.Bool("version", false, "print the build version and exit")
 		focus      = flag.Bool("focus", false, "focus the running app window")
+		background = flag.Bool("background", false, "detach from the console and keep running")
 	)
 	flag.Parse()
 
@@ -47,6 +48,9 @@ func run() error {
 	if *focus {
 		focusMailLens(flag.Args())
 		return nil
+	}
+	if *background {
+		detachConsole()
 	}
 	if err := registerProtocol(); err != nil {
 		fmt.Fprintln(os.Stderr, "maillens: register protocol:", err)
@@ -213,7 +217,7 @@ func installAutostart(application *app.App) error {
 	content := "@echo off\r\n" +
 		"chcp 65001 >nul\r\n" +
 		"cd /d \"" + application.BaseDir() + "\"\r\n" +
-		"start \"\" \"" + executable + "\" --config \"" + configPath + "\"\r\n"
+		"start \"\" \"" + executable + "\" --background --config \"" + configPath + "\"\r\n"
 	if err := os.WriteFile(launcher, []byte(content), 0o600); err != nil { // #nosec G703 -- path under LOCALAPPDATA
 		return fmt.Errorf("write launcher: %w", err)
 	}
