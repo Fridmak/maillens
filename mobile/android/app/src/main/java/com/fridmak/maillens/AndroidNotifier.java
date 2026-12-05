@@ -34,27 +34,31 @@ final class AndroidNotifier implements Notifier {
         if (manager == null) {
             return;
         }
-        int id = nextId.incrementAndGet();
-        Intent open = new Intent(context, MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        if (url != null && !url.trim().isEmpty()) {
-            open.setData(Uri.parse(url));
+        try {
+            int id = nextId.incrementAndGet();
+            Intent open = new Intent(context, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            if (url != null && !url.trim().isEmpty()) {
+                open.setData(Uri.parse(url));
+            }
+            PendingIntent content = PendingIntent.getActivity(context, id, open,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            String text = body;
+            if (text != null && text.startsWith("Открыть http")) {
+                text = "Нажмите, чтобы открыть дайджест.";
+            }
+            Notification notification = new Notification.Builder(context, MailLensService.CHANNEL_MAIL)
+                    .setSmallIcon(R.drawable.ic_notification)
+                    .setContentTitle(title)
+                    .setContentText(text)
+                    .setStyle(new Notification.BigTextStyle().bigText(text))
+                    .setAutoCancel(true)
+                    .setContentIntent(content)
+                    .setCategory(Notification.CATEGORY_EMAIL)
+                    .build();
+            manager.notify(id, notification);
+        } catch (RuntimeException ignored) {
+            // A missing permission or a vendor policy must not kill the run.
         }
-        PendingIntent content = PendingIntent.getActivity(context, id, open,
-                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        String text = body;
-        if (text != null && text.startsWith("Открыть http")) {
-            text = "Нажмите, чтобы открыть дайджест.";
-        }
-        Notification notification = new Notification.Builder(context, MailLensService.CHANNEL_MAIL)
-                .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle(title)
-                .setContentText(text)
-                .setStyle(new Notification.BigTextStyle().bigText(text))
-                .setAutoCancel(true)
-                .setContentIntent(content)
-                .setCategory(Notification.CATEGORY_EMAIL)
-                .build();
-        manager.notify(id, notification);
     }
 }

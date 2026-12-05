@@ -128,10 +128,10 @@ func (a *App) Models(ctx context.Context) ([]string, error) // текущий с
 
 - `gomobile bind` собирает `mobile/android/app/libs/maillens.aar` для `android/arm64`, Gradle кладёт его в WebView-приложение `com.fridmak.maillens`.
 - Первый запрос WebView несёт `X-Maillens-Token`; сервер ставит HttpOnly-cookie `maillens_session` и проверяет её на каждом маршруте сравнением constant-time.
-- `MainActivity` держит в WebView только origin приложения, остальные http(s)-ссылки открывает в браузере, а `file:`, `intent:`, `javascript:` блокирует. `allowBackup=false`, cleartext разрешён только для `127.0.0.1`.
+- `MainActivity` держит в WebView только origin приложения, остальные http(s)-ссылки открывает через системный обработчик (Gmail для `mail.google.com`), а `file:`, `intent:`, `javascript:` блокирует. `allowBackup=false`, cleartext разрешён только для `127.0.0.1`.
 - `StartAt` получает IANA-зону и запасное смещение из Java: Go на Android считает `time.Local` равным UTC, а встроенный tzdata может быть недоступен.
 - `app.SaveSetup` пишет `credentials/gmail.password` и `credentials/api.key` с правами 0600 и обновляет `config.json`; `SecretStatus` отдаёт только булевы флаги.
-- Фоновой службы нет: сервер живёт, пока открыта Activity, и останавливается в `onDestroy`.
+- `MailLensService` — foreground-служба с постоянным уведомлением: владеет единственным Go-приложением, переживает закрытие Activity и запускает фоновый сбор. Activity только привязывается к службе. Действие «Остановить» останавливает сервер и службу.
 
 ## Секреты
 

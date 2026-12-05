@@ -36,6 +36,13 @@ var ErrTooSoon = errors.New("app: previous run is too recent")
 type App struct {
 	cfgMu        sync.RWMutex
 	cfg          config.Config
+	runMu        sync.Mutex
+	runCtx       context.Context
+	runCancel    context.CancelFunc
+	runWG        sync.WaitGroup
+	runBusy      bool
+	pendingForce bool
+	closing      bool
 	cfgPath      string
 	baseDir      string
 	dataDir      string
@@ -174,9 +181,12 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 	if version == "" {
 		version = "1.0"
 	}
+	runCtx, runCancel := context.WithCancel(context.Background())
 	application := &App{
 		cfg:          cfg,
 		version:      version,
+		runCtx:       runCtx,
+		runCancel:    runCancel,
 		cfgPath:      absolute,
 		baseDir:      baseDir,
 		dataDir:      dataDir,
@@ -301,8 +311,18 @@ func (a *App) importLegacyState(ctx context.Context) error {
 	return nil
 }
 
-// Close releases the journal database.
+// Close cancels background runs, waits for them and releases the journal.
+//
+// Waiting prevents the database from being closed under a running digest.
 func (a *App) Close() error {
+	a.runMu.Lock()
+	a.closing = true
+	a.pendingForce = false
+	a.runMu.Unlock()
+	if a.runCancel != nil {
+		a.runCancel()
+	}
+	a.runWG.Wait()
 	if a.journal == nil {
 		return nil
 	}
@@ -667,16 +687,46 @@ func (a *App) modelFor(cfg config.Config) digest.Model {
 }
 
 // RunAsync starts a run in the background.
+//
+// A forced request that arrives while another run is active is remembered and
+// started after that run finishes, so a changed date window is not lost.
 func (a *App) RunAsync(force bool) error {
-	if a.RunActive() {
+	a.runMu.Lock()
+	if a.closing {
+		a.runMu.Unlock()
+		return errors.New("app: closed")
+	}
+	if a.runBusy || a.RunActive() {
+		if force {
+			a.pendingForce = true
+		}
+		a.runMu.Unlock()
 		return httpapi.ErrBusy
 	}
+	a.runBusy = true
+	a.pendingForce = false
+	a.runMu.Unlock()
+
+	a.runWG.Add(1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer a.runWG.Done()
+		ctx, cancel := context.WithTimeout(a.runCtx, 30*time.Minute)
 		defer cancel()
-		if _, err := a.RunOnce(ctx, false, force); err != nil && !errors.Is(err, ErrTooSoon) {
+		if _, err := a.RunOnce(ctx, false, force); err != nil &&
+			!errors.Is(err, ErrTooSoon) &&
+			!errors.Is(err, httpapi.ErrBusy) &&
+			!errors.Is(err, context.Canceled) {
 			a.Log(fmt.Sprintf("background run: %v", err))
 			_ = a.notifier.Notify("MailLens: ошибка сбора", truncateRunes(err.Error(), 160), a.DigestURL())
+		}
+
+		a.runMu.Lock()
+		a.runBusy = false
+		pending := a.pendingForce && !a.closing
+		a.pendingForce = false
+		a.runMu.Unlock()
+		if pending {
+			_ = a.RunAsync(true)
 		}
 	}()
 	return nil

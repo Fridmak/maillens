@@ -57,9 +57,11 @@ public final class MailLensService extends Service {
 
     private final IBinder binder = new LocalBinder();
     private final AtomicBoolean starting = new AtomicBoolean();
+    private final Object lifecycle = new Object();
     private volatile App app;
     private volatile Listener listener;
     private volatile boolean destroyed;
+    private volatile boolean stopping;
 
     @Override
     public void onCreate() {
@@ -70,11 +72,21 @@ public final class MailLensService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            synchronized (lifecycle) {
+                stopping = true;
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopAppAndSelf();
+            return START_NOT_STICKY;
+        }
+        synchronized (lifecycle) {
+            stopping = false;
+        }
+        int text = app == null ? R.string.notification_starting : R.string.notification_running;
+        if (!startForegroundNow(getString(text))) {
             stopSelf();
             return START_NOT_STICKY;
         }
-        int text = app == null ? R.string.notification_starting : R.string.notification_running;
-        startForegroundNow(getString(text));
         ensureStarted();
         return START_STICKY;
     }
@@ -106,11 +118,16 @@ public final class MailLensService extends Service {
                         TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000,
                         new AndroidNotifier(this),
                         BuildConfig.VERSION_NAME);
-                if (destroyed) {
-                    started.stop();
-                    return;
+                synchronized (lifecycle) {
+                    if (destroyed || stopping) {
+                        started.stop();
+                        if (stopping) {
+                            stopSelf();
+                        }
+                        return;
+                    }
+                    app = started;
                 }
-                app = started;
                 updateOngoing(getString(R.string.notification_running));
                 Listener current = listener;
                 if (current != null) {
@@ -129,13 +146,34 @@ public final class MailLensService extends Service {
     }
 
     /** Posts the ongoing notification that makes the process foreground. */
-    private void startForegroundNow(String text) {
+    private boolean startForegroundNow(String text) {
         Notification notification = buildOngoing(text);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(ONGOING_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-        } else {
-            startForeground(ONGOING_ID, notification);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(ONGOING_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(ONGOING_ID, notification);
+            }
+            return true;
+        } catch (RuntimeException error) {
+            // A restricted background start must not crash a sticky restart.
+            return false;
         }
+    }
+
+    /** Stops the Go server off the main thread and then stops the service. */
+    private void stopAppAndSelf() {
+        new Thread(() -> {
+            App current;
+            synchronized (lifecycle) {
+                current = app;
+                app = null;
+            }
+            if (current != null) {
+                current.stop();
+            }
+            stopSelf();
+        }, "maillens-stop").start();
     }
 
     /** Replaces the text of the ongoing notification. */
@@ -189,12 +227,16 @@ public final class MailLensService extends Service {
 
     @Override
     public void onDestroy() {
-        destroyed = true;
-        listener = null;
-        App current = app;
-        app = null;
+        App current;
+        synchronized (lifecycle) {
+            destroyed = true;
+            listener = null;
+            current = app;
+            app = null;
+        }
         if (current != null) {
-            current.stop();
+            // Avoid blocking the main thread while a digest run is winding down.
+            new Thread(current::stop, "maillens-destroy").start();
         }
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();

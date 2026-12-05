@@ -166,7 +166,7 @@ func StartVersioned(dataDir, timeZone string, offsetMinutes int, notifier Notifi
 
 	// Run once when the account is already configured. An incomplete setup
 	// stays quiet until the user fills the settings page and taps refresh.
-	if instance.configured() {
+	if instance.configured() && application.Config().MinIntervalMinutes > 0 {
 		_ = application.RunAsync(false)
 	}
 	go instance.schedule()
@@ -188,12 +188,13 @@ func (a *App) configured() bool {
 
 // schedule starts a digest run when the configured interval has elapsed.
 //
-// RunOnce enforces MinIntervalMinutes itself, so the one-minute tick only
-// decides when to ask. A zero or negative interval disables automatic runs.
-// The goroutine stops when Stop closes the channel.
+// RunOnce enforces MinIntervalMinutes itself, so the five-minute tick only
+// decides when to ask; this also bounds retries after a failed or empty run.
+// A zero or negative interval disables automatic runs. The goroutine stops
+// when Stop closes the channel.
 func (a *App) schedule() {
 	defer close(a.scheduleDone)
-	ticker := time.NewTicker(time.Minute)
+	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
 	for {
 		select {

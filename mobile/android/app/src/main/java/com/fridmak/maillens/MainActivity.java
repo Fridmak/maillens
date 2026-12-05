@@ -41,13 +41,20 @@ public final class MainActivity extends Activity {
 
     private WebView webView;
     private String appOrigin;
+    private String appToken;
+    private String currentUrl;
+    private String pendingUrl;
     private MailLensService service;
     private boolean bound;
+    private boolean active;
     private volatile boolean destroyed;
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override
         public void onServiceConnected(ComponentName name, IBinder binder) {
+            if (destroyed || isFinishing() || !active) {
+                return;
+            }
             MailLensService started = ((MailLensService.LocalBinder) binder).service();
             service = started;
             started.setListener(new MailLensService.Listener() {
@@ -74,14 +81,17 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         showMessage("Запуск MailLens…");
         requestNotificationPermission();
-        startForegroundService(new Intent(this, MailLensService.class));
+        rememberIntent(getIntent());
     }
 
     @Override
     protected void onStart() {
         super.onStart();
+        active = true;
+        Intent intent = new Intent(this, MailLensService.class);
+        startForegroundService(intent);
         if (!bound) {
-            bound = bindService(new Intent(this, MailLensService.class), connection, BIND_AUTO_CREATE);
+            bound = bindService(intent, connection, BIND_AUTO_CREATE);
             if (!bound) {
                 showFailure(new IllegalStateException("Не удалось подключиться к службе MailLens."));
             }
@@ -99,20 +109,76 @@ public final class MainActivity extends Activity {
         requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
     }
 
-    /** Installs the WebView after the server is listening. */
+    /** Installs or reloads the WebView after the server is listening. */
     private void attach(App started) {
-        if (destroyed || webView != null) {
+        if (destroyed) {
             return;
         }
-        Uri parsed = Uri.parse(started.url());
-        appOrigin = parsed.getScheme() + "://" + parsed.getAuthority();
+        String target = started.url();
+        if (pendingUrl != null && sameOrigin(pendingUrl, started.url())) {
+            target = pendingUrl;
+        }
+        pendingUrl = null;
+        if (webView != null) {
+            if (!target.equals(currentUrl)) {
+                currentUrl = target;
+                appOrigin = origin(started.url());
+                appToken = started.token();
+                webView.loadUrl(target, Collections.singletonMap(TOKEN_HEADER, appToken));
+            }
+            return;
+        }
+        appOrigin = origin(started.url());
+        currentUrl = target;
+        appToken = started.token();
 
         webView = new WebView(this);
         webView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         configure(webView);
         setContentView(webView);
-        webView.loadUrl(started.url(), Collections.singletonMap(TOKEN_HEADER, started.token()));
+        webView.loadUrl(target, Collections.singletonMap(TOKEN_HEADER, appToken));
+    }
+
+    /** Remembers a local digest URL carried by a notification. */
+    private void rememberIntent(Intent intent) {
+        if (intent == null || intent.getData() == null || !isLocalUri(intent.getData())) {
+            return;
+        }
+        pendingUrl = intent.getData().toString();
+        if (webView != null && appToken != null) {
+            String target = pendingUrl;
+            pendingUrl = null;
+            webView.loadUrl(target, Collections.singletonMap(TOKEN_HEADER, appToken));
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        rememberIntent(intent);
+    }
+
+    /** Returns true for loopback HTTP URLs only. */
+    private static boolean isLocalUri(Uri uri) {
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
+        if (!scheme.equals("http")) {
+            return false;
+        }
+        String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase();
+        return host.equals("127.0.0.1") || host.equals("localhost") || host.equals("::1");
+    }
+
+    /** Returns the origin of an absolute URL. */
+    private static String origin(String raw) {
+        Uri uri = Uri.parse(raw);
+        return uri.getScheme() + "://" + uri.getAuthority();
+    }
+
+    /** Compares the origins of two absolute URLs. */
+    private static boolean sameOrigin(String left, String right) {
+        return origin(left).equalsIgnoreCase(origin(right));
     }
 
     /** Applies the security and rendering settings of the embedded browser. */
@@ -192,6 +258,9 @@ public final class MainActivity extends Activity {
 
     /** Shows a readable startup error instead of a blank screen. */
     private void showFailure(Exception error) {
+        if (destroyed || isFinishing()) {
+            return;
+        }
         String message = error.getMessage();
         if (message == null || message.trim().isEmpty()) {
             message = error.getClass().getSimpleName();
@@ -201,6 +270,9 @@ public final class MainActivity extends Activity {
 
     /** Replaces the content with a centered text message. */
     private void showMessage(String text) {
+        if (destroyed || isFinishing()) {
+            return;
+        }
         TextView view = new TextView(this);
         int padding = Math.round(24 * getResources().getDisplayMetrics().density);
         view.setPadding(padding, padding, padding, padding);
@@ -237,6 +309,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        active = false;
         if (service != null) {
             service.setListener(null);
             service = null;
