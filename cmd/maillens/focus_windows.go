@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -19,17 +20,25 @@ var (
 	procIsWindowVisible = user32.NewProc("IsWindowVisible")
 	procSetForeground   = user32.NewProc("SetForegroundWindow")
 	procShowWindow      = user32.NewProc("ShowWindow")
+	procBringToTop      = user32.NewProc("BringWindowToTop")
+	procSwitchToWindow  = user32.NewProc("SwitchToThisWindow")
+	procGetForeground   = user32.NewProc("GetForegroundWindow")
+	procAttachInput     = user32.NewProc("AttachThreadInput")
 	procWindowPID       = user32.NewProc("GetWindowThreadProcessId")
 	kernel32            = syscall.NewLazyDLL("kernel32.dll")
 	procOpenProcess     = kernel32.NewProc("OpenProcess")
 	procProcessImage    = kernel32.NewProc("QueryFullProcessImageNameW")
 	procCloseHandle     = kernel32.NewProc("CloseHandle")
+	procFreeConsole     = kernel32.NewProc("FreeConsole")
 	focusFound          uintptr
 )
 
 // focusMailLens focuses the existing MailLens app window, or opens a new
 // app-mode window when none is visible.
 func focusMailLens(args []string) {
+	// The protocol handler is a console binary; detach immediately so its
+	// console window does not steal focus from the app window.
+	procFreeConsole.Call()
 	target := "http://127.0.0.1:47821/"
 	for _, arg := range args {
 		parsed, err := url.Parse(arg)
@@ -68,9 +77,25 @@ func focusExistingWindow() bool {
 	if focusFound == 0 {
 		return false
 	}
+	foreground, _, _ := procGetForeground.Call()
+	foregroundThread, _, _ := procWindowPID.Call(foreground, 0)
+	targetThread, _, _ := procWindowPID.Call(focusFound, 0)
+	attached := foregroundThread != 0 && targetThread != 0 && foregroundThread != targetThread
+	if attached {
+		procAttachInput.Call(foregroundThread, targetThread, 1)
+	}
 	procShowWindow.Call(focusFound, 9) // SW_RESTORE
+	procBringToTop.Call(focusFound)
 	procSetForeground.Call(focusFound)
-	return true
+	procSwitchToWindow.Call(focusFound, 1)
+	if attached {
+		procAttachInput.Call(foregroundThread, targetThread, 0)
+	}
+	// Windows may still refuse the foreground switch. If it did, the caller
+	// opens an app-mode window instead of silently doing nothing.
+	time.Sleep(80 * time.Millisecond)
+	current, _, _ := procGetForeground.Call()
+	return current == focusFound
 }
 
 var focusWindowCallback = syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
