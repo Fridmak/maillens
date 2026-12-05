@@ -78,6 +78,7 @@ type digestPage struct {
 	Items        []cardView
 	RunFirst     bool
 	RunHint      string
+	RunTitle     string
 	History      []historyView
 	HasHistory   bool
 	JS           template.JS
@@ -103,6 +104,7 @@ type settingsPage struct {
 	ConnectionStatus string
 	RunFirst         bool
 	RunHint          string
+	RunTitle         string
 	JS               template.JS
 }
 
@@ -820,7 +822,7 @@ const sharedTemplates = `{{define "head"}}<meta charset="utf-8">
 
 {{define "run"}}<div class="run" data-run>
   <div class="run-head">
-    <h2 class="run-title" id="run-title">Дайджест</h2>
+    <h2 class="run-title" id="run-title">{{if .RunTitle}}{{.RunTitle}}{{else}}Дайджест{{end}}</h2>
     <p class="run-hint" data-run-hint>{{.RunHint}}</p>
   </div>
   <div class="run-actions">
@@ -881,7 +883,7 @@ const digestTemplate = `{{define "card"}}<details class="card {{.Level}}" data-u
 <main class="page">
   <section class="hero">
     <h1>Дайджест почты</h1>
-    <p class="hero-sub">{{if .HasGenerated}}Собрано {{.Generated}}{{else}}Дайджест ещё не собирался.{{end}}</p>
+    <p class="hero-sub">{{if .HasGenerated}}Собрано {{.Generated}}{{else}}Пока не собран.{{end}}</p>
     <div class="meta-row">
       {{if .Mode}}<span class="chip"><span class="chip-dot" aria-hidden="true"></span>{{.Mode}}</span>{{end}}
       <span class="chip"><span class="chip-num" id="countChip">{{.CountText}}</span></span>

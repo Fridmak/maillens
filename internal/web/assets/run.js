@@ -108,7 +108,7 @@
 
   function renderFirst() {
     kind = 'first';
-    text(hint, 'Дайджест ещё не собирался. Запусти первый сбор.');
+    text(hint, 'Соберём письма за последние дни и покажем, что стоит прочитать.');
     text(status, 'Первый сбор ещё не запускался.');
     setButton(false);
     setOpen(false);

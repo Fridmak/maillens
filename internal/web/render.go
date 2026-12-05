@@ -66,13 +66,17 @@ func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
 	}
 	emptyNote := note
 	if !hasGenerated {
-		emptyNote = "Дайджест ещё не собирался. Запусти первый сбор."
+		emptyNote = "Соберём письма за последние дни и покажем, что стоит прочитать."
 	} else if emptyNote == "" {
 		emptyNote = "Новых писем нет."
 	}
 	runHint := emptyNote
 	if hasGenerated && !d.Complete {
 		runHint = "Последний сбор не завершён. Проверь состояние."
+	}
+	runTitle := "Дайджест"
+	if !hasGenerated {
+		runTitle = "Дайджест пока пуст"
 	}
 	page := digestPage{
 		pageHead:     newHead("Дайджест почты - MailLens", digestNav(), bannerNoteCSS),
@@ -95,6 +99,7 @@ func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
 		Items:        cards,
 		RunFirst:     !hasGenerated,
 		RunHint:      runHint,
+		RunTitle:     runTitle,
 		History:      rows,
 		HasHistory:   len(rows) > 0,
 		JS:           template.JS(runJS + "\n" + digestJS), // #nosec G203 -- trusted embedded scripts
@@ -161,6 +166,7 @@ func RenderSettings(cfg config.Config, instructions, contract string, passwordSe
 		ConnectionStatus: status,
 		RunFirst:         false,
 		RunHint:          "Собери свежий дайджест. Ход сбора виден на этой странице.",
+		RunTitle:         "Дайджест",
 		JS:               template.JS(runJS + "\n" + settingsScript),
 	}
 	return executePage("settings", page)

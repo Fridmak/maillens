@@ -177,7 +177,7 @@ func TestRenderDigestEmptyState(t *testing.T) {
 
 func TestRenderDigestFirstRun(t *testing.T) {
 	page := RenderDigest(domain.Digest{}, nil)
-	if !strings.Contains(page, "Дайджест ещё не собирался") {
+	if !strings.Contains(page, "Пока не собран") {
 		t.Error("first run does not say that no digest was built")
 	}
 	if !strings.Contains(page, ">Собрать дайджест</button>") {
