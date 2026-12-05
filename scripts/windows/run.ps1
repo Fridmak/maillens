@@ -14,7 +14,7 @@ if (-not (Test-Path $exe)) {
 }
 $config = Join-Path $root 'config.json'
 if ($Hidden) {
-    $startArgs = @('--background', '--config', ('"' + $config + '"'))
+    $startArgs = @('--open', '--background', '--config', ('"' + $config + '"'))
     if ($Arguments) {
         $startArgs += $Arguments
     }
@@ -23,8 +23,8 @@ if ($Hidden) {
     exit 0
 }
 if ($Arguments) {
-    & $exe --config $config @Arguments
+    & $exe --open --config $config @Arguments
 } else {
-    & $exe --config $config
+    & $exe --open --config $config
 }
 exit $LASTEXITCODE

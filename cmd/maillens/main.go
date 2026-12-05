@@ -6,6 +6,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -37,6 +39,7 @@ func run() error {
 		remove     = flag.Bool("remove-autostart", false, "remove the Startup shortcut")
 		showVer    = flag.Bool("version", false, "print the build version and exit")
 		focus      = flag.Bool("focus", false, "focus the running app window")
+		openOnly   = flag.Bool("open", false, "open the running UI or start the server")
 		background = flag.Bool("background", false, "detach from the console and keep running")
 	)
 	flag.Parse()
@@ -51,6 +54,13 @@ func run() error {
 	}
 	if *background {
 		detachConsole()
+	}
+	if *openOnly {
+		target := fmt.Sprintf("http://127.0.0.1:%d/", *port)
+		if serverRunning(target) {
+			focusMailLens([]string{"maillens://open?url=" + url.QueryEscape(target)})
+			return nil
+		}
 	}
 	if err := registerProtocol(); err != nil {
 		fmt.Fprintln(os.Stderr, "maillens: register protocol:", err)
@@ -151,6 +161,17 @@ func run() error {
 	return listener.Close()
 }
 
+// serverRunning reports whether a MailLens server already owns the local port.
+func serverRunning(base string) bool {
+	client := http.Client{Timeout: time.Second}
+	response, err := client.Get(base + "health")
+	if err != nil {
+		return false
+	}
+	defer response.Body.Close()
+	return response.StatusCode == http.StatusOK
+}
+
 // openBrowser opens the digest in a standalone Edge/Chrome window when those
 // browsers are installed. The --app window has no address bar or tabs; if no
 // supported browser is found, the default handler opens the normal browser.
@@ -217,7 +238,7 @@ func installAutostart(application *app.App) error {
 	content := "@echo off\r\n" +
 		"chcp 65001 >nul\r\n" +
 		"cd /d \"" + application.BaseDir() + "\"\r\n" +
-		"start \"\" \"" + executable + "\" --background --config \"" + configPath + "\"\r\n"
+		"start \"\" \"" + executable + "\" --open --background --config \"" + configPath + "\"\r\n"
 	if err := os.WriteFile(launcher, []byte(content), 0o600); err != nil { // #nosec G703 -- path under LOCALAPPDATA
 		return fmt.Errorf("write launcher: %w", err)
 	}
