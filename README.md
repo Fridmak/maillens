@@ -2,8 +2,8 @@
 
 [![CI](https://github.com/Fridmak/maillens/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Fridmak/maillens/actions/workflows/ci.yml)
 [![Android APK](https://github.com/Fridmak/maillens/actions/workflows/android.yml/badge.svg?branch=main)](https://github.com/Fridmak/maillens/actions/workflows/android.yml)
-[![Release](https://img.shields.io/github/v/release/Fridmak/maillens)](https://github.com/Fridmak/maillens/releases)
-[![Go](https://img.shields.io/github/go-mod/go-version/Fridmak/maillens)](go.mod)
+[![Release](https://img.shields.io/badge/release-1.0.5-blue)](https://github.com/Fridmak/maillens/releases)
+[![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android%20%7C%20Linux-informational)](#установка)
 
 Локальный дайджест Gmail: читает непрочитанные письма по IMAP, разбирает их через
