@@ -191,7 +191,7 @@ func RenderSettingsVersion(cfg config.Config, instructions, contract string, pas
 		RunHint:            "Собери свежий дайджест. Ход сбора виден на этой странице.",
 		RunTitle:           "Дайджест",
 		Version:            strings.TrimSpace(version),
-		JS:                 template.JS(runJS + "\n" + settingsScript),
+		JS:                 template.JS(runJS + "\n" + settingsScript), // #nosec G203 -- trusted embedded scripts
 	}
 	return executePage("settings", page)
 }

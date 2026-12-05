@@ -174,6 +174,7 @@ func findAppBrowser() string {
 		)
 	}
 	for _, candidate := range candidates {
+		// #nosec G703 -- candidates are fixed browser subpaths under trusted Windows install directories.
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return candidate
 		}
