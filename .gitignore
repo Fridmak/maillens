@@ -1,6 +1,7 @@
 # Local secrets and runtime data
 config.json
 state.json
+prompt.txt
 usage.json
 usage.log
 dashboard.log
