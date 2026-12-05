@@ -2,6 +2,11 @@ plugins {
     id("com.android.application")
 }
 
+// The release workflow passes -PversionName=v1.2.3 and -PversionCode=<run>.
+// Local builds keep 1.0/1.
+val versionNameOverride = providers.gradleProperty("versionName").orNull
+val versionCodeOverride = providers.gradleProperty("versionCode").orNull?.toIntOrNull()
+
 android {
     namespace = "com.fridmak.maillens"
     compileSdk = 35
@@ -10,8 +15,8 @@ android {
         applicationId = "com.fridmak.maillens"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = versionCodeOverride ?: 1
+        versionName = (versionNameOverride ?: "1.0").removePrefix("v")
 
         ndk {
             abiFilters += "arm64-v8a"
