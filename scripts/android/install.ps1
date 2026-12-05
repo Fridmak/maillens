@@ -17,6 +17,9 @@ if (-not (Test-Path $Apk)) {
 }
 
 $adb = $null
+if (-not $env:ANDROID_HOME -and (Test-Path "C:\Android\sdk\platform-tools\adb.exe")) {
+    $env:ANDROID_HOME = "C:\Android\sdk"
+}
 if ($env:ANDROID_HOME) {
     $adb = Join-Path $env:ANDROID_HOME "platform-tools\adb.exe"
 }
