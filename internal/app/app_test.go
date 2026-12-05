@@ -171,6 +171,81 @@ func TestRunOnceAndInterval(t *testing.T) {
 	}
 }
 
+func TestSchedulerFollowsConfiguredInterval(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.app.Config()
+	cfg.MinIntervalMinutes = 2
+	if err := f.app.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if !f.app.Due() {
+		t.Fatal("expected a run when nothing has run yet")
+	}
+	if _, err := f.app.RunOnce(context.Background(), false, false); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if f.app.Due() {
+		t.Fatal("run repeated inside the interval")
+	}
+	if delay := f.app.NextRunDelay(); delay <= time.Minute || delay > 2*time.Minute {
+		t.Fatalf("delay=%v, want up to two minutes", delay)
+	}
+
+	*f.now = f.now.Add(90 * time.Second)
+	if f.app.Due() {
+		t.Fatal("run started before two minutes")
+	}
+
+	*f.now = f.now.Add(40 * time.Second)
+	if !f.app.Due() {
+		t.Fatal("run did not become due after two minutes")
+	}
+	if delay := f.app.NextRunDelay(); delay != 0 {
+		t.Fatalf("delay=%v, want 0", delay)
+	}
+}
+
+func TestSchedulerBacksOffAfterFailure(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.app.Config()
+	cfg.MinIntervalMinutes = 2
+	if err := f.app.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	f.app.markFailure()
+	if f.app.Due() {
+		t.Fatal("run repeated right after a failure")
+	}
+	if delay := f.app.NextRunDelay(); delay < 4*time.Minute {
+		t.Fatalf("delay=%v, want the failure backoff", delay)
+	}
+
+	*f.now = f.now.Add(6 * time.Minute)
+	if !f.app.Due() {
+		t.Fatal("no retry after the failure backoff")
+	}
+	f.app.markSuccess()
+}
+
+func TestSaveConfigWakesScheduler(t *testing.T) {
+	f := newFixture(t)
+	select {
+	case <-f.app.WakeCh():
+		t.Fatal("unexpected wake before saving")
+	default:
+	}
+	if err := f.app.SaveConfig(f.app.Config()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-f.app.WakeCh():
+	default:
+		t.Fatal("saving the config did not wake the scheduler")
+	}
+}
+
 func TestRunOnceBusy(t *testing.T) {
 	f := newFixture(t)
 	lock := f.app.lockPath

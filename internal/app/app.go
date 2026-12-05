@@ -62,6 +62,9 @@ type App struct {
 	dialMailbox  func(ctx context.Context) (digest.Mailbox, error)
 	logPath      string
 	historyLimit int
+	attemptMu    sync.Mutex
+	lastFailure  time.Time
+	wake         chan struct{}
 }
 
 type options struct {
@@ -197,6 +200,7 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		historyLimit: 15,
 		logPath:      filepath.Join(dataDir, "dashboard.log"),
 		dbPath:       filepath.Join(dataDir, "maillens.db"),
+		wake:         make(chan struct{}, 1),
 		paths: digest.Paths{
 			DigestJSON: filepath.Join(outputDir, "digest.json"),
 			DigestHTML: filepath.Join(outputDir, "digest.html"),
@@ -398,7 +402,24 @@ func (a *App) SaveConfig(cfg config.Config) error {
 	a.cfgMu.Lock()
 	a.cfg = cfg
 	a.cfgMu.Unlock()
+	a.Wake()
 	return nil
+}
+
+// Wake asks the periodic scheduler to recompute its next run time.
+//
+// It never blocks: a pending wake-up is enough, and callers must not depend on
+// exactly one wake-up per event.
+func (a *App) Wake() {
+	select {
+	case a.wake <- struct{}{}:
+	default:
+	}
+}
+
+// WakeCh reports when the periodic scheduler should recompute its wait.
+func (a *App) WakeCh() <-chan struct{} {
+	return a.wake
 }
 
 // SaveSetup validates the configuration, stores non-empty secrets and then
@@ -432,6 +453,7 @@ func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error {
 	a.cfgMu.Lock()
 	a.cfg = cfg
 	a.cfgMu.Unlock()
+	a.Wake()
 	return nil
 }
 
@@ -660,9 +682,11 @@ func (a *App) RunOnce(ctx context.Context, dryRun, force bool) (digest.Result, e
 		DigestURL:  a.DigestURL(),
 	})
 	if err != nil {
+		a.markFailure()
 		a.Log(fmt.Sprintf("run failed: %v", err))
 		return digest.Result{}, err
 	}
+	a.markSuccess()
 	return result, nil
 }
 
@@ -725,6 +749,7 @@ func (a *App) RunAsync(force bool) error {
 		pending := a.pendingForce && !a.closing
 		a.pendingForce = false
 		a.runMu.Unlock()
+		a.Wake()
 		if pending {
 			_ = a.RunAsync(true)
 		}
@@ -744,21 +769,106 @@ func (a *App) tooSoon(cfg config.Config) bool {
 	if cfg.MinIntervalMinutes <= 0 {
 		return false
 	}
+	last := a.lastRunAt()
+	if last.IsZero() {
+		return false
+	}
+	return a.now().Sub(last) < time.Duration(cfg.MinIntervalMinutes)*time.Minute
+}
+
+// Due reports whether a periodic run should start now.
+//
+// A non-positive interval disables periodic runs. While a run is active the
+// scheduler waits for it to finish, and after a failed run it waits
+// failureBackoff, so a broken mailbox or API key is not retried on every
+// scheduler tick.
+func (a *App) Due() bool {
+	cfg := a.configSnapshot()
+	if cfg.MinIntervalMinutes <= 0 {
+		return false
+	}
+	if a.RunActive() {
+		return false
+	}
+	if a.failedRecently(failureBackoff) {
+		return false
+	}
+	return !a.tooSoon(cfg)
+}
+
+// NextRunDelay reports how long the scheduler should wait before asking again.
+//
+// It returns 0 when a run is due now and a negative duration when periodic
+// runs are disabled. A run that is still active reports a short retry delay.
+func (a *App) NextRunDelay() time.Duration {
+	cfg := a.configSnapshot()
+	if cfg.MinIntervalMinutes <= 0 {
+		return -1
+	}
+	if a.RunActive() {
+		return 10 * time.Second
+	}
+	if a.failedRecently(failureBackoff) {
+		a.attemptMu.Lock()
+		remaining := failureBackoff - a.now().Sub(a.lastFailure)
+		a.attemptMu.Unlock()
+		if remaining < 0 {
+			remaining = 0
+		}
+		return remaining
+	}
+	last := a.lastRunAt()
+	if last.IsZero() {
+		return 0
+	}
+	remaining := time.Duration(cfg.MinIntervalMinutes)*time.Minute - a.now().Sub(last)
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+// failureBackoff is how long the scheduler waits after a failed run.
+const failureBackoff = 5 * time.Minute
+
+// lastRunAt reports the completion time of the last successful run.
+func (a *App) lastRunAt() time.Time {
 	payload, err := os.ReadFile(a.paths.UsageJSON)
 	if err != nil {
-		return false
+		return time.Time{}
 	}
 	var usage struct {
 		LastRun string `json:"last_run"`
 	}
 	if err := json.Unmarshal(payload, &usage); err != nil || usage.LastRun == "" {
-		return false
+		return time.Time{}
 	}
 	last, err := time.Parse(time.RFC3339, usage.LastRun)
 	if err != nil {
-		return false
+		return time.Time{}
 	}
-	return a.now().Sub(last) < time.Duration(cfg.MinIntervalMinutes)*time.Minute
+	return last
+}
+
+// markFailure remembers a failed run so the scheduler backs off.
+func (a *App) markFailure() {
+	a.attemptMu.Lock()
+	a.lastFailure = a.now()
+	a.attemptMu.Unlock()
+}
+
+// markSuccess clears the failure backoff after a completed run.
+func (a *App) markSuccess() {
+	a.attemptMu.Lock()
+	a.lastFailure = time.Time{}
+	a.attemptMu.Unlock()
+}
+
+// failedRecently reports whether the last run failed less than window ago.
+func (a *App) failedRecently(window time.Duration) bool {
+	a.attemptMu.Lock()
+	defer a.attemptMu.Unlock()
+	return !a.lastFailure.IsZero() && a.now().Sub(a.lastFailure) < window
 }
 
 func (a *App) since(cfg config.Config) time.Time {

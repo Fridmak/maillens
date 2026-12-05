@@ -188,28 +188,36 @@ func (a *App) configured() bool {
 
 // schedule starts a digest run when the configured interval has elapsed.
 //
-// RunOnce enforces MinIntervalMinutes itself, so the five-minute tick only
-// decides when to ask; this also bounds retries after a failed or empty run.
-// A zero or negative interval disables automatic runs. The goroutine stops
-// when Stop closes the channel.
+// The loop asks the app how long is left until the next run, so a two minute
+// interval is honoured instead of waiting for a fixed five minute tick. The
+// wake channel makes settings changes and finished runs take effect at once,
+// so the goroutine does not poll on a timer. A zero or negative interval
+// disables automatic runs. The goroutine stops when Stop closes the channel.
 func (a *App) schedule() {
 	defer close(a.scheduleDone)
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
 	for {
+		wait := a.application.NextRunDelay()
+		if wait < 0 {
+			wait = time.Hour
+		}
+		if wait < time.Second {
+			wait = time.Second
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-a.stop:
+			timer.Stop()
 			return
-		case <-ticker.C:
-			if !a.configured() {
-				continue
-			}
-			if a.application.Config().MinIntervalMinutes <= 0 {
-				continue
-			}
-			if err := a.application.RunAsync(false); err != nil && !errors.Is(err, httpapi.ErrBusy) {
-				a.application.Log("mobile periodic run: " + err.Error())
-			}
+		case <-a.application.WakeCh():
+			timer.Stop()
+			continue
+		case <-timer.C:
+		}
+		if !a.configured() || !a.application.Due() {
+			continue
+		}
+		if err := a.application.RunAsync(false); err != nil && !errors.Is(err, httpapi.ErrBusy) {
+			a.application.Log("mobile periodic run: " + err.Error())
 		}
 	}
 }

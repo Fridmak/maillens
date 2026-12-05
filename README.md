@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Fridmak/maillens/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Fridmak/maillens/actions/workflows/ci.yml)
 [![Android APK](https://github.com/Fridmak/maillens/actions/workflows/android.yml/badge.svg?branch=main)](https://github.com/Fridmak/maillens/actions/workflows/android.yml)
-[![Release](https://img.shields.io/badge/release-1.0.5-blue)](https://github.com/Fridmak/maillens/releases)
+[![Release](https://img.shields.io/badge/release-1.0.6-blue)](https://github.com/Fridmak/maillens/releases)
 [![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android%20%7C%20Linux-informational)](#установка)
 
@@ -51,7 +51,8 @@ MailLens.
 - **Настройки в браузере**: почта, IMAP, пароль приложения, API, модель, лимиты,
   фоновая проверка и точка отсчёта. Ключ показывается только маской.
 - **Фоновый сбор**: Windows — пока запущен сервер; Android — foreground-служба с
-  уведомлением и настраиваемым интервалом.
+  уведомлением и настраиваемым интервалом. Планировщик соблюдает интервал точно:
+  при `2` проверка идёт каждые две минуты, а не по фиксированному тику.
 - **PWA**: установка как отдельное приложение в Edge/Chrome; окно без вкладок и
   адресной строки.
 - **Уведомления**: Windows-тост фокусирует уже открытое окно MailLens; Android

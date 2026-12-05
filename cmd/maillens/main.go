@@ -129,13 +129,27 @@ func run() error {
 		}
 	}()
 
-	// The interval check lives in RunOnce, so a short tick simply skips early
-	// runs. This is what makes new mail appear without a manual refresh.
+	// Periodic collection follows the configured interval: the scheduler asks
+	// the app how long is left until the next run, so a two minute interval
+	// really runs every two minutes. Settings changes and finished runs wake
+	// the scheduler immediately.
 	go func() {
-		ticker := time.NewTicker(15 * time.Minute)
-		defer ticker.Stop()
-		for range ticker.C {
-			if application.Config().MinIntervalMinutes <= 0 {
+		for {
+			wait := application.NextRunDelay()
+			if wait < 0 {
+				wait = time.Hour
+			}
+			if wait < time.Second {
+				wait = time.Second
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-application.WakeCh():
+				timer.Stop()
+				continue
+			}
+			if !application.Due() {
 				continue
 			}
 			if err := application.RunAsync(false); err != nil && !errors.Is(err, httpapi.ErrBusy) {
