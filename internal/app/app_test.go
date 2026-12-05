@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -328,6 +329,97 @@ func TestSaveConfigValidation(t *testing.T) {
 	}
 }
 
+func TestSaveSetupWritesCredentials(t *testing.T) {
+	t.Setenv("GMAIL_APP_PASSWORD", "")
+	t.Setenv("OPENCODE_API_KEY", "")
+	f := newFixture(t)
+	cfg := f.app.Config()
+	cfg.PasswordFile = ""
+	cfg.LLM.APIKeyFile = ""
+	cfg.LLM.APIKeyEnv = "MAILDIGEST_TEST_MISSING"
+	if err := f.app.SaveConfig(cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	if passwordSet, apiKeySet := f.app.SecretStatus(); passwordSet || apiKeySet {
+		t.Fatalf("status before save: password=%v api_key=%v", passwordSet, apiKeySet)
+	}
+
+	if err := f.app.SaveSetup(cfg, "app-password", "api-key"); err != nil {
+		t.Fatalf("save setup: %v", err)
+	}
+	passwordPath := filepath.Join(f.app.dataDir, "credentials", "gmail.password")
+	apiKeyPath := filepath.Join(f.app.dataDir, "credentials", "api.key")
+	password, err := os.ReadFile(passwordPath)
+	if err != nil || string(password) != "app-password" {
+		t.Fatalf("password file=%q err=%v", password, err)
+	}
+	apiKey, err := os.ReadFile(apiKeyPath)
+	if err != nil || string(apiKey) != "api-key" {
+		t.Fatalf("api key file=%q err=%v", apiKey, err)
+	}
+	// Windows reports a synthesized file mode, so the permission bits are
+	// only meaningful on Unix-like systems, including Android.
+	if runtime.GOOS != "windows" {
+		for _, path := range []string{passwordPath, apiKeyPath} {
+			info, statErr := os.Stat(path)
+			if statErr != nil {
+				t.Fatalf("stat %s: %v", path, statErr)
+			}
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Errorf("%s mode=%o, want 600", path, perm)
+			}
+		}
+	}
+
+	saved := f.app.Config()
+	if saved.PasswordFile != passwordPath || saved.LLM.APIKeyFile != apiKeyPath {
+		t.Fatalf("config paths: %q %q", saved.PasswordFile, saved.LLM.APIKeyFile)
+	}
+	loaded, err := config.Load(f.cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if loaded.PasswordFile != passwordPath || loaded.LLM.APIKeyFile != apiKeyPath {
+		t.Fatalf("stored config paths: %q %q", loaded.PasswordFile, loaded.LLM.APIKeyFile)
+	}
+	passwordSet, apiKeySet := f.app.SecretStatus()
+	if !passwordSet || !apiKeySet {
+		t.Fatalf("status after save: password=%v api_key=%v", passwordSet, apiKeySet)
+	}
+
+	if err := f.app.SaveSetup(saved, "", ""); err != nil {
+		t.Fatalf("save setup without secrets: %v", err)
+	}
+	password, err = os.ReadFile(passwordPath)
+	if err != nil || string(password) != "app-password" {
+		t.Fatalf("password file changed to %q: %v", password, err)
+	}
+	if after := f.app.Config(); after.PasswordFile != passwordPath || after.LLM.APIKeyFile != apiKeyPath {
+		t.Fatalf("empty secrets dropped the paths: %+v", after)
+	}
+}
+
+func TestSaveSetupRejectsInvalidConfig(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.app.Config()
+	cfg.Email = ""
+	cfg.PasswordFile = ""
+	cfg.LLM.APIKeyFile = ""
+	if err := f.app.SaveSetup(cfg, "app-password", "api-key"); err == nil {
+		t.Fatal("expected validation error")
+	}
+	if _, err := os.Stat(filepath.Join(f.app.dataDir, "credentials")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid config wrote credential files: %v", err)
+	}
+	loaded, err := config.Load(f.cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if loaded.Email != "user@example.com" {
+		t.Fatalf("config was changed after a rejected save: %+v", loaded)
+	}
+}
+
 func TestRunAsyncWhileActive(t *testing.T) {
 	f := newFixture(t)
 	if err := os.WriteFile(f.app.lockPath, []byte("1"), 0o600); err != nil {
@@ -348,6 +440,25 @@ func TestLogWritesFile(t *testing.T) {
 	}
 	if !strings.Contains(string(payload), "hello") {
 		t.Fatalf("log=%q", payload)
+	}
+}
+
+func TestBuildWithLenientConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := config.Save(cfgPath, config.Default()); err != nil {
+		t.Fatal(err)
+	}
+	application, err := Build(cfgPath, WithLenientConfig())
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer application.Close()
+	if application.Config().Email != "" {
+		t.Fatalf("email=%q", application.Config().Email)
+	}
+	if len(application.Selfcheck(context.Background(), false)) == 0 {
+		t.Fatal("selfcheck returned no rows")
 	}
 }
 

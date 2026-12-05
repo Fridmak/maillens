@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +38,7 @@ type App struct {
 	cfg          config.Config
 	cfgPath      string
 	baseDir      string
+	dataDir      string
 	promptPath   string
 	paths        digest.Paths
 	service      *digest.Service
@@ -63,6 +65,7 @@ type options struct {
 	dialMailbox  func(ctx context.Context) (digest.Mailbox, error)
 	parseItems   digest.ParseItems
 	local        digest.LocalClassifier
+	lenient      bool
 }
 
 // Option customises App construction, mostly for tests.
@@ -103,6 +106,16 @@ func WithLocalClassifier(local digest.LocalClassifier) Option {
 	return func(o *options) { o.local = local }
 }
 
+// WithLenientConfig lets the server start with an incomplete configuration.
+//
+// It is used by the mobile app, where the first launch has no account yet and
+// the user has to fill the settings page. The digest run still validates
+// through IMAP and the model, so an incomplete configuration fails there with
+// a readable error instead of blocking the UI.
+func WithLenientConfig() Option {
+	return func(o *options) { o.lenient = true }
+}
+
 // Build loads the config and constructs the application.
 func Build(cfgPath string, opts ...Option) (*App, error) {
 	absolute, err := filepath.Abs(cfgPath)
@@ -113,8 +126,11 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("app: load config: %w", err)
 	}
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("app: invalid config: %w", err)
+	custom := collectOptions(opts)
+	if !custom.lenient {
+		if err := cfg.Validate(); err != nil {
+			return nil, fmt.Errorf("app: invalid config: %w", err)
+		}
 	}
 	baseDir := filepath.Dir(absolute)
 	dataDir := strings.TrimSpace(os.Getenv("MAILLENS_DATA_DIR"))
@@ -133,6 +149,7 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		cfg:          cfg,
 		cfgPath:      absolute,
 		baseDir:      baseDir,
+		dataDir:      dataDir,
 		promptPath:   filepath.Join(baseDir, "prompt.txt"),
 		lockPath:     filepath.Join(dataDir, "run.lock"),
 		digestURL:    "http://127.0.0.1:47821/",
@@ -159,18 +176,20 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		return nil, err
 	}
 
-	dial := optsDial(opts)
+	dial := custom.dialMailbox
 	if dial == nil {
-		host := cfg.IMAPHost
 		dial = func(ctx context.Context) (digest.Mailbox, error) {
-			password, err := secrets.Password(cfg)
+			// Read the configuration on every dial: the settings page can
+			// change the account, host or password without a restart.
+			current := application.configSnapshot()
+			password, err := secrets.Password(current)
 			if err != nil {
 				return nil, fmt.Errorf("app: password: %w", err)
 			}
 			return imap.Dial(ctx, imap.Options{
-				Host:     host,
+				Host:     current.IMAPHost,
 				Port:     993,
-				Email:    cfg.Email,
+				Email:    current.Email,
 				Password: password,
 				Timeout:  30 * time.Second,
 			})
@@ -178,7 +197,6 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 	}
 	application.dialMailbox = dial
 
-	custom := collectOptions(opts)
 	if custom.notifier != nil {
 		application.notifier = custom.notifier
 	} else {
@@ -202,7 +220,9 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 	}
 	local := custom.local
 	if local == nil {
-		local = classify.Local
+		local = func(messages []domain.Message) []domain.Item {
+			return classify.LocalAt(messages, application.now())
+		}
 	}
 
 	application.customModel = custom.model
@@ -328,6 +348,92 @@ func (a *App) SaveConfig(cfg config.Config) error {
 	a.cfg = cfg
 	a.cfgMu.Unlock()
 	return nil
+}
+
+// SaveSetup validates the configuration, stores non-empty secrets and then
+// persists the configuration atomically.
+//
+// The password and API key are written under the data directory with mode
+// 0600 and referenced from config.json. Empty values keep the current files.
+// Validation runs before any file is written, so an invalid form leaves both
+// the old configuration and the old secrets intact.
+func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if value := strings.TrimSpace(password); value != "" {
+		path, err := a.saveSecret("gmail.password", value)
+		if err != nil {
+			return err
+		}
+		cfg.PasswordFile = path
+	}
+	if value := strings.TrimSpace(apiKey); value != "" {
+		path, err := a.saveSecret("api.key", value)
+		if err != nil {
+			return err
+		}
+		cfg.LLM.APIKeyFile = path
+	}
+	if err := config.Save(a.cfgPath, cfg); err != nil {
+		return fmt.Errorf("app: save config: %w", err)
+	}
+	a.cfgMu.Lock()
+	a.cfg = cfg
+	a.cfgMu.Unlock()
+	return nil
+}
+
+// saveSecret writes one credential file under the data directory and returns
+// its absolute path. The directory and file are private to the user.
+func (a *App) saveSecret(name, value string) (string, error) {
+	dir := filepath.Join(a.dataDir, "credentials")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("app: create credentials dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, name+".tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("app: create secret file: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		if tmpName != "" {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("app: secure secret file: %w", err)
+	}
+	if _, err := tmp.WriteString(value); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("app: write secret: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("app: sync secret: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("app: close secret: %w", err)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.Rename(tmpName, path); err != nil {
+		return "", fmt.Errorf("app: rename secret: %w", err)
+	}
+	tmpName = ""
+	if err := os.Chmod(path, 0o600); err != nil {
+		return "", fmt.Errorf("app: tighten secret: %w", err)
+	}
+	return path, nil
+}
+
+// SecretStatus reports whether the Gmail password and the LLM API key are
+// available from their configured source. It never returns the values.
+func (a *App) SecretStatus() (passwordSet, apiKeySet bool) {
+	cfg := a.configSnapshot()
+	password, passwordErr := secrets.Password(cfg)
+	apiKey, apiKeyErr := secrets.APIKey(cfg)
+	return passwordErr == nil && password != "", apiKeyErr == nil && apiKey != ""
 }
 
 // Instructions returns the editable prompt instruction.
@@ -536,6 +642,8 @@ func (a *App) NewServer() *httpapi.Server {
 		DigestURL:        a.digestURL,
 		LoadConfig:       func() (config.Config, error) { return a.configSnapshot(), nil },
 		SaveConfig:       a.SaveConfig,
+		SaveSetup:        a.SaveSetup,
+		SecretStatus:     a.SecretStatus,
 		Instructions:     a.Instructions,
 		SaveInstructions: a.SaveInstructions,
 		Contract:         prompt.Contract,
@@ -633,7 +741,9 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 	}
 
 	startup := filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "MailLens.lnk")
-	if _, err := os.Stat(startup); err != nil {
+	if runtime.GOOS != "windows" {
+		add("Автозапуск", true, "не используется на этой платформе")
+	} else if _, err := os.Stat(startup); err != nil {
 		add("Автозапуск", false, "ярлык не найден")
 	} else {
 		add("Автозапуск", true, startup)

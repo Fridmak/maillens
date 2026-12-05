@@ -448,6 +448,32 @@
     }
   });
 
+  var pollTimer = null;
+
+  function startPolling() {
+    if (pollTimer === null) {
+      pollTimer = setInterval(function () { refresh(false); }, 8000);
+    }
+  }
+
+  function stopPolling() {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  // A background tab or a paused WebView does not need eight-second polls.
+  // Returning to the app refreshes immediately instead of waiting for a tick.
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') {
+      refresh(true);
+      startPolling();
+    } else {
+      stopPolling();
+    }
+  });
+
   refresh(true);
-  setInterval(function () { refresh(false); }, 8000);
+  startPolling();
 })();

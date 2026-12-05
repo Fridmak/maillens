@@ -80,13 +80,14 @@ func run() error {
 	}
 
 	server := application.NewServer()
-	application.SetPort(*port)
 	listener, err := server.Listen(*port)
 	if err != nil {
 		application.Log(err.Error())
 		return err
 	}
-	url := fmt.Sprintf("http://127.0.0.1:%d/", *port)
+	actualPort := server.Port()
+	application.SetPort(actualPort)
+	url := fmt.Sprintf("http://127.0.0.1:%d/", actualPort)
 	application.Log("serving " + url)
 	fmt.Println("Открыто:", url)
 	if !*noBrowser && application.Config().OpenBrowser {

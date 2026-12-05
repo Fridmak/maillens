@@ -1,0 +1,224 @@
+package mobile
+
+import (
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/Fridmak/maillens/internal/config"
+)
+
+// startTestApp boots MailLens in a temporary directory and stops it when the
+// test ends.
+func startTestApp(t *testing.T) *App {
+	t.Helper()
+	instance, err := Start(t.TempDir())
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(instance.Stop)
+	return instance
+}
+
+// get performs one request and returns the response body.
+func get(t *testing.T, client *http.Client, target string, header map[string]string) (*http.Response, string) {
+	t.Helper()
+	request, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	for name, value := range header {
+		request.Header.Set(name, value)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return response, string(body)
+}
+
+func TestStartCreatesConfigAndServes(t *testing.T) {
+	dir := t.TempDir()
+	instance, err := Start(dir)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer instance.Stop()
+
+	if instance.URL() == "" || instance.Token() == "" {
+		t.Fatalf("url=%q token=%q", instance.URL(), instance.Token())
+	}
+	if instance.Port() <= 0 {
+		t.Fatalf("port=%d", instance.Port())
+	}
+	parsed, err := url.Parse(instance.URL())
+	if err != nil || parsed.Hostname() != "127.0.0.1" {
+		t.Fatalf("url=%q err=%v", instance.URL(), err)
+	}
+	cfg, err := config.Load(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	if cfg.Email != "" {
+		t.Fatalf("fresh config has email %q", cfg.Email)
+	}
+}
+
+func TestServerRejectsRequestsWithoutToken(t *testing.T) {
+	instance := startTestApp(t)
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	response, _ := get(t, client, instance.URL()+"health", nil)
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("status=%d", response.StatusCode)
+	}
+	response, _ = get(t, client, instance.URL()+"health", map[string]string{"X-Maillens-Token": "wrong"})
+	if response.StatusCode != http.StatusForbidden {
+		t.Fatalf("wrong token status=%d", response.StatusCode)
+	}
+}
+
+func TestBootstrapTokenSetsSessionCookie(t *testing.T) {
+	instance := startTestApp(t)
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 5 * time.Second, Jar: jar}
+
+	response, body := get(t, client, instance.URL()+"health", map[string]string{"X-Maillens-Token": instance.Token()})
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d body=%q", response.StatusCode, body)
+	}
+	cookies := jar.Cookies(mustURL(t, instance.URL()))
+	found := false
+	for _, cookie := range cookies {
+		if cookie.Name == "maillens_session" && cookie.Value == instance.Token() {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("session cookie not stored: %v", cookies)
+	}
+
+	// The next request works without the bootstrap header.
+	response, body = get(t, client, instance.URL()+"health", nil)
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("cookie request status=%d body=%q", response.StatusCode, body)
+	}
+}
+
+func TestStartRejectsEmptyDir(t *testing.T) {
+	if _, err := Start("   "); err == nil {
+		t.Fatal("expected error for empty data dir")
+	}
+}
+
+func TestLoadLocation(t *testing.T) {
+	yekaterinburg := loadLocation("Asia/Yekaterinburg")
+	if yekaterinburg.String() != "Asia/Yekaterinburg" {
+		t.Fatalf("zone=%q", yekaterinburg.String())
+	}
+	if _, offset := time.Date(2026, 7, 1, 12, 0, 0, 0, yekaterinburg).Zone(); offset != 5*3600 {
+		t.Fatalf("offset=%d", offset)
+	}
+	fixed := loadLocation("GMT+05:00")
+	if _, offset := time.Date(2026, 7, 1, 12, 0, 0, 0, fixed).Zone(); offset != 5*3600 {
+		t.Fatalf("fixed offset=%d", offset)
+	}
+	if loadLocation("Not/AZone") != time.UTC {
+		t.Fatal("unknown zone must fall back to UTC")
+	}
+	if loadLocation("  ") != time.UTC {
+		t.Fatal("empty zone must fall back to UTC")
+	}
+}
+
+func TestStartInUsesTimeZone(t *testing.T) {
+	instance, err := StartIn(t.TempDir(), "Asia/Yekaterinburg")
+	if err != nil {
+		t.Fatalf("StartIn: %v", err)
+	}
+	defer instance.Stop()
+	if instance.URL() == "" {
+		t.Fatal("empty URL")
+	}
+}
+
+func TestStartRemovesStaleLock(t *testing.T) {
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "run.lock")
+	if err := os.WriteFile(lock, []byte("123"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(lock, past, past); err != nil {
+		t.Fatal(err)
+	}
+	instance, err := Start(dir)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer instance.Stop()
+	if _, err := os.Stat(lock); !os.IsNotExist(err) {
+		t.Fatalf("stale lock still exists: %v", err)
+	}
+}
+
+func TestStopIsIdempotentAndClosesListener(t *testing.T) {
+	instance := startTestApp(t)
+	instance.Stop()
+	instance.Stop()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	request, err := http.NewRequest(http.MethodGet, instance.URL()+"health", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("X-Maillens-Token", instance.Token())
+	if response, err := client.Do(request); err == nil {
+		response.Body.Close()
+		t.Fatalf("listener still answers: %d", response.StatusCode)
+	}
+}
+
+func TestStartUsesExistingConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Email = "user@example.com"
+	cfg.MaxEmails = 3
+	if err := config.Save(filepath.Join(dir, "config.json"), cfg); err != nil {
+		t.Fatal(err)
+	}
+	// The password file is intentionally absent: lenient startup still works.
+	instance, err := Start(dir)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer instance.Stop()
+	if got := instance.application.Config().Email; got != cfg.Email {
+		t.Fatalf("email=%q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "maillens.db")); err != nil {
+		t.Fatalf("journal: %v", err)
+	}
+}
+
+func mustURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parsed
+}

@@ -17,17 +17,25 @@ import (
 )
 
 type depsFixture struct {
-	savedPrompt  string
-	savedConfig  config.Config
-	markUID      string
-	runCalls     int
-	runBusy      bool
-	runErr       error
-	selfcheckLLM bool
-	digestValue  domain.Digest
-	digestErr    error
-	markErr      error
-	markResult   digest.MarkResult
+	savedPrompt     string
+	savedConfig     config.Config
+	savedPassword   string
+	savedAPIKey     string
+	setupCalls      int
+	setupErr        error
+	passwordSet     bool
+	apiKeySet       bool
+	loadConfigErr   error
+	instructionsErr error
+	markUID         string
+	runCalls        int
+	runBusy         bool
+	runErr          error
+	selfcheckLLM    bool
+	digestValue     domain.Digest
+	digestErr       error
+	markErr         error
+	markResult      digest.MarkResult
 }
 
 func newServer(t *testing.T) (*Server, *depsFixture) {
@@ -48,6 +56,9 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 		Version:   "test",
 		DigestURL: "http://127.0.0.1:47821/",
 		LoadConfig: func() (config.Config, error) {
+			if fixture.loadConfigErr != nil {
+				return config.Config{}, fixture.loadConfigErr
+			}
 			if fixture.savedConfig.Email != "" {
 				return fixture.savedConfig, nil
 			}
@@ -60,7 +71,20 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 			fixture.savedConfig = cfg
 			return nil
 		},
-		Instructions: func() (string, error) { return "инструкция", nil },
+		SaveSetup: func(cfg config.Config, password, apiKey string) error {
+			fixture.setupCalls++
+			if fixture.setupErr != nil {
+				return fixture.setupErr
+			}
+			fixture.savedConfig = cfg
+			fixture.savedPassword = password
+			fixture.savedAPIKey = apiKey
+			return nil
+		},
+		SecretStatus: func() (passwordSet, apiKeySet bool) {
+			return fixture.passwordSet, fixture.apiKeySet
+		},
+		Instructions: func() (string, error) { return "инструкция", fixture.instructionsErr },
 		SaveInstructions: func(text string) error {
 			fixture.savedPrompt = text
 			return nil
@@ -157,6 +181,244 @@ func TestSettingsAndPrompt(t *testing.T) {
 	foreign := do(t, server, http.MethodPost, "/api/prompt", `{"cutoff":""}`, map[string]string{"Origin": "http://evil.example"})
 	if foreign.Code != http.StatusForbidden {
 		t.Fatalf("foreign origin: %d", foreign.Code)
+	}
+}
+
+func TestGetSettingsHidesSecrets(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.savedConfig = config.Default()
+	fixture.savedConfig.Email = "user@example.com"
+	fixture.savedConfig.IMAPHost = "imap.example.com"
+	fixture.savedConfig.PasswordFile = `C:\private\gmail.password`
+	fixture.savedConfig.LLM.APIKeyFile = `C:\private\api.key`
+	fixture.savedConfig.LLM.APIKeyEnv = "MAILLENS_SECRET_ENV"
+	fixture.savedPassword = "super-secret-app-password"
+	fixture.savedAPIKey = "super-secret-api-key"
+	fixture.passwordSet = true
+	fixture.apiKeySet = false
+
+	response := do(t, server, http.MethodGet, "/api/settings", "", nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("settings: %d %s", response.Code, response.Body.String())
+	}
+	var payload settingsResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("settings json: %v", err)
+	}
+	if payload.Email != "user@example.com" || payload.IMAPHost != "imap.example.com" {
+		t.Fatalf("account fields=%+v", payload)
+	}
+	if payload.DaysBack != 7 || payload.MaxEmails != 10 || payload.BodyChars != 1400 {
+		t.Fatalf("limits=%+v", payload)
+	}
+	if payload.LLM.BaseURL == "" || payload.LLM.Model == "" || payload.LLM.MaxTokens != 12000 {
+		t.Fatalf("llm=%+v", payload.LLM)
+	}
+	if !payload.PasswordSet || payload.APIKeySet {
+		t.Fatalf("statuses: password=%v api_key=%v", payload.PasswordSet, payload.APIKeySet)
+	}
+	body := response.Body.String()
+	for _, forbidden := range []string{
+		"password_file", "api_key_file", "api_key_env",
+		`C:\\private`, "MAILLENS_SECRET_ENV",
+		fixture.savedPassword, fixture.savedAPIKey,
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("settings response leaks %q", forbidden)
+		}
+	}
+}
+
+func TestSaveSettings(t *testing.T) {
+	server, fixture := newServer(t)
+	body := `{
+		"email": "new@example.com",
+		"imap_host": "imap.example.com",
+		"days_back": 14,
+		"cutoff_date": "2026-12-01",
+		"max_emails": 25,
+		"body_chars": 2000,
+		"min_interval_minutes": 60,
+		"daily_email_limit": 50,
+		"llm": {"base_url": "https://api.example.com/v1", "model": "model-2", "max_tokens": 9000},
+		"password": "app-password",
+		"api_key": "api-key"
+	}`
+	response := do(t, server, http.MethodPost, "/api/settings", body, nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("save: %d %s", response.Code, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), `"status":"ok"`) {
+		t.Fatalf("body=%s", response.Body.String())
+	}
+	if fixture.setupCalls != 1 {
+		t.Fatalf("setup calls=%d", fixture.setupCalls)
+	}
+	cfg := fixture.savedConfig
+	if cfg.Email != "new@example.com" || cfg.IMAPHost != "imap.example.com" {
+		t.Fatalf("account=%+v", cfg)
+	}
+	if cfg.DaysBack != 14 || cfg.CutoffDate != "2026-12-01" || cfg.MaxEmails != 25 || cfg.BodyChars != 2000 {
+		t.Fatalf("limits=%+v", cfg)
+	}
+	if cfg.MinIntervalMinutes != 60 || cfg.DailyEmailLimit != 50 {
+		t.Fatalf("schedule=%+v", cfg)
+	}
+	if cfg.LLM.BaseURL != "https://api.example.com/v1" || cfg.LLM.Model != "model-2" || cfg.LLM.MaxTokens != 9000 {
+		t.Fatalf("llm=%+v", cfg.LLM)
+	}
+	if fixture.savedPassword != "app-password" || fixture.savedAPIKey != "api-key" {
+		t.Fatalf("secrets: %q %q", fixture.savedPassword, fixture.savedAPIKey)
+	}
+	if fixture.runCalls != 1 {
+		t.Fatalf("run calls=%d", fixture.runCalls)
+	}
+}
+
+func TestSaveSettingsKeepsOmittedSecrets(t *testing.T) {
+	server, fixture := newServer(t)
+	if response := do(t, server, http.MethodPost, "/api/settings", `{"email":"user@example.com"}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("save: %d %s", response.Code, response.Body.String())
+	}
+	if fixture.savedPassword != "" || fixture.savedAPIKey != "" {
+		t.Fatalf("omitted secrets were replaced: %q %q", fixture.savedPassword, fixture.savedAPIKey)
+	}
+	if fixture.savedConfig.PasswordFile != "" || fixture.savedConfig.LLM.APIKeyFile != "" {
+		t.Fatalf("handler changed secret paths: %+v", fixture.savedConfig)
+	}
+
+	server2, fixture2 := newServer(t)
+	empty := `{"email":"user@example.com","password":"","api_key":""}`
+	if response := do(t, server2, http.MethodPost, "/api/settings", empty, nil); response.Code != http.StatusOK {
+		t.Fatalf("empty secrets: %d %s", response.Code, response.Body.String())
+	}
+	if fixture2.savedPassword != "" || fixture2.savedAPIKey != "" {
+		t.Fatalf("empty secrets were replaced: %q %q", fixture2.savedPassword, fixture2.savedAPIKey)
+	}
+}
+
+func TestSaveSettingsRejectsInvalidPayload(t *testing.T) {
+	server, fixture := newServer(t)
+	cases := []struct {
+		body   string
+		marker string
+	}{
+		{`{"email":""}`, "укажите адрес почты"},
+		{`{"email":"not-an-address"}`, "не похож на адрес почты"},
+		{`{"max_emails":101}`, "max_emails"},
+		{`{"days_back":0}`, "days_back"},
+		{`{"body_chars":10}`, "body_chars"},
+		{`{"daily_email_limit":0}`, "daily_email_limit"},
+		{`{"cutoff_date":"05.12.2026"}`, "cutoff_date"},
+		{`{"imap_host":"imap.gmail.com:993"}`, "imap_host"},
+		{`{"llm":{"base_url":"ftp://example.com"}}`, "llm.base_url"},
+	}
+	for _, testCase := range cases {
+		response := do(t, server, http.MethodPost, "/api/settings", testCase.body, nil)
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("body=%s status=%d", testCase.body, response.Code)
+			continue
+		}
+		if !strings.Contains(response.Body.String(), testCase.marker) {
+			t.Errorf("body=%s answer=%s", testCase.body, response.Body.String())
+		}
+	}
+	if fixture.setupCalls != 0 {
+		t.Fatalf("invalid payload reached the save callback %d times", fixture.setupCalls)
+	}
+
+	foreign := do(t, server, http.MethodPost, "/api/settings", `{"email":"user@example.com"}`, map[string]string{"Origin": "http://evil.example"})
+	if foreign.Code != http.StatusForbidden {
+		t.Fatalf("foreign origin: %d", foreign.Code)
+	}
+	if fixture.setupCalls != 0 {
+		t.Fatalf("foreign origin reached the save callback")
+	}
+	if broken := do(t, server, http.MethodPost, "/api/settings", `{`, nil); broken.Code != http.StatusBadRequest {
+		t.Fatalf("bad json: %d", broken.Code)
+	}
+}
+
+func TestSaveSettingsIgnoresRunErrors(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.runErr = ErrBusy
+	if response := do(t, server, http.MethodPost, "/api/settings", `{"email":"user@example.com"}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("busy run: %d %s", response.Code, response.Body.String())
+	}
+	fixture.runErr = errors.New("boom")
+	if response := do(t, server, http.MethodPost, "/api/settings", `{"email":"user@example.com"}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("failed run: %d %s", response.Code, response.Body.String())
+	}
+	if fixture.setupCalls != 2 {
+		t.Fatalf("setup calls=%d", fixture.setupCalls)
+	}
+}
+
+func TestSettingsUnavailable(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.loadConfigErr = errors.New("boom")
+	if response := do(t, server, http.MethodGet, "/api/settings", "", nil); response.Code != http.StatusInternalServerError {
+		t.Fatalf("get settings without config: %d", response.Code)
+	}
+	if response := do(t, server, http.MethodGet, "/settings", "", nil); response.Code != http.StatusInternalServerError {
+		t.Fatalf("settings page without config: %d", response.Code)
+	}
+	if response := do(t, server, http.MethodPost, "/api/settings", `{"email":"user@example.com"}`, nil); response.Code != http.StatusInternalServerError {
+		t.Fatalf("save without config: %d", response.Code)
+	}
+	fixture.loadConfigErr = nil
+	fixture.instructionsErr = errors.New("boom")
+	if response := do(t, server, http.MethodGet, "/settings", "", nil); response.Code != http.StatusInternalServerError {
+		t.Fatalf("settings page without prompt: %d", response.Code)
+	}
+}
+
+func TestSaveSettingsSaveError(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.setupErr = errors.New("disk full")
+	response := do(t, server, http.MethodPost, "/api/settings", `{"email":"user@example.com"}`, nil)
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("save error status: %d", response.Code)
+	}
+	if !strings.Contains(response.Body.String(), "Не удалось сохранить настройки") {
+		t.Fatalf("save error body=%s", response.Body.String())
+	}
+	if fixture.runCalls != 0 {
+		t.Fatalf("failed save started a run")
+	}
+}
+
+func TestSettingsPageDoesNotEchoSecrets(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.savedConfig = config.Default()
+	fixture.savedConfig.Email = "user@example.com"
+	fixture.savedConfig.PasswordFile = `C:\private\gmail.password`
+	fixture.savedConfig.LLM.APIKeyFile = `C:\private\api.key`
+	fixture.savedConfig.LLM.APIKeyEnv = "MAILLENS_SECRET_ENV"
+	fixture.savedPassword = "super-secret-app-password"
+	fixture.savedAPIKey = "super-secret-api-key"
+	fixture.passwordSet = true
+	fixture.apiKeySet = false
+
+	page := do(t, server, http.MethodGet, "/settings", "", nil)
+	if page.Code != http.StatusOK {
+		t.Fatalf("settings page: %d", page.Code)
+	}
+	body := page.Body.String()
+	for _, secret := range []string{
+		"password_file", "api_key_file", "api_key_env",
+		`C:\\private`, "MAILLENS_SECRET_ENV",
+		fixture.savedPassword, fixture.savedAPIKey,
+	} {
+		if strings.Contains(body, secret) {
+			t.Errorf("settings page leaks %q", secret)
+		}
+	}
+	if !strings.Contains(body, `id="password-state">задан</span>`) {
+		t.Error("password status is not shown as set")
+	}
+	if !strings.Contains(body, `id="api-key-state">не задан</span>`) {
+		t.Error("api key status is not shown as missing")
 	}
 }
 
@@ -332,6 +594,33 @@ func TestDecodeJSONRejectsTooLargeBody(t *testing.T) {
 		if recorder.Code != http.StatusRequestEntityTooLarge {
 			t.Fatalf("status=%d", recorder.Code)
 		}
+	}
+}
+
+func TestTokenGuard(t *testing.T) {
+	server, _ := newServer(t)
+	server.SetToken("secret-token")
+
+	if response := do(t, server, http.MethodGet, "/health", "", nil); response.Code != http.StatusForbidden {
+		t.Fatalf("no token: %d", response.Code)
+	}
+	bootstrap := do(t, server, http.MethodGet, "/health", "", map[string]string{tokenHeader: "secret-token"})
+	if bootstrap.Code != http.StatusOK {
+		t.Fatalf("header token: %d", bootstrap.Code)
+	}
+	cookie := bootstrap.Header().Get("Set-Cookie")
+	if !strings.Contains(cookie, sessionCookie+"=secret-token") || !strings.Contains(cookie, "HttpOnly") {
+		t.Fatalf("cookie=%q", cookie)
+	}
+	if response := do(t, server, http.MethodGet, "/health", "", map[string]string{
+		"Cookie": sessionCookie + "=secret-token",
+	}); response.Code != http.StatusOK {
+		t.Fatalf("cookie token: %d", response.Code)
+	}
+	if response := do(t, server, http.MethodGet, "/health", "", map[string]string{
+		tokenHeader: "wrong",
+	}); response.Code != http.StatusForbidden {
+		t.Fatalf("wrong token: %d", response.Code)
 	}
 }
 

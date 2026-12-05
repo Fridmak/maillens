@@ -1,0 +1,195 @@
+// Package mobile exposes the MailLens server to the Android app.
+//
+// gomobile bind turns Start into a Java entry point. The returned App carries
+// the loopback URL, the bootstrap token and the lifecycle methods; the Android
+// WebView opens URL with the token header and keeps the resulting session
+// cookie for the asset and API requests.
+package mobile
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Fridmak/maillens/internal/app"
+	"github.com/Fridmak/maillens/internal/config"
+	"github.com/Fridmak/maillens/internal/httpapi"
+	"github.com/Fridmak/maillens/internal/notify"
+	"github.com/Fridmak/maillens/internal/secrets"
+)
+
+// App is a running MailLens instance bound to the Android application.
+type App struct {
+	application *app.App
+	server      *httpapi.Server
+	listener    net.Listener
+	url         string
+	token       string
+	mu          sync.Mutex
+	closed      bool
+}
+
+// Start boots MailLens from dataDir and serves it on an ephemeral loopback
+// port.
+//
+// The directory is created when missing. A missing config.json is replaced by
+// defaults; the server still starts when the account is not filled in yet, so
+// the WebView can show the settings page. The Android app passes
+// Context.getFilesDir(). The returned App must be stopped to release the
+// journal and the listener.
+func Start(dataDir string) (*App, error) {
+	return StartIn(dataDir, "")
+}
+
+// StartIn boots MailLens with the given IANA time zone.
+//
+// Android reports Go's time.Local as UTC, so the clock is pinned to the
+// phone's zone; otherwise "today" and "yesterday" labels shift by the device
+// offset. An empty or unknown zone falls back to UTC.
+func StartIn(dataDir, timeZone string) (*App, error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil, errors.New("mobile: data dir is empty")
+	}
+	absolute, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("mobile: resolve data dir: %w", err)
+	}
+	if err := os.MkdirAll(absolute, 0o700); err != nil {
+		return nil, fmt.Errorf("mobile: create data dir: %w", err)
+	}
+	cfgPath := filepath.Join(absolute, "config.json")
+	if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
+		if err := config.Save(cfgPath, config.Default()); err != nil {
+			return nil, fmt.Errorf("mobile: create config: %w", err)
+		}
+	} else if err != nil {
+		return nil, fmt.Errorf("mobile: stat config: %w", err)
+	}
+
+	// Android kills the process without a graceful shutdown. The app owns its
+	// private data dir, so a leftover lock is always from a dead process.
+	_ = os.Remove(filepath.Join(absolute, "run.lock"))
+
+	location := loadLocation(timeZone)
+	clock := func() time.Time { return time.Now().In(location) }
+	application, err := app.Build(
+		cfgPath,
+		app.WithLenientConfig(),
+		app.WithNotifier(notify.Noop{}),
+		app.WithClock(clock),
+	)
+	if err != nil {
+		return nil, err
+	}
+	server := application.NewServer()
+	token, err := newToken()
+	if err != nil {
+		_ = application.Close()
+		return nil, err
+	}
+	server.SetToken(token)
+	listener, err := server.Listen(0)
+	if err != nil {
+		_ = application.Close()
+		return nil, err
+	}
+	port := server.Port()
+	application.SetPort(port)
+
+	instance := &App{
+		application: application,
+		server:      server,
+		listener:    listener,
+		url:         fmt.Sprintf("http://127.0.0.1:%d/", port),
+		token:       token,
+	}
+	go func() {
+		if serveErr := server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			application.Log("mobile server: " + serveErr.Error())
+		}
+	}()
+
+	// Run once when the account is already configured. An incomplete setup
+	// stays quiet until the user fills the settings page and taps refresh.
+	cfg := application.Config()
+	if cfg.Validate() == nil {
+		if password, passwordErr := secrets.Password(cfg); passwordErr == nil && password != "" {
+			_ = application.RunAsync(false)
+		}
+	}
+	return instance, nil
+}
+
+// URL returns the loopback address of the UI, with a trailing slash.
+func (a *App) URL() string { return a.url }
+
+// Token returns the one-time session token the WebView sends in the
+// X-Maillens-Token header on its first load.
+func (a *App) Token() string { return a.token }
+
+// Port returns the ephemeral loopback port.
+func (a *App) Port() int {
+	if a.listener == nil {
+		return 0
+	}
+	if addr, ok := a.listener.Addr().(*net.TCPAddr); ok {
+		return addr.Port
+	}
+	return 0
+}
+
+// Stop closes the listener and the journal. Calling it twice is safe.
+func (a *App) Stop() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return
+	}
+	a.closed = true
+	if a.listener != nil {
+		_ = a.listener.Close()
+	}
+	if a.application != nil {
+		_ = a.application.Close()
+	}
+}
+
+// newToken returns 128 bits of randomness as the session secret.
+func newToken() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("mobile: generate token: %w", err)
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+// loadLocation resolves an IANA zone or a fixed GMT offset reported by
+// Android. Unknown values fall back to UTC.
+func loadLocation(name string) *time.Location {
+	name = strings.TrimSpace(name)
+	if name == "" || strings.EqualFold(name, "local") {
+		return time.UTC
+	}
+	if location, err := time.LoadLocation(name); err == nil {
+		return location
+	}
+	for _, prefix := range []string{"GMT", "UTC"} {
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		offset := strings.TrimSpace(strings.TrimPrefix(name, prefix))
+		if parsed, err := time.Parse("-07:00", offset); err == nil {
+			_, seconds := parsed.Zone()
+			return time.FixedZone(name, seconds)
+		}
+	}
+	return time.UTC
+}

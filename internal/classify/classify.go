@@ -81,10 +81,18 @@ var (
 // item gets its 1-based Index, the message metadata, Summary equal to the
 // subject, a short human date and the action required by the matched rule.
 func Local(messages []domain.Message) []domain.Item {
+	return LocalAt(messages, clockNow())
+}
+
+// LocalAt classifies messages and formats their dates relative to now.
+//
+// The caller supplies the clock so the mobile app can use the phone's time
+// zone: Go sets time.Local to UTC on Android, which would shift "today" and
+// "yesterday" labels by the device offset.
+func LocalAt(messages []domain.Message, now time.Time) []domain.Item {
 	if len(messages) == 0 {
 		return nil
 	}
-	now := clockNow()
 	items := make([]domain.Item, 0, len(messages))
 	for position, message := range messages {
 		importance, category, action := rule(

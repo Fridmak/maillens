@@ -95,13 +95,25 @@ func (s *Service) MarkRead(ctx context.Context, uid string, paths Paths, history
 
 // httpapi
 func New(deps Deps) *Server
-func (s *Server) Handler() http.Handler // все маршруты под Host/Origin guard и security headers
-func (s *Server) Listen(port int) (net.Listener, error)
+func (s *Server) SetToken(token string) // мобильная сессия: header -> HttpOnly cookie
+func (s *Server) Handler() http.Handler // все маршруты под Host/Origin guard, token и security headers
+func (s *Server) Listen(port int) (net.Listener, error) // 0 выбирает свободный порт
 func (s *Server) Serve(listener net.Listener) error
 ```
+
+## Android
+
+`mobile.Start(dataDir)` создаёт `config.json` при первом запуске, поднимает приложение с неполным конфигом (`app.WithLenientConfig`), слушает `127.0.0.1:0` и отдаёт Java-стороне URL и токен.
+
+- `gomobile bind` собирает `mobile/android/app/libs/maillens.aar` для `android/arm64`, Gradle кладёт его в WebView-приложение `com.fridmak.maillens`.
+- Первый запрос WebView несёт `X-Maillens-Token`; сервер ставит HttpOnly-cookie `maillens_session` и проверяет её на каждом маршруте сравнением constant-time.
+- `MainActivity` держит в WebView только origin приложения, остальные http(s)-ссылки открывает в браузере, а `file:`, `intent:`, `javascript:` блокирует. `allowBackup=false`, cleartext разрешён только для `127.0.0.1`.
+- `app.SaveSetup` пишет `credentials/gmail.password` и `credentials/api.key` с правами 0600 и обновляет `config.json`; `SecretStatus` отдаёт только булевы флаги.
+- Фоновой службы нет: сервер живёт, пока открыта Activity, и останавливается в `onDestroy`.
 
 ## Секреты
 
 - `config.json`, `state.json`, `usage.json`, `usage.log`, `dashboard.log`, `output/`, `run.lock`, `*.exe`, `.env` — только локально.
 - Пароль и ключ хранятся в отдельных файлах вне репозитория (`%USERPROFILE%\.gmail_app_password`, `%USERPROFILE%\.opencode-go.key`) или в переменных `GMAIL_APP_PASSWORD`, `OPENCODE_API_KEY`.
+- Настройки могут записать пароль и ключ в `credentials/` рядом с данными (0600); `config.json` хранит только пути.
 - В тестах и примерах только `example.com` и фиктивные ключи.

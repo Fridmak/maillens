@@ -74,6 +74,8 @@ Linux (сборка, запуск, тесты):
 - `GMAIL_APP_PASSWORD` или файл из `password_file`;
 - `OPENCODE_API_KEY` или файл из `llm.api_key_file`.
 
+На телефоне и в браузере пароль и ключ можно ввести в `Настройки`: они запишутся в `credentials/`, а в `config.json` останутся только пути. Переменные окружения по-прежнему важнее файлов.
+
 Начни с `config.example.json`: скопируй в `config.json` и подставь свои пути. Этот файл в `.gitignore`.
 
 Или запусти `run.bat` после сборки: он подхватит `config.json` рядом с проектом.
@@ -90,6 +92,27 @@ go build -o dist/maillens.exe ./cmd/maillens
 
 Автозапуск создаёт ярлык в Startup, который запускает `maillens.exe` с текущим конфигом.
 
+## Android
+
+Приложение автономное: сервер, IMAP, LLM и SQLite работают внутри процесса на телефоне, данные лежат в приватном каталоге приложения. Кроме IMAP и API модели ничего не нужно.
+
+Требования к сборочной машине: JDK 17, Android SDK с platform 35, build-tools 35, NDK 27 и `gomobile`:
+
+```powershell
+go install golang.org/x/mobile/cmd/gomobile@latest
+go install golang.org/x/mobile/cmd/gobind@latest
+.\scripts\android\build-apk.ps1
+.\scripts\android\install.ps1
+```
+
+`build-apk.ps1` собирает AAR для `arm64-v8a` через gomobile и debug APK через Gradle. Результат: `dist\maillens-debug.apk` с debug-подписью, только для личной установки. `install.ps1` ставит его на подключённый по adb телефон и открывает.
+
+При первом запуске открой `Настройки` и заполни почту, пароль приложения Gmail, адрес API, модель и ключ. Пароль и ключ сохраняются в `credentials/` с правами 0600, в `config.json` попадают только пути, страница их не показывает.
+
+Сервер слушает `127.0.0.1` на случайном порту. WebView получает одноразовый токен в заголовке `X-Maillens-Token`, сервер меняет его на HttpOnly-cookie; другие приложения на телефоне без токена получают 403.
+
+Ограничения: Android 8+, только `arm64-v8a`; приложение работает, пока открыто, фоновой службы и push нет; release-подпись и Play не настроены.
+
 ## Проверки
 
 ```powershell
@@ -99,9 +122,9 @@ go test ./... -coverprofile coverage.out
 go tool cover -func coverage.out
 ```
 
-Текущее покрытие: 81% по модулю. По пакетам: domain 100, classify 100, notify 98.9,
-web 94.4, secrets 92.9, prompt 92.3, state 92.6, imap 90.2, llm 90.2, config 89.3,
-psrun 87.1, digest 83.0, sqlite 79.8, httpapi 76.2, app 70.4, platform 70.2.
+Текущее покрытие: 81.6% по модулю. По пакетам: classify 100, domain 100, notify 98.9,
+web 95.2, secrets 92.9, prompt 92.3, state 92.6, imap 90.2, llm 90.2, config 89.3,
+psrun 87.1, digest 83.0, mobile 82.7, httpapi 81.3, sqlite 79.8, app 70.6, platform 70.2.
 
 `go test -race` требует cgo и в этом окружении недоступен. Гонки закрыты мьютексом
 сервиса и RWMutex конфигурации, конкурентные сценарии описаны в тестах.
@@ -122,6 +145,9 @@ psrun 87.1, digest 83.0, sqlite 79.8, httpapi 76.2, app 70.4, platform 70.2.
 | `internal/classify` | резервный классификатор по ключевым словам |
 | `internal/digest` | сценарий сборки, страницы, cutoff, история, отметка «прочитано» |
 | `internal/web` | встроенные CSS/JS, HTML-страницы |
+| `mobile` | вход для Android: запуск сервера, токен, остановка |
+| `mobile/android` | Gradle-проект WebView-приложения |
+| `scripts/android` | сборка AAR и APK, установка по adb |
 | `internal/httpapi` | маршруты, CSRF, самопроверка |
 | `internal/notify` | уведомления Windows |
 | `internal/platform` | блокировка запуска, автозапуск |
