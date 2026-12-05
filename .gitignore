@@ -33,3 +33,11 @@ maillens.db
 maillens.db-wal
 maillens.db-shm
 *.db
+
+# Android build artifacts
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/app/libs/*.aar
+mobile/android/app/libs/*.jar
+mobile/android/local.properties
