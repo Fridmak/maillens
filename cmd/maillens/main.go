@@ -35,8 +35,14 @@ func run() error {
 		port       = flag.Int("port", 47821, "local HTTP port")
 		install    = flag.Bool("install-autostart", false, "create the Startup shortcut")
 		remove     = flag.Bool("remove-autostart", false, "remove the Startup shortcut")
+		showVer    = flag.Bool("version", false, "print the build version and exit")
 	)
 	flag.Parse()
+
+	if *showVer {
+		fmt.Println(versionInfo())
+		return nil
+	}
 
 	application, err := app.Build(*configPath)
 	if err != nil {
