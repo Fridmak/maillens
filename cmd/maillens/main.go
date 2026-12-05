@@ -44,7 +44,7 @@ func run() error {
 		return nil
 	}
 
-	application, err := app.Build(*configPath)
+	application, err := app.Build(*configPath, app.WithVersion(version))
 	if err != nil {
 		return err
 	}
@@ -113,6 +113,9 @@ func run() error {
 		ticker := time.NewTicker(15 * time.Minute)
 		defer ticker.Stop()
 		for range ticker.C {
+			if application.Config().MinIntervalMinutes <= 0 {
+				continue
+			}
 			if err := application.RunAsync(false); err != nil && !errors.Is(err, httpapi.ErrBusy) {
 				application.Log("periodic run: " + err.Error())
 			}

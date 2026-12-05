@@ -42,6 +42,9 @@ type depsFixture struct {
 	digestErr       error
 	markErr         error
 	markResult      digest.MarkResult
+	markAllCalls    int
+	markAllErr      error
+	markAllResult   digest.MarkResult
 }
 
 func newServer(t *testing.T) (*Server, *depsFixture) {
@@ -111,6 +114,10 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 			fixture.markUID = uid
 			return fixture.markResult, fixture.markErr
 		},
+		MarkAllRead: func() (digest.MarkResult, error) {
+			fixture.markAllCalls++
+			return fixture.markAllResult, fixture.markAllErr
+		},
 		RunAsync: func(force bool) error {
 			fixture.runCalls++
 			return fixture.runErr
@@ -163,6 +170,7 @@ func TestIndexAndDigest(t *testing.T) {
 
 func TestDigestRunningFlag(t *testing.T) {
 	server, fixture := newServer(t)
+	fixture.digestValue.Pending = 2
 	payload := do(t, server, http.MethodGet, "/api/digest", "", nil)
 	if payload.Code != http.StatusOK {
 		t.Fatalf("digest status: %d", payload.Code)
@@ -177,7 +185,7 @@ func TestDigestRunningFlag(t *testing.T) {
 	if idle.Running {
 		t.Fatalf("idle digest reports running: %s", payload.Body.String())
 	}
-	if idle.Total != 1 || !strings.Contains(payload.Body.String(), `"running":false`) {
+	if idle.Total != 1 || idle.Pending != 2 || !strings.Contains(payload.Body.String(), `"running":false`) {
 		t.Fatalf("digest payload=%s", payload.Body.String())
 	}
 
@@ -606,6 +614,30 @@ func TestMarkRead(t *testing.T) {
 	fixture.markErr = nil
 	fixture.runBusy = true
 	if response := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42"}`, nil); response.Code != http.StatusConflict {
+		t.Fatalf("busy: %d", response.Code)
+	}
+}
+
+func TestMarkAllRead(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.markAllResult = digest.MarkResult{Left: 0, Marked: 3}
+	response := do(t, server, http.MethodPost, "/api/mark-all", ``, nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("mark all: %d %s", response.Code, response.Body.String())
+	}
+	if fixture.markAllCalls != 1 {
+		t.Fatalf("calls=%d", fixture.markAllCalls)
+	}
+	if body := response.Body.String(); !strings.Contains(body, `"marked":3`) {
+		t.Fatalf("body=%s", body)
+	}
+	fixture.markAllErr = errors.New("boom")
+	if response := do(t, server, http.MethodPost, "/api/mark-all", ``, nil); response.Code != http.StatusInternalServerError {
+		t.Fatalf("failed mark all: %d", response.Code)
+	}
+	fixture.markAllErr = nil
+	fixture.runBusy = true
+	if response := do(t, server, http.MethodPost, "/api/mark-all", ``, nil); response.Code != http.StatusConflict {
 		t.Fatalf("busy: %d", response.Code)
 	}
 }

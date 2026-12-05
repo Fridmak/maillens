@@ -152,6 +152,7 @@ type Digest struct {
 	Complete    bool           `json:"complete"`
 	Scanned     int            `json:"scanned"`
 	Target      int            `json:"target"`
+	Pending     int            `json:"pending,omitempty"`
 	Total       int            `json:"total"`
 	Mode        string         `json:"mode"`
 	Source      string         `json:"source"`

@@ -73,6 +73,11 @@ func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
 	runHint := emptyNote
 	if hasGenerated && !d.Complete {
 		runHint = "Последний сбор не завершён. Проверь состояние."
+	} else if hasGenerated && d.Pending > 0 {
+		runHint = fmt.Sprintf("Ещё %d %s %s следующего запуска.",
+			d.Pending,
+			pluralRU(d.Pending, "письмо", "письма", "писем"),
+			pluralRU(d.Pending, "ждёт", "ждут", "ждут"))
 	}
 	runTitle := "Дайджест"
 	if !hasGenerated {
@@ -90,6 +95,8 @@ func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
 		ShowProgress: !d.Complete && hasGenerated && len(cards) > 0,
 		Scanned:      scanned,
 		Target:       target,
+		Pending:      d.Pending,
+		PendingText:  pluralRU(d.Pending, "письмо", "письма", "писем"),
 		Percent:      percent,
 		CountAll:     len(cards),
 		CountHigh:    high,
@@ -142,32 +149,42 @@ func RenderSettings(cfg config.Config, instructions, contract string, passwordSe
 	if bodyChars <= 0 {
 		bodyChars = defaults.BodyChars
 	}
+	minInterval := cfg.MinIntervalMinutes
+	if minInterval < 0 {
+		minInterval = defaults.MinIntervalMinutes
+	}
+	dailyLimit := cfg.DailyEmailLimit
+	if dailyLimit <= 0 {
+		dailyLimit = defaults.DailyEmailLimit
+	}
 	cutoff := strings.TrimSpace(cfg.CutoffDate)
 	status := "Ограничения по дате нет."
 	if cutoff != "" {
 		status = "Точка отсчёта: всё раньше " + cutoff + " не попадает в дайджест."
 	}
 	page := settingsPage{
-		pageHead:         newHead("Настройки - MailLens", settingsNav(), settingsCSS),
-		Email:            strings.TrimSpace(cfg.Email),
-		IMAPHost:         imapHost,
-		BaseURL:          baseURL,
-		Model:            model,
-		DaysBack:         daysBack,
-		MaxEmails:        limit,
-		BodyChars:        bodyChars,
-		Cutoff:           cutoff,
-		PasswordSet:      passwordSet,
-		APIKeySet:        apiKeySet,
-		APIKeyMasked:     apiKeyMasked,
-		Instructions:     instructions,
-		Contract:         contract,
-		Status:           "",
-		ConnectionStatus: status,
-		RunFirst:         false,
-		RunHint:          "Собери свежий дайджест. Ход сбора виден на этой странице.",
-		RunTitle:         "Дайджест",
-		JS:               template.JS(runJS + "\n" + settingsScript),
+		pageHead:           newHead("Настройки - MailLens", settingsNav(), settingsCSS),
+		Email:              strings.TrimSpace(cfg.Email),
+		IMAPHost:           imapHost,
+		BaseURL:            baseURL,
+		Model:              model,
+		DaysBack:           daysBack,
+		MaxEmails:          limit,
+		BodyChars:          bodyChars,
+		MinIntervalMinutes: minInterval,
+		DailyEmailLimit:    dailyLimit,
+		Cutoff:             cutoff,
+		PasswordSet:        passwordSet,
+		APIKeySet:          apiKeySet,
+		APIKeyMasked:       apiKeyMasked,
+		Instructions:       instructions,
+		Contract:           contract,
+		Status:             "",
+		ConnectionStatus:   status,
+		RunFirst:           false,
+		RunHint:            "Собери свежий дайджест. Ход сбора виден на этой странице.",
+		RunTitle:           "Дайджест",
+		JS:                 template.JS(runJS + "\n" + settingsScript),
 	}
 	return executePage("settings", page)
 }

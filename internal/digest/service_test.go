@@ -266,6 +266,9 @@ func TestRunLLMPagesAndState(t *testing.T) {
 	if result.Source != "llm" {
 		t.Fatalf("source=%q", result.Source)
 	}
+	if result.Pending != 0 {
+		t.Fatalf("pending=%d, want 0", result.Pending)
+	}
 	if model.calls == 0 {
 		t.Fatal("model was not called")
 	}
@@ -288,6 +291,27 @@ func TestRunLLMPagesAndState(t *testing.T) {
 	}
 	if _, err := os.Stat(paths.DigestHTML); err != nil {
 		t.Fatalf("html not written: %v", err)
+	}
+}
+
+func TestRunSkipsNotificationWithoutMessages(t *testing.T) {
+	paths := newPaths(t)
+	mailbox := &fakeMailbox{uidv: "1", messages: map[string]domain.Message{}}
+	notifier := &recordingNotifier{}
+	service := newService(mailbox, &fakeModel{}, notifier, &fakeJournal{})
+
+	if _, err := service.Run(context.Background(), RunOptions{
+		Paths:      paths,
+		Since:      time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		Limit:      10,
+		DailyLimit: 120,
+		ModelLabel: "test-model",
+		DigestURL:  "http://127.0.0.1:47821/",
+	}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(notifier.titles) != 0 {
+		t.Fatalf("notifications = %v, want none for an empty run", notifier.titles)
 	}
 }
 
@@ -591,6 +615,78 @@ func TestMarkReadIsIdempotent(t *testing.T) {
 	}
 	if _, err := service.MarkRead(context.Background(), "404", paths, 15); err == nil {
 		t.Fatal("unknown uid must fail")
+	}
+}
+
+func TestMarkAllReadMovesEveryCard(t *testing.T) {
+	paths := newPaths(t)
+	digest := domain.Digest{
+		Generated: "2026-12-05T20:00:00Z",
+		Revision:  2,
+		Total:     2,
+		Items: []domain.Item{
+			{Index: 1, UID: "500", MessageID: "<m500@x>", Subject: "Первый"},
+			{Index: 2, UID: "501", MessageID: "<m501@x>", Subject: "Второй"},
+		},
+	}
+	payload, _ := json.Marshal(digest)
+	if err := os.WriteFile(paths.DigestJSON, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jr := &fakeJournal{}
+	service := newService(&fakeMailbox{}, &fakeModel{}, &recordingNotifier{}, jr)
+
+	result, err := service.MarkAllRead(context.Background(), paths, 15)
+	if err != nil {
+		t.Fatalf("mark all: %v", err)
+	}
+	if result.Marked != 2 || result.Left != 0 || result.Already {
+		t.Fatalf("result = %+v", result)
+	}
+	if count, _ := jr.Count(context.Background()); count != 2 {
+		t.Fatalf("journal entries=%d", count)
+	}
+	after := readDigestFile(t, paths.DigestJSON)
+	if len(after.Items) != 0 || len(after.History) != 2 || after.Total != 0 ||
+		after.Scanned != 0 || after.Target != 0 || !after.Complete {
+		t.Fatalf("items=%d history=%d total=%d scanned=%d target=%d complete=%v",
+			len(after.Items), len(after.History), after.Total, after.Scanned, after.Target, after.Complete)
+	}
+	second, err := service.MarkAllRead(context.Background(), paths, 15)
+	if err != nil {
+		t.Fatalf("second mark all: %v", err)
+	}
+	if !second.Already {
+		t.Fatalf("second call must be idempotent: %+v", second)
+	}
+}
+
+func TestRunReportsPendingBeyondLimit(t *testing.T) {
+	paths := newPaths(t)
+	mailbox := &fakeMailbox{uidv: "1", messages: map[string]domain.Message{}}
+	for i := 0; i < 15; i++ {
+		message := testMessage(i, time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC))
+		mailbox.uids = append(mailbox.uids, message.UID)
+		mailbox.messages[message.UID] = message
+	}
+	service := newService(mailbox, &fakeModel{}, &recordingNotifier{}, &fakeJournal{})
+
+	result, err := service.Run(context.Background(), RunOptions{
+		Paths:      paths,
+		Since:      time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		Limit:      10,
+		DailyLimit: 120,
+		ModelLabel: "test-model",
+		DigestURL:  "http://127.0.0.1:47821/",
+	})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if result.Pending != 5 {
+		t.Fatalf("pending=%d, want 5", result.Pending)
+	}
+	if digest := readDigestFile(t, paths.DigestJSON); digest.Pending != 5 {
+		t.Fatalf("digest pending=%d, want 5", digest.Pending)
 	}
 }
 

@@ -24,6 +24,7 @@
     complete: true,
     scanned: 0,
     target: 0,
+    pending: 0,
     items: 0,
     note: ''
   };
@@ -69,6 +70,7 @@
   }
 
   function buttonLabel() {
+    if (state.pending > 0) return 'Собрать ещё';
     return state.generated ? 'Пересобрать дайджест' : 'Собрать дайджест';
   }
 
@@ -115,9 +117,15 @@
     setProgress('hidden');
   }
 
+  function pendingNote() {
+    if (state.pending <= 0) return '';
+    return ' Ещё ' + state.pending + ' ' +
+      plural(state.pending, 'письмо ждёт', 'письма ждут', 'писем ждут') + ' следующего запуска.';
+  }
+
   function renderIdle() {
     kind = 'idle';
-    text(hint, 'Дайджест готов. Можно собрать свежий.');
+    text(hint, 'Дайджест готов. Можно собрать свежий.' + pendingNote());
     text(status, lastRunText());
     setButton(false);
     setOpen(false);
@@ -126,7 +134,8 @@
 
   function renderEmpty() {
     kind = 'empty';
-    text(hint, state.note || 'Новых писем нет.');
+    var message = state.pending > 0 ? 'Дайджест пуст.' : (state.note || 'Новых писем нет.');
+    text(hint, message + pendingNote());
     text(status, lastRunText());
     setButton(false);
     setOpen(false);
@@ -148,10 +157,13 @@
     var slow = Date.now() - runStartedAt > SLOW_MS;
     var message;
     if (state.target > 0) {
-      message = 'Обработано ' + state.scanned + ' из ' + state.target + ' ' +
-        plural(state.target, 'письма', 'писем', 'писем') + '.';
+      message = 'Обработано ' + state.scanned + ' из ' + state.target + ' найденных.';
+      if (state.pending > 0 && state.scanned >= state.target) {
+        message += ' Ещё ' + state.pending + ' ' +
+          plural(state.pending, 'письмо ждёт', 'письма ждут', 'писем ждут') + ' следующего запуска.';
+      }
     } else {
-      message = 'Сервер собирает дайджест.';
+      message = 'Ищу непрочитанные письма.';
     }
     if (slow) {
       message += ' Сбор идёт больше двух минут.';
@@ -168,7 +180,10 @@
 
   function renderSuccess(emptyResult) {
     kind = 'success';
-    text(hint, emptyResult ? (state.note || 'Новых писем нет.') : 'Дайджест обновлён.');
+    var message = emptyResult
+      ? (state.pending > 0 ? 'Дайджест пуст.' : (state.note || 'Новых писем нет.'))
+      : 'Дайджест обновлён.';
+    text(hint, message + pendingNote());
     text(status, lastRunText());
     setButton(false);
     setOpen(true);
@@ -258,6 +273,7 @@
     state.complete = payload.complete !== false;
     state.scanned = Number(payload.scanned) || 0;
     state.target = Number(payload.target) || 0;
+    state.pending = Number(payload.pending) || 0;
     state.items = Array.isArray(payload.items) ? payload.items.length : (Number(payload.total) || 0);
     state.note = typeof payload.note === 'string' ? payload.note : '';
   }

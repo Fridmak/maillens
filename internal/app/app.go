@@ -50,6 +50,7 @@ type App struct {
 	notifier     notify.Notifier
 	lockPath     string
 	digestURL    string
+	version      string
 	now          func() time.Time
 	dialMailbox  func(ctx context.Context) (digest.Mailbox, error)
 	logPath      string
@@ -67,6 +68,7 @@ type options struct {
 	parseItems   digest.ParseItems
 	local        digest.LocalClassifier
 	listModels   func(ctx context.Context, cfg config.Config) ([]string, error)
+	version      string
 	lenient      bool
 }
 
@@ -91,6 +93,18 @@ func WithNotifier(notifier notify.Notifier) Option {
 // WithClock replaces the clock.
 func WithClock(now func() time.Time) Option {
 	return func(o *options) { o.now = now }
+}
+
+// WithVersion sets the version reported by /health.
+//
+// An empty value keeps the default "1.0" so an old caller never blanks the
+// field.
+func WithVersion(version string) Option {
+	return func(o *options) {
+		if value := strings.TrimSpace(version); value != "" {
+			o.version = value
+		}
+	}
 }
 
 // WithDialMailbox replaces the mailbox dialer used both by runs and selfcheck.
@@ -156,8 +170,13 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("app: create output dir: %w", err)
 	}
 
+	version := strings.TrimSpace(custom.version)
+	if version == "" {
+		version = "1.0"
+	}
 	application := &App{
 		cfg:          cfg,
+		version:      version,
 		cfgPath:      absolute,
 		baseDir:      baseDir,
 		dataDir:      dataDir,
@@ -541,6 +560,11 @@ func (a *App) MarkRead(uid string) (digest.MarkResult, error) {
 	return a.service.MarkRead(context.Background(), uid, a.paths, a.historyLimit)
 }
 
+// MarkAllRead moves every current card into the processed journal.
+func (a *App) MarkAllRead() (digest.MarkResult, error) {
+	return a.service.MarkAllRead(context.Background(), a.paths, a.historyLimit)
+}
+
 // RunOnce performs one digest run guarded by the lock and interval.
 func (a *App) RunOnce(ctx context.Context, dryRun, force bool) (digest.Result, error) {
 	cfg := a.configSnapshot()
@@ -687,7 +711,7 @@ func (a *App) Log(line string) {
 // NewServer builds the HTTP server bound to this application.
 func (a *App) NewServer() *httpapi.Server {
 	return httpapi.New(httpapi.Deps{
-		Version:          "1.0",
+		Version:          a.version,
 		DigestURL:        a.digestURL,
 		LoadConfig:       func() (config.Config, error) { return a.configSnapshot(), nil },
 		SaveConfig:       a.SaveConfig,
@@ -700,6 +724,7 @@ func (a *App) NewServer() *httpapi.Server {
 		Contract:         prompt.Contract,
 		Digest:           a.Digest,
 		MarkRead:         a.MarkRead,
+		MarkAllRead:      a.MarkAllRead,
 		RunAsync:         a.RunAsync,
 		RunActive:        a.RunActive,
 		Selfcheck:        a.Selfcheck,

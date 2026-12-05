@@ -218,6 +218,39 @@ func TestStartUsesExistingConfig(t *testing.T) {
 	}
 }
 
+// recordingNotifier captures the notifications sent to Java.
+type recordingNotifier struct {
+	titles []string
+	bodies []string
+	urls   []string
+}
+
+// Notify records one call.
+func (r *recordingNotifier) Notify(title, body, url string) {
+	r.titles = append(r.titles, title)
+	r.bodies = append(r.bodies, body)
+	r.urls = append(r.urls, url)
+}
+
+func TestAndroidNotifierForwards(t *testing.T) {
+	recorder := &recordingNotifier{}
+	notifier := androidNotifier{notifier: recorder}
+	if err := notifier.Notify("title", "body", "https://example.com/"); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	if len(recorder.titles) != 1 || recorder.titles[0] != "title" ||
+		recorder.bodies[0] != "body" || recorder.urls[0] != "https://example.com/" {
+		t.Fatalf("recorded = %#v", recorder)
+	}
+}
+
+func TestAndroidNotifierWithoutCallback(t *testing.T) {
+	var notifier androidNotifier
+	if err := notifier.Notify("title", "body", ""); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+}
+
 func mustURL(t *testing.T, raw string) *url.URL {
 	t.Helper()
 	parsed, err := url.Parse(raw)

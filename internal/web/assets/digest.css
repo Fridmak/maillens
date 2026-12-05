@@ -275,6 +275,12 @@
     border-radius: var(--radius-md);
     box-shadow: var(--shadow-sm);
   }
+  .list-actions {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; margin: -4px 0 14px;
+  }
+  .list-actions .btn { width: auto; }
+  .list-actions-hint { margin: 0; }
   .seg {
     display: inline-flex; gap: 2px; padding: 3px;
     background: var(--surface-2); border-radius: 10px;
@@ -644,6 +650,9 @@
     .card-body { padding: 12px 14px 14px; }
 
     .toolbar { padding: 8px; }
+    .list-actions { flex-direction: column-reverse; align-items: stretch; margin: -6px 0 12px; }
+    .list-actions .btn { width: 100%; }
+    .list-actions-hint { text-align: center; }
     .seg { width: 100%; }
     #filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .seg-btn { flex: 1 1 auto; justify-content: center; padding: 0 8px; }

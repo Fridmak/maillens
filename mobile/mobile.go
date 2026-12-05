@@ -26,15 +26,29 @@ import (
 	"github.com/Fridmak/maillens/internal/secrets"
 )
 
+// Notifier receives user-facing notifications from background runs.
+//
+// The Android app implements this interface and turns every call into a
+// system notification. gomobile bind generates the Java interface and the
+// proxy that carries the call back into Java.
+type Notifier interface {
+	// Notify shows one notification with a title, a body and an optional
+	// http(s) URL to open.
+	Notify(title, body, url string)
+}
+
 // App is a running MailLens instance bound to the Android application.
 type App struct {
-	application *app.App
-	server      *httpapi.Server
-	listener    net.Listener
-	url         string
-	token       string
-	mu          sync.Mutex
-	closed      bool
+	application  *app.App
+	server       *httpapi.Server
+	listener     net.Listener
+	url          string
+	token        string
+	stop         chan struct{}
+	stopOnce     sync.Once
+	scheduleDone chan struct{}
+	mu           sync.Mutex
+	closed       bool
 }
 
 // Start boots MailLens from dataDir and serves it on an ephemeral loopback
@@ -65,6 +79,26 @@ func StartIn(dataDir, timeZone string) (*App, error) {
 // passes the current offset as a fallback. The IANA zone still wins when it
 // loads, because it carries daylight saving rules.
 func StartAt(dataDir, timeZone string, offsetMinutes int) (*App, error) {
+	return StartWithNotifier(dataDir, timeZone, offsetMinutes, nil)
+}
+
+// StartWithNotifier boots MailLens like StartAt and sends run notifications
+// to the Java notifier.
+//
+// A nil notifier discards notifications. The notifier may be called from a Go
+// background goroutine, so the Java implementation must be safe to call off
+// the UI thread.
+func StartWithNotifier(dataDir, timeZone string, offsetMinutes int, notifier Notifier) (*App, error) {
+	return StartVersioned(dataDir, timeZone, offsetMinutes, notifier, "1.0")
+}
+
+// StartVersioned boots MailLens with the Android version name reported by
+// /health.
+//
+// The Java side passes BuildConfig.VERSION_NAME, so the health payload names
+// the installed APK rather than a hard-coded placeholder. An empty version
+// falls back to "1.0".
+func StartVersioned(dataDir, timeZone string, offsetMinutes int, notifier Notifier, version string) (*App, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("mobile: data dir is empty")
 	}
@@ -93,8 +127,9 @@ func StartAt(dataDir, timeZone string, offsetMinutes int) (*App, error) {
 	application, err := app.Build(
 		cfgPath,
 		app.WithLenientConfig(),
-		app.WithNotifier(notify.Noop{}),
+		app.WithNotifier(androidNotifier{notifier: notifier}),
 		app.WithClock(clock),
+		app.WithVersion(version),
 	)
 	if err != nil {
 		return nil, err
@@ -115,11 +150,13 @@ func StartAt(dataDir, timeZone string, offsetMinutes int) (*App, error) {
 	application.SetPort(port)
 
 	instance := &App{
-		application: application,
-		server:      server,
-		listener:    listener,
-		url:         fmt.Sprintf("http://127.0.0.1:%d/", port),
-		token:       token,
+		application:  application,
+		server:       server,
+		listener:     listener,
+		url:          fmt.Sprintf("http://127.0.0.1:%d/", port),
+		token:        token,
+		stop:         make(chan struct{}),
+		scheduleDone: make(chan struct{}),
 	}
 	go func() {
 		if serveErr := server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -129,14 +166,67 @@ func StartAt(dataDir, timeZone string, offsetMinutes int) (*App, error) {
 
 	// Run once when the account is already configured. An incomplete setup
 	// stays quiet until the user fills the settings page and taps refresh.
-	cfg := application.Config()
-	if cfg.Validate() == nil {
-		if password, passwordErr := secrets.Password(cfg); passwordErr == nil && password != "" {
-			_ = application.RunAsync(false)
-		}
+	if instance.configured() {
+		_ = application.RunAsync(false)
 	}
+	go instance.schedule()
 	return instance, nil
 }
+
+// configured reports whether a digest run can start with the current config.
+func (a *App) configured() bool {
+	if a.application == nil {
+		return false
+	}
+	cfg := a.application.Config()
+	if cfg.Validate() != nil {
+		return false
+	}
+	password, err := secrets.Password(cfg)
+	return err == nil && password != ""
+}
+
+// schedule starts a digest run when the configured interval has elapsed.
+//
+// RunOnce enforces MinIntervalMinutes itself, so the one-minute tick only
+// decides when to ask. A zero or negative interval disables automatic runs.
+// The goroutine stops when Stop closes the channel.
+func (a *App) schedule() {
+	defer close(a.scheduleDone)
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.stop:
+			return
+		case <-ticker.C:
+			if !a.configured() {
+				continue
+			}
+			if a.application.Config().MinIntervalMinutes <= 0 {
+				continue
+			}
+			if err := a.application.RunAsync(false); err != nil && !errors.Is(err, httpapi.ErrBusy) {
+				a.application.Log("mobile periodic run: " + err.Error())
+			}
+		}
+	}
+}
+
+// androidNotifier adapts the bound Java callback to the app notifier.
+type androidNotifier struct {
+	notifier Notifier
+}
+
+// Notify forwards one notification to Java. A missing callback is a no-op.
+func (n androidNotifier) Notify(title, message, url string) error {
+	if n.notifier != nil {
+		n.notifier.Notify(title, message, url)
+	}
+	return nil
+}
+
+var _ notify.Notifier = androidNotifier{}
 
 // URL returns the loopback address of the UI, with a trailing slash.
 func (a *App) URL() string { return a.url }
@@ -164,6 +254,14 @@ func (a *App) Stop() {
 		return
 	}
 	a.closed = true
+	a.stopOnce.Do(func() {
+		if a.stop != nil {
+			close(a.stop)
+		}
+	})
+	if a.scheduleDone != nil {
+		<-a.scheduleDone
+	}
 	if a.listener != nil {
 		_ = a.listener.Close()
 	}

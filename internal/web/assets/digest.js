@@ -153,6 +153,12 @@
   var historySection = document.getElementById('historySection');
   var historyCount = document.getElementById('historyCount');
   var countChip = document.getElementById('countChip');
+  var pendingChip = document.getElementById('pendingChip');
+  var pendingCount = document.getElementById('pendingCount');
+  var readAllWrap = document.getElementById('readAllWrap');
+  var readAllButton = document.getElementById('readAll');
+  var readAllLabel = document.getElementById('readAllLabel');
+  var readAllCount = document.getElementById('readAllCount');
   var liveStatus = document.getElementById('liveStatus');
   var noteBanner = document.getElementById('noteBanner');
   var noteText = document.getElementById('noteText');
@@ -307,6 +313,16 @@
     stateEmpty.hidden = !empty;
     toolbar.hidden = empty;
     list.hidden = empty;
+    if (readAllWrap) readAllWrap.hidden = empty;
+    if (readAllCount) readAllCount.textContent = String(data.items.length);
+    if (pendingChip) {
+      pendingChip.hidden = !data.pending;
+      if (pendingCount) pendingCount.textContent = String(data.pending);
+      var pendingWords = pendingChip.lastChild;
+      if (pendingWords && data.pending) {
+        pendingWords.textContent = ' ' + plural(data.pending, 'письмо', 'письма', 'писем');
+      }
+    }
     if (noteBanner) {
       var text = data.note || '';
       noteBanner.hidden = !text;
@@ -336,12 +352,17 @@
     var target = data.target || 0;
     var scanned = Math.min(data.scanned || 0, target);
     if (target > 0) {
-      progressText.textContent = 'Обработано ' + scanned + ' из ' + target + ' писем. Список обновится сам.';
+      var progressMessage = 'Обработано ' + scanned + ' из ' + target + ' найденных.';
+      if (data.pending > 0 && scanned >= target) {
+        progressMessage += ' Ещё ' + data.pending + ' ' +
+          plural(data.pending, 'письмо ждёт', 'письма ждут', 'писем ждут') + ' следующего запуска.';
+      }
+      progressText.textContent = progressMessage;
       progressWrap.setAttribute('aria-valuenow', String(scanned));
       progressWrap.setAttribute('aria-valuemax', String(target));
       progressBar.style.width = Math.round(scanned / target * 100) + '%';
     } else {
-      progressText.textContent = 'Сервер собирает дайджест.';
+      progressText.textContent = 'Ищу непрочитанные письма.';
       progressBar.style.width = '0%';
     }
   }
@@ -378,6 +399,7 @@
       complete: payload.complete !== false,
       scanned: payload.scanned || 0,
       target: payload.target || 0,
+      pending: payload.pending || 0,
       note: payload.note || ''
     };
     var key = [
@@ -488,6 +510,46 @@
       if (card) card.classList.remove('is-leaving');
     }
   });
+
+  var readAllArmed = false;
+  var readAllTimer = null;
+
+  function disarmReadAll() {
+    readAllArmed = false;
+    if (readAllTimer !== null) {
+      clearTimeout(readAllTimer);
+      readAllTimer = null;
+    }
+    if (readAllButton) readAllButton.disabled = false;
+    if (readAllLabel) readAllLabel.textContent = 'Прочитать все';
+  }
+
+  if (readAllButton) {
+    readAllButton.addEventListener('click', async function () {
+      if (!readAllArmed) {
+        readAllArmed = true;
+        readAllLabel.textContent = 'Точно убрать ' + data.items.length + '?';
+        readAllTimer = setTimeout(disarmReadAll, 5000);
+        return;
+      }
+      disarmReadAll();
+      readAllButton.disabled = true;
+      try {
+        var response = await fetch('/api/mark-all', { method: 'POST' });
+        if (response.status === 409) {
+          toast('Идёт сбор дайджеста, попробуй через минуту.');
+          readAllButton.disabled = false;
+          return;
+        }
+        if (!response.ok) throw new Error('status ' + response.status);
+        toast('Все письма убраны в историю.');
+        await refresh(true);
+      } catch (error) {
+        toast('Не удалось убрать письма. Попробуй ещё раз.');
+        readAllButton.disabled = false;
+      }
+    });
+  }
 
   var pollTimer = null;
 

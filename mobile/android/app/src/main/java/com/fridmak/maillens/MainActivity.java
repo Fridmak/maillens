@@ -1,10 +1,16 @@
 package com.fridmak.maillens;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.ComponentName;
 import android.content.Intent;
+import android.content.ServiceConnection;
+import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.IBinder;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
@@ -17,56 +23,87 @@ import android.widget.TextView;
 
 import java.util.Collections;
 
-import java.util.TimeZone;
-
 import mobile.App;
-import mobile.Mobile;
 
 /**
  * Hosts the MailLens web UI in a WebView.
  *
- * The Go server runs inside the app process and listens on loopback only. The
- * first load carries the one-time token header; the server answers with an
- * HttpOnly cookie, so later requests need no token in a URL. Navigation stays
- * inside the WebView only for the app origin; every other http(s) link opens
- * in the system browser.
+ * The Go server runs in a foreground service, so closing the activity keeps a
+ * manual run and the background interval alive. The first load carries the
+ * one-time token header; the server answers with an HttpOnly cookie, so later
+ * requests need no token in a URL. Navigation stays inside the WebView only
+ * for the app origin; every other http(s) link opens in the default handler,
+ * with Gmail preferred for mail.google.com message links.
  */
 public final class MainActivity extends Activity {
     private static final String TOKEN_HEADER = "X-Maillens-Token";
+    private static final int NOTIFICATION_PERMISSION = 1;
 
-    private App app;
     private WebView webView;
     private String appOrigin;
+    private MailLensService service;
+    private boolean bound;
     private volatile boolean destroyed;
+
+    private final ServiceConnection connection = new ServiceConnection() {
+        @Override
+        public void onServiceConnected(ComponentName name, IBinder binder) {
+            MailLensService started = ((MailLensService.LocalBinder) binder).service();
+            service = started;
+            started.setListener(new MailLensService.Listener() {
+                @Override
+                public void onReady(App ready) {
+                    runOnUiThread(() -> attach(ready));
+                }
+
+                @Override
+                public void onFailed(Exception error) {
+                    runOnUiThread(() -> showFailure(error));
+                }
+            });
+        }
+
+        @Override
+        public void onServiceDisconnected(ComponentName name) {
+            service = null;
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         showMessage("Запуск MailLens…");
-        startServer();
+        requestNotificationPermission();
+        startForegroundService(new Intent(this, MailLensService.class));
     }
 
-    /** Starts the Go server off the UI thread and swaps in the WebView. */
-    private void startServer() {
-        new Thread(() -> {
-            try {
-                App started = Mobile.startAt(getFilesDir().getAbsolutePath(),
-                        TimeZone.getDefault().getID(),
-                        TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000);
-                runOnUiThread(() -> attach(started));
-            } catch (Exception error) {
-                runOnUiThread(() -> showFailure(error));
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (!bound) {
+            bound = bindService(new Intent(this, MailLensService.class), connection, BIND_AUTO_CREATE);
+            if (!bound) {
+                showFailure(new IllegalStateException("Не удалось подключиться к службе MailLens."));
             }
-        }, "maillens-start").start();
+        }
+    }
+
+    /** Asks for the Android 13 notification permission when needed. */
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
     }
 
     /** Installs the WebView after the server is listening. */
     private void attach(App started) {
-        if (destroyed) {
-            started.stop();
+        if (destroyed || webView != null) {
             return;
         }
-        app = started;
         Uri parsed = Uri.parse(started.url());
         appOrigin = parsed.getScheme() + "://" + parsed.getAuthority();
 
@@ -128,12 +165,29 @@ public final class MainActivity extends Activity {
         if (origin.equals(appOrigin)) {
             return false;
         }
+        openExternal(uri);
+        return true;
+    }
+
+    /**
+     * Opens a link outside the WebView, preferring the Gmail app for Gmail
+     * messages and falling back to the default handler.
+     */
+    private void openExternal(Uri uri) {
+        if ("mail.google.com".equalsIgnoreCase(uri.getHost())) {
+            Intent gmail = new Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.gm");
+            try {
+                startActivity(gmail);
+                return;
+            } catch (ActivityNotFoundException ignored) {
+                // Gmail is not installed; the default handler still works.
+            }
+        }
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, uri));
         } catch (ActivityNotFoundException ignored) {
             // A device without a browser keeps the page as it is.
         }
-        return true;
     }
 
     /** Shows a readable startup error instead of a blank screen. */
@@ -182,6 +236,19 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStop() {
+        if (service != null) {
+            service.setListener(null);
+            service = null;
+        }
+        if (bound) {
+            unbindService(connection);
+            bound = false;
+        }
+        super.onStop();
+    }
+
+    @Override
     protected void onDestroy() {
         destroyed = true;
         if (webView != null) {
@@ -189,10 +256,6 @@ public final class MainActivity extends Activity {
             webView.loadUrl("about:blank");
             webView.destroy();
             webView = null;
-        }
-        if (app != null) {
-            app.stop();
-            app = null;
         }
         super.onDestroy();
     }

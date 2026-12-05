@@ -1,4 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">MailLens</string>
+    <string name="notification_title">MailLens</string>
+    <string name="notification_starting">Запуск…</string>
+    <string name="notification_running">Проверяет почту в фоне.</string>
+    <string name="notification_stop">Остановить</string>
+    <string name="notification_channel_background">Фоновая работа</string>
+    <string name="notification_channel_background_hint">Нужна, чтобы сбор почты не прерывался при свёрнутом приложении.</string>
+    <string name="notification_channel_mail">Новые письма</string>
+    <string name="notification_channel_mail_hint">Итоги фонового сбора дайджеста.</string>
 </resources>

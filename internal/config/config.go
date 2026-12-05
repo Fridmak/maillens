@@ -17,11 +17,12 @@ import (
 )
 
 const (
-	defaultModel = "deepseek-v4.1-flash"
-	cutoffLayout = "2006-01-02"
-	minMaxEmails = 1
-	maxMaxEmails = 100
-	minBodyChars = 200
+	defaultModel          = "deepseek-v4.1-flash"
+	cutoffLayout          = "2006-01-02"
+	minMaxEmails          = 1
+	maxMaxEmails          = 100
+	minBodyChars          = 200
+	maxMinIntervalMinutes = 10080
 )
 
 // LLMConfig describes the OpenAI-compatible API used for classification.
@@ -186,6 +187,10 @@ func (c Config) Validate() error {
 	}
 	if c.DailyEmailLimit <= 0 {
 		return fmt.Errorf("daily_email_limit: должно быть больше нуля, получено %d", c.DailyEmailLimit)
+	}
+	if c.MinIntervalMinutes < 0 || c.MinIntervalMinutes > maxMinIntervalMinutes {
+		return fmt.Errorf("min_interval_minutes: допустимо от 0 до %d, получено %d",
+			maxMinIntervalMinutes, c.MinIntervalMinutes)
 	}
 	if text := strings.TrimSpace(c.CutoffDate); text != "" {
 		if _, err := time.Parse(cutoffLayout, text); err != nil {

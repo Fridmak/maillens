@@ -69,6 +69,8 @@ type digestPage struct {
 	ShowProgress bool
 	Scanned      int
 	Target       int
+	Pending      int
+	PendingText  string
 	Percent      int
 	CountAll     int
 	CountHigh    int
@@ -87,25 +89,28 @@ type digestPage struct {
 // settingsPage is the data of the settings page.
 type settingsPage struct {
 	pageHead
-	Email            string
-	IMAPHost         string
-	BaseURL          string
-	Model            string
-	DaysBack         int
-	MaxEmails        int
-	BodyChars        int
-	Cutoff           string
-	PasswordSet      bool
-	APIKeySet        bool
-	APIKeyMasked     string
-	Instructions     string
-	Contract         string
-	Status           string
-	ConnectionStatus string
-	RunFirst         bool
-	RunHint          string
-	RunTitle         string
-	JS               template.JS
+	Email              string
+	IMAPHost           string
+	BaseURL            string
+	Model              string
+	DaysBack           int
+	MaxEmails          int
+	BodyChars          int
+	MinIntervalMinutes int
+	DailyEmailLimit    int
+	Cutoff             string
+	PasswordSet        bool
+	APIKeySet          bool
+	APIKeyMasked       string
+	Instructions       string
+	Contract           string
+	Status             string
+	ConnectionStatus   string
+	RunFirst           bool
+	RunHint            string
+	RunTitle           string
+	Pending            int
+	JS                 template.JS
 }
 
 // checkPage is the data of the self-check page.
@@ -276,6 +281,8 @@ const settingsScript = `
       days_back: Number(field('days-back').value),
       max_emails: Number(field('count').value),
       body_chars: Number(field('body-chars').value),
+      min_interval_minutes: Number(field('min-interval').value),
+      daily_email_limit: Number(field('daily-limit').value),
       cutoff_date: field('cutoff').value,
       llm: {
         base_url: field('base-url').value.trim(),
@@ -826,7 +833,7 @@ const sharedTemplates = `{{define "head"}}<meta charset="utf-8">
     <p class="run-hint" data-run-hint>{{.RunHint}}</p>
   </div>
   <div class="run-actions">
-    <button class="btn btn-primary" id="run-start" type="button" data-run-start{{if .RunFirst}} data-run-first="1"{{end}}>{{if .RunFirst}}Собрать дайджест{{else}}Пересобрать дайджест{{end}}</button>
+    <button class="btn btn-primary" id="run-start" type="button" data-run-start{{if .RunFirst}} data-run-first="1"{{end}}>{{if .RunFirst}}Собрать дайджест{{else if .Pending}}Собрать ещё{{else}}Пересобрать дайджест{{end}}</button>
     <a class="btn btn-ghost" id="run-open" href="/" data-run-open hidden>Открыть дайджест</a>
   </div>
   <p class="run-status" data-run-status></p>
@@ -887,6 +894,7 @@ const digestTemplate = `{{define "card"}}<details class="card {{.Level}}" data-u
     <div class="meta-row">
       {{if .Mode}}<span class="chip"><span class="chip-dot" aria-hidden="true"></span>{{.Mode}}</span>{{end}}
       <span class="chip"><span class="chip-num" id="countChip">{{.CountText}}</span></span>
+      <span class="chip" id="pendingChip"{{if not .Pending}} hidden{{end}}>ещё <span id="pendingCount">{{.Pending}}</span> {{.PendingText}}</span>
       {{if .Cutoff}}<span class="chip">точка отсчёта: {{.Cutoff}}</span>{{end}}
     </div>
   </section>
@@ -923,6 +931,13 @@ const digestTemplate = `{{define "card"}}<details class="card {{.Level}}" data-u
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9.5 6 6 6-6"></path></svg>
       </div>
     </div>
+  </div>
+
+  <div class="list-actions" id="readAllWrap"{{if not .HasItems}} hidden{{end}}>
+    <p class="hint list-actions-hint">В Gmail письма останутся непрочитанными.</p>
+    <button class="btn btn-ghost" id="readAll" type="button">
+      <span id="readAllLabel">Прочитать все</span> <span class="pill-count" id="readAllCount">{{.CountAll}}</span>
+    </button>
   </div>
 
   <section class="list" id="list" aria-label="Новые письма"{{if not .HasItems}} hidden{{end}}>
@@ -1042,12 +1057,12 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
         <div>
           <label class="field" for="days-back">Дней назад</label>
           <input class="input" id="days-back" type="number" min="1" step="1" value="{{.DaysBack}}">
-          <p class="hint">Сколько дней назад смотреть, если точка отсчёта пуста.</p>
+          <p class="hint">Сколько дней назад смотреть, если точка отсчёта пуста. Учитываются только непрочитанные письма.</p>
         </div>
         <div>
-          <label class="field" for="count">Писем за запуск</label>
+          <label class="field" for="count">Максимум писем за запуск</label>
           <input class="input" id="count" type="number" min="1" max="100" step="1" value="{{.MaxEmails}}">
-          <p class="hint">От 1 до 100 - сколько писем разбирать за один запуск.</p>
+          <p class="hint">От 1 до 100. MailLens разбирает только непрочитанные письма в выбранном окне; это верхняя граница, остальные попадут в следующий запуск.</p>
         </div>
       </div>
 
@@ -1061,6 +1076,19 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
           <label class="field" for="cutoff">Неактуально всё, что раньше</label>
           <input class="input" id="cutoff" type="date" value="{{.Cutoff}}">
           <p class="hint">Письма раньше этой даты не попадают в дайджест. Пусто - без ограничения.</p>
+        </div>
+      </div>
+
+      <div class="two">
+        <div>
+          <label class="field" for="min-interval">Фоновая проверка, минут</label>
+          <input class="input" id="min-interval" type="number" min="0" max="10080" step="1" value="{{.MinIntervalMinutes}}">
+          <p class="hint">0 - не проверять автоматически. Иначе сбор запускается не чаще указанного интервала, пока сервер или приложение работает.</p>
+        </div>
+        <div>
+          <label class="field" for="daily-limit">Писем в день через модель</label>
+          <input class="input" id="daily-limit" type="number" min="1" step="1" value="{{.DailyEmailLimit}}">
+          <p class="hint">После этого числа новые письма разбираются локальными правилами, без обращения к модели.</p>
         </div>
       </div>
 
@@ -1095,9 +1123,9 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
     <h2>Система</h2>
     <dl class="facts">
       <dt>Автозапуск и уведомления</dt>
-      <dd>Только на Windows.</dd>
+      <dd>Автозапуск - только на Windows. Уведомления - на обеих платформах.</dd>
       <dt>Фоновая работа</dt>
-      <dd>На Windows - пока запущен сервер. На Android - только пока открыто приложение.</dd>
+      <dd>На Windows - пока запущен сервер. На Android - служба с постоянным уведомлением, поэтому сбор не прерывается при свёрнутом приложении.</dd>
       <dt>Остальные возможности</dt>
       <dd>Работают одинаково на обеих платформах.</dd>
     </dl>

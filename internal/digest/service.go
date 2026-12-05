@@ -126,6 +126,7 @@ type Result struct {
 	Source   string
 	Pages    int
 	Scanned  int
+	Pending  int
 	Revision int
 	Note     string
 }
@@ -133,6 +134,7 @@ type Result struct {
 // MarkResult reports the outcome of a mark-as-read request.
 type MarkResult struct {
 	Left    int
+	Marked  int
 	Already bool
 	Item    domain.Item
 }
@@ -176,9 +178,13 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		return Result{}, fmt.Errorf("digest: read uidvalidity: %w", err)
 	}
 
-	messages, uidValidity, err := s.fetch(ctx, opts, journalStore)
+	messages, uidValidity, candidates, err := s.fetch(ctx, opts, journalStore)
 	if err != nil {
 		return Result{}, err
+	}
+	pending := candidates - len(messages)
+	if pending < 0 {
+		pending = 0
 	}
 	if opts.BodyChars > 0 {
 		for i := range messages {
@@ -285,6 +291,7 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 			Complete:    pageIndex == len(pages)-1,
 			Scanned:     result.Scanned,
 			Target:      len(messages),
+			Pending:     pending,
 			Total:       len(all),
 			Mode:        mode,
 			Source:      source,
@@ -317,6 +324,7 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		Complete:    true,
 		Scanned:     result.Scanned,
 		Target:      len(messages),
+		Pending:     pending,
 		Total:       len(all),
 		Mode:        mode,
 		Source:      source,
@@ -330,6 +338,7 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	}
 	result.Items = view
 	result.Source = source
+	result.Pending = pending
 	result.Revision = final.Revision
 
 	if opts.DryRun {
@@ -339,16 +348,72 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	if err := s.recordUsage(opts.Paths, len(messages), result.Source, opts.ModelLabel, totalTokens, totalCost); err != nil {
 		return Result{}, err
 	}
-	message := "Открыть " + opts.DigestURL
-	if len(pages) > 1 && len(messages) > opts.PageSize {
-		message = "Все письма загружены."
+	if len(all) > 0 {
+		message := "Открыть " + opts.DigestURL
+		if len(pages) > 1 && len(messages) > opts.PageSize {
+			message = "Все письма загружены."
+		}
+		_ = s.deps.Notifier.Notify(
+			fmt.Sprintf("Почта: %d новых, важных %d", len(all), countHigh(all)),
+			message,
+			opts.DigestURL,
+		)
 	}
-	_ = s.deps.Notifier.Notify(
-		fmt.Sprintf("Почта: %d новых, важных %d", len(all), countHigh(all)),
-		message,
-		opts.DigestURL,
-	)
 	return result, nil
+}
+
+// MarkAllRead moves every current card into the processed journal in one
+// transaction and leaves an empty digest.
+//
+// The journal write happens before the digest rewrite, so a failed transaction
+// keeps the cards visible. The operation is idempotent: an empty digest returns
+// Already with zero marked rows.
+func (s *Service) MarkAllRead(ctx context.Context, paths Paths, historyLimit int) (MarkResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deps.Journal == nil {
+		return MarkResult{}, errors.New("digest: journal is not configured")
+	}
+	currentDigest, err := readDigest(paths.DigestJSON)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return MarkResult{}, fmt.Errorf("digest: read digest: %w", err)
+	}
+	if len(currentDigest.Items) == 0 {
+		return MarkResult{Left: 0, Already: true}, nil
+	}
+
+	entries := make([]domain.HistoryEntry, 0, len(currentDigest.Items))
+	for _, item := range currentDigest.Items {
+		entries = append(entries, item.ToHistory(s.deps.Now()))
+	}
+	marked, err := s.deps.Journal.AddProcessed(ctx, entries)
+	if err != nil {
+		return MarkResult{}, fmt.Errorf("digest: mark all: %w", err)
+	}
+
+	history, err := s.history(ctx, s.deps.Journal, nil)
+	if err != nil {
+		return MarkResult{}, err
+	}
+	if historyLimit > 0 && len(history) > historyLimit {
+		history = history[:historyLimit]
+	}
+	currentDigest.Items = nil
+	currentDigest.History = history
+	currentDigest.Total = 0
+	currentDigest.Scanned = 0
+	currentDigest.Target = 0
+	currentDigest.Note = ""
+	currentDigest.Complete = true
+	currentDigest.Revision++
+	currentDigest.Generated = s.deps.Now().Format(time.RFC3339)
+	if err := s.write(ctx, currentDigest, nil, history, RunOptions{
+		Paths:  paths,
+		Cutoff: currentDigest.Cutoff,
+	}, false); err != nil {
+		return MarkResult{}, err
+	}
+	return MarkResult{Left: 0, Marked: marked}, nil
 }
 
 // MarkRead moves one card into the processed journal and rewrites the digest.
@@ -447,32 +512,32 @@ func (s *Service) classifyPage(
 
 func (s *Service) fetch(
 	ctx context.Context, opts RunOptions, journalStore journal.Journal,
-) ([]domain.Message, string, error) {
+) ([]domain.Message, string, int, error) {
 	if s.deps.Mailboxes == nil {
-		return nil, "", errors.New("digest: mailbox factory is not configured")
+		return nil, "", 0, errors.New("digest: mailbox factory is not configured")
 	}
 	seenUIDs, err := journalStore.SeenUIDs(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("digest: seen uids: %w", err)
+		return nil, "", 0, fmt.Errorf("digest: seen uids: %w", err)
 	}
 	seenIDs, err := journalStore.SeenMessageIDs(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("digest: seen message ids: %w", err)
+		return nil, "", 0, fmt.Errorf("digest: seen message ids: %w", err)
 	}
 
 	mailbox, err := s.deps.Mailboxes(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("digest: open mailbox: %w", err)
+		return nil, "", 0, fmt.Errorf("digest: open mailbox: %w", err)
 	}
 	defer mailbox.Close()
 
 	uidValidity, err := mailbox.SelectINBOX(ctx)
 	if err != nil {
-		return nil, "", fmt.Errorf("digest: select inbox: %w", err)
+		return nil, "", 0, fmt.Errorf("digest: select inbox: %w", err)
 	}
 	uids, err := mailbox.SearchUnseenSince(ctx, opts.Since)
 	if err != nil {
-		return nil, "", fmt.Errorf("digest: search: %w", err)
+		return nil, "", 0, fmt.Errorf("digest: search: %w", err)
 	}
 	// Newest first: UIDs grow with arrival order, and the per-run limit must
 	// cover fresh mail before older backlog.
@@ -484,6 +549,13 @@ func (s *Service) fetch(
 		}
 		return uids[i] > uids[j]
 	})
+
+	candidates := 0
+	for _, uid := range uids {
+		if !seenUIDs[uid] {
+			candidates++
+		}
+	}
 
 	var messages []domain.Message
 	local := make(map[string]bool)
@@ -508,7 +580,7 @@ func (s *Service) fetch(
 		local[uid] = true
 		messages = append(messages, message)
 	}
-	return messages, uidValidity, nil
+	return messages, uidValidity, candidates, nil
 }
 
 func (s *Service) history(

@@ -309,6 +309,21 @@ func TestValidate(t *testing.T) {
 			wantErr: "daily_email_limit",
 		},
 		{
+			name:    "background interval negative",
+			mutate:  func(c *Config) { c.MinIntervalMinutes = -1 },
+			wantErr: "min_interval_minutes",
+		},
+		{
+			name:    "background interval too large",
+			mutate:  func(c *Config) { c.MinIntervalMinutes = 10081 },
+			wantErr: "min_interval_minutes",
+		},
+		{
+			name:    "background interval disabled",
+			mutate:  func(c *Config) { c.MinIntervalMinutes = 0 },
+			wantErr: "",
+		},
+		{
 			name:    "cutoff wrong format",
 			mutate:  func(c *Config) { c.CutoffDate = "05.12.2026" },
 			wantErr: "cutoff_date",

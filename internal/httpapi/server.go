@@ -57,6 +57,7 @@ type Deps struct {
 	Contract         string
 	Digest           func() (domain.Digest, error)
 	MarkRead         func(uid string) (digest.MarkResult, error)
+	MarkAllRead      func() (digest.MarkResult, error)
 	RunAsync         func(force bool) error
 	RunActive        func() bool
 	Selfcheck        func(ctx context.Context, includeLLM bool) []Check
@@ -134,6 +135,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/prompt", s.handleGetPrompt)
 	mux.HandleFunc("POST /api/prompt", s.handleSavePrompt)
 	mux.HandleFunc("POST /api/mark", s.handleMark)
+	mux.HandleFunc("POST /api/mark-all", s.handleMarkAll)
 	mux.HandleFunc("POST /api/refresh", s.handleRefresh)
 	mux.HandleFunc("POST /api/selfcheck", s.handleSelfcheck)
 	mux.HandleFunc("GET /assets/digest.css", s.handleCSS)
@@ -600,6 +602,32 @@ func (s *Server) handleMark(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"status":  "ok",
 		"left":    result.Left,
+		"already": result.Already,
+	}, http.StatusOK)
+}
+
+func (s *Server) handleMarkAll(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
+		return
+	}
+	if s.deps.MarkAllRead == nil {
+		writeJSON(w, map[string]string{"status": "mark is not configured"}, http.StatusNotImplemented)
+		return
+	}
+	if s.deps.RunActive != nil && s.deps.RunActive() {
+		writeJSON(w, map[string]string{"status": "busy"}, http.StatusConflict)
+		return
+	}
+	result, err := s.deps.MarkAllRead()
+	if err != nil {
+		writeJSON(w, map[string]string{"status": "mark failed"}, http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"status":  "ok",
+		"left":    result.Left,
+		"marked":  result.Marked,
 		"already": result.Already,
 	}, http.StatusOK)
 }
