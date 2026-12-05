@@ -11,11 +11,18 @@ import (
 	"net/textproto"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
-// gmailSearchBase is the Gmail URL prefix used to open a message by search.
-const gmailSearchBase = "https://mail.google.com/mail/u/0/#search/"
+const (
+	// gmailSearchBase opens Gmail with a search query.
+	gmailSearchBase = "https://mail.google.com/mail/u/0/#search/"
+	// gmailMessageBase opens one Gmail message by its hexadecimal
+	// X-GM-MSGID. The Android Gmail app ignores the search fragment, so the
+	// direct form is the only one that reliably opens the message there.
+	gmailMessageBase = "https://mail.google.com/mail/u/0/#all/"
+)
 
 // wordDecoder decodes RFC 2047 header words with the same charset support as
 // message bodies. Unknown charsets fall back to UTF-8 replacement instead of
@@ -43,8 +50,18 @@ func decodeHeader(value string) string {
 	return strings.ToValidUTF8(decoded, "\uFFFD")
 }
 
+// gmailDirectLink builds a URL that opens one Gmail message by its
+// X-GM-MSGID. Gmail expects the identifier in lower-case hexadecimal.
+func gmailDirectLink(id uint64) string {
+	return gmailMessageBase + strconv.FormatUint(id, 16)
+}
+
 // gmailLink builds a Gmail search URL for a message. Message-ID is the stable
 // key; a message without one falls back to its subject.
+//
+// The search URL is only a fallback for servers without the Gmail
+// X-GM-MSGID extension, because the Android Gmail app does not open the
+// matching message from a search fragment.
 func gmailLink(messageID, subject string) string {
 	query := subject
 	if messageID != "" {

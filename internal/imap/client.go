@@ -229,13 +229,20 @@ func (c *Client) Fetch(ctx context.Context, uid string) (domain.Message, error) 
 		return message, fmt.Errorf("imap: fetch %s: invalid uid", uid)
 	}
 	headerCommand := fmt.Sprintf(
-		"UID FETCH %s (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])", uid)
-	headerData, err := c.fetchLiteral(ctx, headerCommand)
+		"UID FETCH %s (X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])", uid)
+	headerData, headerResponses, err := c.fetchLiteral(ctx, headerCommand)
+	if err != nil && isServerRejection(err) {
+		// Non-Gmail servers reject the vendor fetch item. The headers are
+		// still useful, so retry without it and fall back to a search link.
+		plainCommand := fmt.Sprintf(
+			"UID FETCH %s (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])", uid)
+		headerData, headerResponses, err = c.fetchLiteral(ctx, plainCommand)
+	}
 	if err != nil {
 		return message, fmt.Errorf("imap: fetch %s: %w", uid, err)
 	}
 	bodyCommand := fmt.Sprintf("UID FETCH %s (BODY.PEEK[]<0.20000>)", uid)
-	bodyData, err := c.fetchLiteral(ctx, bodyCommand)
+	bodyData, _, err := c.fetchLiteral(ctx, bodyCommand)
 	if err != nil {
 		return message, fmt.Errorf("imap: fetch %s: %w", uid, err)
 	}
@@ -256,6 +263,10 @@ func (c *Client) Fetch(ctx context.Context, uid string) (domain.Message, error) 
 		}
 	}
 	messageID := strings.Trim(decodeHeader(headers.Get("Message-ID")), "<> \t\r\n")
+	link := gmailLink(messageID, subject)
+	if gmailID := parseGmailID(headerResponses); gmailID != 0 {
+		link = gmailDirectLink(gmailID)
+	}
 	message = domain.Message{
 		UID:       uid,
 		MessageID: messageID,
@@ -264,7 +275,7 @@ func (c *Client) Fetch(ctx context.Context, uid string) (domain.Message, error) 
 		Date:      date,
 		DateRaw:   rawDate,
 		Body:      extractBody(bodyData),
-		Link:      gmailLink(messageID, subject),
+		Link:      link,
 	}
 	return message, nil
 }
@@ -288,19 +299,46 @@ func (c *Client) Close() error {
 }
 
 // fetchLiteral runs one FETCH command and returns the first literal payload
-// from an untagged FETCH response.
-func (c *Client) fetchLiteral(ctx context.Context, command string) ([]byte, error) {
+// together with the untagged responses.
+//
+// The responses carry fetch metadata such as X-GM-MSGID that is not part of
+// the literal, so Fetch can turn it into a direct Gmail link.
+func (c *Client) fetchLiteral(ctx context.Context, command string) ([]byte, []response, error) {
 	responses, err := c.command(ctx, "%s", command)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, response := range responses {
 		fields := strings.Fields(response.text)
 		if len(fields) >= 3 && fields[0] == "*" && strings.EqualFold(fields[2], "FETCH") && len(response.literals) > 0 {
-			return response.literals[0], nil
+			return response.literals[0], responses, nil
 		}
 	}
-	return nil, errors.New("no FETCH literal in response")
+	return nil, nil, errors.New("no FETCH literal in response")
+}
+
+// parseGmailID returns the X-GM-MSGID value from FETCH responses, or zero when
+// the server did not send one.
+func parseGmailID(responses []response) uint64 {
+	for _, response := range responses {
+		match := gmailIDPattern.FindStringSubmatch(response.text)
+		if match == nil {
+			continue
+		}
+		id, err := strconv.ParseUint(match[1], 10, 64)
+		if err == nil {
+			return id
+		}
+	}
+	return 0
+}
+
+// isServerRejection reports whether the error is a NO or BAD reply, which is
+// how an IMAP server rejects an unsupported vendor fetch item.
+func isServerRejection(err error) bool {
+	var rejection *serverError
+	return errors.As(err, &rejection) &&
+		(rejection.status == "NO" || rejection.status == "BAD")
 }
 
 // response is one complete IMAP response. A response with a literal is stored
@@ -513,4 +551,5 @@ func isDigits(value string) bool {
 var (
 	literalPattern     = regexp.MustCompile(`\{(\d+)\+?\}$`)
 	uidValidityPattern = regexp.MustCompile(`(?i)\[UIDVALIDITY\s+(\d+)\]`)
+	gmailIDPattern     = regexp.MustCompile(`(?i)\bX-GM-MSGID\s+(\d+)`)
 )

@@ -92,7 +92,7 @@ func (s *fakeServer) writeFetch(sequence int, uid, descriptor string, payload []
 
 // fetchScript answers a header fetch and a body fetch.
 func fetchScript(server *fakeServer, uid string, headers, body []byte) {
-	server.expectCommand(fmt.Sprintf("a1 UID FETCH %s (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])", uid))
+	server.expectCommand(fmt.Sprintf("a1 UID FETCH %s (X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])", uid))
 	server.writeFetch(1, uid, "BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)]", headers, "a1")
 	server.expectCommand(fmt.Sprintf("a2 UID FETCH %s (BODY.PEEK[]<0.20000>)", uid))
 	server.writeFetch(1, uid, "BODY[]<0>", body, "a2")
@@ -469,11 +469,55 @@ func TestFetchInvalidUID(t *testing.T) {
 	}
 }
 
+func TestFetchFallsBackWithoutGmailExtension(t *testing.T) {
+	client, server := newFakeClient(t)
+	headers := []byte("Subject: Fallback\r\nMessage-ID: <fallback@example.com>\r\n\r\n")
+	body := []byte("Content-Type: text/plain\r\n\r\nhello")
+	runScript(t, server, func() {
+		server.expectCommand("a1 UID FETCH 15 (X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
+		server.write("a1 NO unsupported fetch item\r\n")
+		server.expectCommand("a2 UID FETCH 15 (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
+		server.writeFetch(1, "15", "BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)]", headers, "a2")
+		server.expectCommand("a3 UID FETCH 15 (BODY.PEEK[]<0.20000>)")
+		server.writeFetch(1, "15", "BODY[]<0>", body, "a3")
+	})
+	message, err := client.Fetch(context.Background(), "15")
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	want := gmailSearchBase + url.QueryEscape("rfc822msgid:fallback@example.com")
+	if message.Link != want {
+		t.Fatalf("link = %q, want %q", message.Link, want)
+	}
+}
+
+func TestFetchUsesGmailMessageID(t *testing.T) {
+	client, server := newFakeClient(t)
+	headers := []byte("Subject: Direct\r\nMessage-ID: <direct@example.com>\r\n\r\n")
+	body := []byte("Content-Type: text/plain\r\n\r\nhello")
+	const gmailID = uint64(1278455344230334865)
+	runScript(t, server, func() {
+		server.expectCommand("a1 UID FETCH 16 (X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
+		server.writeFetch(1, "16", "X-GM-MSGID 1278455344230334865 BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)]", headers, "a1")
+		server.expectCommand("a2 UID FETCH 16 (BODY.PEEK[]<0.20000>)")
+		server.writeFetch(1, "16", "BODY[]<0>", body, "a2")
+	})
+	message, err := client.Fetch(context.Background(), "16")
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if want := gmailDirectLink(gmailID); message.Link != want {
+		t.Fatalf("link = %q, want %q", message.Link, want)
+	}
+}
+
 func TestFetchHeaderServerError(t *testing.T) {
 	client, server := newFakeClient(t)
 	runScript(t, server, func() {
-		server.expectCommand("a1 UID FETCH 12 (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
+		server.expectCommand("a1 UID FETCH 12 (X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
 		server.write("a1 NO headers unavailable\r\n")
+		server.expectCommand("a2 UID FETCH 12 (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
+		server.write("a2 NO headers unavailable\r\n")
 	})
 	_, err := client.Fetch(context.Background(), "12")
 	if err == nil || !strings.Contains(err.Error(), "imap: fetch 12:") || !strings.Contains(err.Error(), "headers unavailable") {
@@ -484,7 +528,7 @@ func TestFetchHeaderServerError(t *testing.T) {
 func TestFetchBodyServerError(t *testing.T) {
 	client, server := newFakeClient(t)
 	runScript(t, server, func() {
-		server.expectCommand("a1 UID FETCH 13 (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
+		server.expectCommand("a1 UID FETCH 13 (X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
 		server.writeFetch(1, "13", "BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)]", []byte("Subject: x\r\n\r\n"), "a1")
 		server.expectCommand("a2 UID FETCH 13 (BODY.PEEK[]<0.20000>)")
 		server.write("a2 NO body unavailable\r\n")
@@ -498,7 +542,7 @@ func TestFetchBodyServerError(t *testing.T) {
 func TestFetchMissingLiteral(t *testing.T) {
 	client, server := newFakeClient(t)
 	runScript(t, server, func() {
-		server.expectCommand("a1 UID FETCH 14 (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
+		server.expectCommand("a1 UID FETCH 14 (X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
 		server.write("* 1 FETCH (UID 14)\r\na1 OK FETCH completed\r\n")
 	})
 	_, err := client.Fetch(context.Background(), "14")

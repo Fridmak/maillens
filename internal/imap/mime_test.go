@@ -60,6 +60,9 @@ func TestGmailLink(t *testing.T) {
 	if got, want := gmailLink("", "Hello world"), gmailSearchBase+escape("Hello world"); got != want {
 		t.Fatalf("link = %q, want %q", got, want)
 	}
+	if got, want := gmailDirectLink(1278455344230334865), gmailMessageBase+"11bdfc5cae0c8191"; got != want {
+		t.Fatalf("direct link = %q, want %q", got, want)
+	}
 }
 
 func TestSplitEntity(t *testing.T) {
