@@ -8,13 +8,36 @@ workflows run on GitHub-hosted runners.
 
 | File | Trigger | Purpose |
 |---|---|---|
-| `.github/workflows/ci.yml` | push and pull request to `main` and `develop`, manual dispatch, reusable call | Checks, tests, security scans, quality gate and server binaries |
+| `.github/workflows/ci.yml` | push and pull request to `main`, `develop` and the short-lived `mobile` branch, manual dispatch, reusable call | Checks, tests, security scans, quality gate and server binaries |
 | `.github/workflows/android.yml` | push and pull request touching `mobile/**` or `scripts/android/**`, manual dispatch, reusable call | arm64 debug APK, conditional on the Android project being present |
-| `.github/workflows/release.yml` | push of a `v*` tag | Runs `ci.yml` and `android.yml`, then publishes a GitHub Release |
+| `.github/workflows/release.yml` | push of a `v*` tag on `main` | Runs `ci.yml` and `android.yml`, then publishes a GitHub Release |
 | `.github/dependabot.yml` | weekly | Updates pinned actions and Go modules |
 
 `ci.yml` and `android.yml` are reusable. A tag runs exactly the same gates as a
 pull request because `release.yml` calls `ci.yml` instead of duplicating it.
+
+## Release model
+
+- `main` is the stable line. Only reviewed code from `develop` lands there.
+- `develop` is the integration line. Feature branches, including `mobile`, merge
+  into it after CI is green.
+- `mobile` is short-lived: once the Android app is verified, merge it into
+  `develop`, then `develop` into `main`; the branch can be deleted afterwards.
+- A release is a signed annotated tag on `main`:
+
+  ```bash
+  git tag -a v1.0.0 -m "MailLens 1.0.0"
+  git push origin v1.0.0
+  ```
+
+  The tag push starts `release.yml`. The workflow verifies that the tag commit
+  is an ancestor of `origin/main`, so a tag on `develop` or a feature branch
+  cannot publish a release.
+- `versionName` for the Android APK comes from the tag (`v1.0.0` becomes
+  `1.0.0`), and `versionCode` comes from the workflow run number, so every
+  release is installable over the previous one.
+- The desktop binaries and the APK are attached to the GitHub Release together
+  with a combined `SHA256SUMS`.
 
 ## Stages
 
@@ -122,8 +145,8 @@ writes a combined `SHA256SUMS` and attaches the files to the GitHub Release.
 
 ## Android
 
-The Android sources live on the `mobile` branch and are not part of `develop`
-yet. The workflow checks for `mobile/android/app/build.gradle.kts`:
+The Android sources live on the short-lived `mobile` branch. The workflow checks
+for `mobile/android/app/build.gradle.kts`:
 
 - when the file is absent, the job stays green, writes an explicit note to the
   step summary and uploads no APK;
@@ -131,9 +154,12 @@ yet. The workflow checks for `mobile/android/app/build.gradle.kts`:
   27.2.12479018 and gomobile, builds the arm64 AAR, runs
   `./gradlew assembleDebug` and uploads the debug APK.
 
-The release job reports whether the APK was attached. Once `mobile` is merged,
-the APK is built automatically on Android changes and attached to every tag.
-The APK is debug signed, arm64 only and is not intended for Google Play.
+After `mobile` is merged, the APK is built automatically on Android changes and
+attached to every tag. `release.yml` passes the tag as `versionName` and the run
+number as `versionCode`. The APK is debug signed, arm64 only and is not intended
+for Google Play. A stable release key can be added later through GitHub Secrets
+without changing the workflow structure; until then, treat the attached APK as a
+personal build, not a Play-ready artifact.
 
 ## Permissions
 

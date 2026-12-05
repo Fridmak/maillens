@@ -5,9 +5,9 @@ name: CI
 # exactly the same checks as a pull request.
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, mobile]
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, mobile]
   workflow_dispatch:
   workflow_call:
 

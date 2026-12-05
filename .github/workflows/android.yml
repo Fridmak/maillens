@@ -7,9 +7,20 @@ name: Android APK
 # green; after the merge the APK is built automatically on mobile changes.
 on:
   workflow_call:
+    inputs:
+      version_name:
+        description: "Android versionName, usually the release tag"
+        required: false
+        type: string
+        default: ""
+      version_code:
+        description: "Android versionCode, a monotonically increasing integer"
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
   push:
-    branches: [main, develop]
+    branches: [main, develop, mobile]
     paths:
       - mobile/**
       - scripts/android/**
@@ -100,11 +111,17 @@ jobs:
 
       - name: Build the debug APK
         if: steps.probe.outputs.present == 'true'
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
         run: |
           echo "sdk.dir=$ANDROID_HOME" > mobile/android/local.properties
           chmod +x mobile/android/gradlew
           cd mobile/android
-          ./gradlew assembleDebug --no-daemon
+          args=()
+          if [ -n "$VERSION_NAME" ]; then args+=("-PversionName=$VERSION_NAME"); fi
+          if [ -n "$VERSION_CODE" ]; then args+=("-PversionCode=$VERSION_CODE"); fi
+          ./gradlew assembleDebug --no-daemon "${args[@]}"
 
       - name: Collect the APK and checksum
         if: steps.probe.outputs.present == 'true'
