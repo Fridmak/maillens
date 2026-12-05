@@ -19,6 +19,11 @@ var (
 	procIsWindowVisible = user32.NewProc("IsWindowVisible")
 	procSetForeground   = user32.NewProc("SetForegroundWindow")
 	procShowWindow      = user32.NewProc("ShowWindow")
+	procWindowPID       = user32.NewProc("GetWindowThreadProcessId")
+	kernel32            = syscall.NewLazyDLL("kernel32.dll")
+	procOpenProcess     = kernel32.NewProc("OpenProcess")
+	procProcessImage    = kernel32.NewProc("QueryFullProcessImageNameW")
+	procCloseHandle     = kernel32.NewProc("CloseHandle")
 	focusFound          uintptr
 )
 
@@ -79,12 +84,39 @@ var focusWindowCallback = syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
 		return 1
 	}
 	title := syscall.UTF16ToString(buf)
-	if strings.Contains(title, "MailLens") || strings.Contains(title, "Дайджест почты") {
-		focusFound = hwnd
-		return 0
+	if !strings.Contains(title, "MailLens") && !strings.Contains(title, "Дайджест почты") {
+		return 1
 	}
-	return 1
+	if !isBrowserWindow(hwnd) {
+		return 1
+	}
+	focusFound = hwnd
+	return 0
 })
+
+// isBrowserWindow checks the window process so a console or editor titled
+// MailLens is never raised instead of the app window.
+func isBrowserWindow(hwnd uintptr) bool {
+	var pid uint32
+	procWindowPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	if pid == 0 {
+		return false
+	}
+	handle, _, _ := procOpenProcess.Call(0x1000, 0, uintptr(pid)) // PROCESS_QUERY_LIMITED_INFORMATION
+	if handle == 0 {
+		return false
+	}
+	defer procCloseHandle.Call(handle)
+	buf := make([]uint16, 1024)
+	size := uint32(len(buf))
+	ok, _, _ := procProcessImage.Call(handle, 0,
+		uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
+	if ok == 0 {
+		return false
+	}
+	name := strings.ToLower(syscall.UTF16ToString(buf[:size]))
+	return strings.HasSuffix(name, `\msedge.exe`) || strings.HasSuffix(name, `\chrome.exe`)
+}
 
 // registerProtocol adds a per-user maillens:// handler used by toast clicks.
 func registerProtocol() error {
