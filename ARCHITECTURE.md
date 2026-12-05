@@ -63,27 +63,41 @@ func SaveInstructions(path, text string) error
 func Build(instructions string, messages []domain.Message) string
 const Contract = "..."   // неизменяемая часть
 
-// state
+// state (legacy): only reading state.json for the one-time migration
 type Store struct { Path string }
 func (s *Store) Load() (domain.State, error)
-func (s *Store) Save(domain.State) error
-func AddProcessed(state domain.State, entries []domain.HistoryEntry) domain.State // дедуп
+
+// journal is the source of truth; see internal/journal and journal/sqlite.
+type Journal interface {
+    UIDValidity(ctx) (string, error)
+    SetUIDValidity(ctx, string) error
+    Reset(ctx) error
+    SeenUIDs(ctx) (map[string]bool, error)
+    SeenMessageIDs(ctx) (map[string]bool, error)
+    Contains(ctx, uid string) (bool, error)
+    MarkProcessed(ctx, domain.HistoryEntry) (bool, error)
+    AddProcessed(ctx, []domain.HistoryEntry) (int, error)
+    History(ctx, limit int) ([]domain.HistoryEntry, error)
+    Count(ctx) (int, error)
+}
 
 // config
 type Config struct { Email, IMAPHost, PasswordFile string; DaysBack, MaxEmails, BodyChars, MinIntervalMinutes, DailyEmailLimit int; CutoffDate string; OpenBrowser, OpenOnNewMail bool; LLM LLMConfig; Telegram TelegramConfig }
 func Load(path string) (Config, error)
 func Save(path string, cfg Config) error
 func Default() Config
-func (c Config) Validate() error
+func (c Config) Validate() error // требует https для llm.base_url, кроме loopback
 
 // digest
-type Service struct { ... } // зависимости через интерфейсы
-func (s *Service) Run(ctx context.Context, opts RunOptions) (RunResult, error)
-func (s *Service) MarkRead(uid string) (MarkResult, error)
+type Service struct { ... } // зависимости через интерфейсы; Run и MarkRead сериализованы мьютексом
+func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error)
+func (s *Service) MarkRead(ctx context.Context, uid string, paths Paths, historyLimit int) (MarkResult, error)
 
 // httpapi
 func New(deps Deps) *Server
-func (s *Server) Serve(addr string) error
+func (s *Server) Handler() http.Handler // все маршруты под Host/Origin guard и security headers
+func (s *Server) Listen(port int) (net.Listener, error)
+func (s *Server) Serve(listener net.Listener) error
 ```
 
 ## Секреты
