@@ -59,26 +59,28 @@ type historyView struct {
 // digestPage is the data of the digest page.
 type digestPage struct {
 	pageHead
-	Generated  string
-	Mode       string
-	CountText  string
-	Cutoff     string
-	Note       string
-	HasNote    bool
-	Complete   bool
-	Scanned    int
-	Target     int
-	Percent    int
-	CountAll   int
-	CountHigh  int
-	CountMed   int
-	CountLow   int
-	HasItems   bool
-	Items      []cardView
-	EmptyNote  string
-	History    []historyView
-	HasHistory bool
-	JS         template.JS
+	Generated    string
+	HasGenerated bool
+	Mode         string
+	CountText    string
+	Cutoff       string
+	Note         string
+	HasNote      bool
+	ShowProgress bool
+	Scanned      int
+	Target       int
+	Percent      int
+	CountAll     int
+	CountHigh    int
+	CountMed     int
+	CountLow     int
+	HasItems     bool
+	Items        []cardView
+	RunFirst     bool
+	RunHint      string
+	History      []historyView
+	HasHistory   bool
+	JS           template.JS
 }
 
 // settingsPage is the data of the settings page.
@@ -99,6 +101,8 @@ type settingsPage struct {
 	Contract         string
 	Status           string
 	ConnectionStatus string
+	RunFirst         bool
+	RunHint          string
 	JS               template.JS
 }
 
@@ -147,6 +151,9 @@ const settingsCSS = `
     font-family: var(--mono); font-size: 12.5px;
   }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .facts { margin: 10px 0 0; display: grid; gap: 10px; }
+  .facts dt { font-size: 12.5px; font-weight: 650; color: var(--text-2); }
+  .facts dd { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
   @media (max-width: 640px) {
     .two { grid-template-columns: 1fr; }
     /* Android zooms the page when a focused field is smaller than 16px. */
@@ -195,10 +202,10 @@ const checkCSS = `
 //
 // The connection form posts every editable field to /api/settings: the server
 // validates them and stores non-empty secrets in separate files. The prompt
-// form posts only the textarea to /api/prompt. The model list comes from
-// /api/models and only fills a datalist: a provider failure leaves the current
-// model in place and says that manual input still works. The script is static
-// and contains no user data.
+// form posts only the textarea to /api/prompt. The model picker is one dialog
+// shared by desktop and Android: it lists /api/models, filters in place and
+// keeps manual input. A provider failure keeps the last loaded list and shows
+// the server detail. The script is static and contains no user data.
 const settingsScript = `
   const connectionForm = document.getElementById('connection-form');
   const connectionStatus = document.getElementById('connection-status');
@@ -208,15 +215,33 @@ const settingsScript = `
   const apiKeyState = document.getElementById('api-key-state');
   const apiKeyMask = document.getElementById('api-key-masked');
   const apiKeyCurrent = document.getElementById('api-key-current');
-  const modelBox = document.getElementById('model');
-  const modelOptions = document.getElementById('model-options');
+  const modelInput = document.getElementById('model');
+  const modelCurrent = document.getElementById('model-current');
+  const modelTrigger = document.getElementById('model-trigger');
   const modelHint = document.getElementById('model-hint');
-  const modelsButton = document.getElementById('models-refresh');
+  const modelSheet = document.getElementById('model-sheet');
+  const modelPanel = document.getElementById('model-panel');
+  const modelSearch = document.getElementById('model-search');
+  const modelList = document.getElementById('model-list');
+  const modelCount = document.getElementById('model-count');
+  const modelNote = document.getElementById('model-note');
+  const modelMessage = document.getElementById('model-message');
+  const modelMessageText = document.getElementById('model-message-text');
+  const modelKey = document.getElementById('model-key');
+  const modelsButton = document.getElementById('model-refresh');
   const promptBox = document.getElementById('prompt');
   const cutoffBox = document.getElementById('cutoff');
   const status = document.getElementById('status');
   const modelHintFailed = 'Список моделей недоступен, можно вписать вручную.';
-  const modelHintEmpty = 'Провайдер не вернул моделей, можно вписать вручную.';
+
+  let models = [];
+  let modelsLoaded = false;
+  let activeIndex = -1;
+  let sheetHistory = false;
+  let sheetClosing = false;
+  let lastFocus = null;
+  let drag = null;
+  let hiddenNodes = [];
 
   function field(id) {
     return document.getElementById(id);
@@ -242,34 +267,6 @@ const settingsScript = `
     }
   }
 
-  function fillModels(models) {
-    modelOptions.textContent = '';
-    models.forEach(function (id) {
-      const option = document.createElement('option');
-      option.value = id;
-      modelOptions.appendChild(option);
-    });
-  }
-
-  async function refreshModels(showProgress) {
-    if (showProgress) modelHint.textContent = 'Загружаю список моделей...';
-    try {
-      const response = await fetch('/api/models');
-      if (!response.ok) {
-        modelHint.textContent = modelHintFailed;
-        return;
-      }
-      const data = await response.json();
-      const models = Array.isArray(data.models) ? data.models : [];
-      fillModels(models);
-      modelHint.textContent = models.length
-        ? 'Моделей в списке: ' + models.length + '. Начни вводить, браузер подскажет.'
-        : modelHintEmpty;
-    } catch (error) {
-      modelHint.textContent = modelHintFailed;
-    }
-  }
-
   function connectionBody() {
     return {
       email: field('email').value.trim(),
@@ -280,7 +277,7 @@ const settingsScript = `
       cutoff_date: field('cutoff').value,
       llm: {
         base_url: field('base-url').value.trim(),
-        model: modelBox.value.trim()
+        model: modelInput.value.trim()
       },
       password: passwordInput.value,
       api_key: apiKeyInput.value
@@ -312,8 +309,10 @@ const settingsScript = `
       }
       passwordInput.value = '';
       apiKeyInput.value = '';
-      connectionStatus.textContent = 'Сохранено. Дайджест обновится после сбора.';
-      refreshModels(false);
+      connectionStatus.textContent = 'Сохранено.';
+      if (window.MailLensRun && typeof window.MailLensRun.sync === 'function') {
+        window.MailLensRun.sync();
+      }
     } catch (error) {
       connectionStatus.textContent = 'Сервер не ответил. Настройки не сохранены.';
     }
@@ -338,12 +337,382 @@ const settingsScript = `
     }
   }
 
+  function setBackgroundHidden(hide) {
+    if (hide) {
+      hiddenNodes = [];
+      Array.prototype.forEach.call(document.body.children, function (node) {
+        if (node === modelSheet) return;
+        if (node.tagName === 'SCRIPT' || node.tagName === 'STYLE') return;
+        if (node.getAttribute('aria-hidden') === 'true') return;
+        hiddenNodes.push({ node: node, value: node.getAttribute('aria-hidden') });
+        node.setAttribute('aria-hidden', 'true');
+      });
+      return;
+    }
+    hiddenNodes.forEach(function (entry) {
+      if (entry.value === null) {
+        entry.node.removeAttribute('aria-hidden');
+      } else {
+        entry.node.setAttribute('aria-hidden', entry.value);
+      }
+    });
+    hiddenNodes = [];
+  }
+
+  function focusable() {
+    const nodes = modelPanel.querySelectorAll('button:not([disabled]), input:not([disabled]), a[href]');
+    return Array.prototype.slice.call(nodes).filter(function (element) {
+      return !element.hidden && element.tabIndex >= 0 && element.offsetParent !== null;
+    });
+  }
+
+  function trapFocus(event) {
+    const items = focusable();
+    if (!items.length) {
+      event.preventDefault();
+      modelPanel.focus();
+      return;
+    }
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === first || !modelPanel.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+      return;
+    }
+    if (active === last || !modelPanel.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  function setActive(index) {
+    const rows = Array.prototype.slice.call(modelList.querySelectorAll('.model-row'));
+    rows.forEach(function (row, rowIndex) {
+      row.classList.toggle('is-active', rowIndex === index);
+    });
+    activeIndex = index;
+    if (index >= 0 && rows[index]) {
+      modelSearch.setAttribute('aria-activedescendant', rows[index].id);
+      rows[index].scrollIntoView({ block: 'nearest' });
+    } else {
+      modelSearch.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  function selectModel(value) {
+    modelInput.value = value;
+    if (modelCurrent) modelCurrent.textContent = value;
+    if (modelHint) modelHint.textContent = 'Модель выбрана. Сохрани подключение.';
+    closeSheet(false);
+  }
+
+  function renderModels() {
+    const query = modelSearch.value.trim();
+    const lower = query.toLocaleLowerCase('ru');
+    const filtered = models.filter(function (id) {
+      return id.toLocaleLowerCase('ru').indexOf(lower) !== -1;
+    });
+    const exact = models.some(function (id) {
+      return id.toLocaleLowerCase('ru') === lower;
+    });
+    const options = [];
+    if (query && !exact) options.push({ id: query, manual: true });
+    filtered.forEach(function (id) { options.push({ id: id, manual: false }); });
+
+    modelList.textContent = '';
+    options.forEach(function (option, index) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'model-row' + (option.manual ? ' model-manual' : '');
+      row.id = 'model-option-' + index;
+      row.setAttribute('role', 'option');
+      row.setAttribute('tabindex', '-1');
+      row.setAttribute('data-model', option.id);
+      if (option.manual) {
+        row.textContent = 'Использовать «' + option.id + '»';
+      } else {
+        const name = document.createElement('span');
+        name.className = 'model-name';
+        name.textContent = option.id;
+        row.appendChild(name);
+        if (option.id === modelInput.value) {
+          row.setAttribute('aria-selected', 'true');
+          const mark = document.createElement('span');
+          mark.className = 'model-mark';
+          mark.textContent = 'текущая';
+          row.appendChild(mark);
+        }
+      }
+      row.addEventListener('click', function () { selectModel(option.id); });
+      modelList.appendChild(row);
+    });
+
+    if (!options.length) {
+      const empty = document.createElement('p');
+      empty.className = 'model-empty';
+      empty.textContent = query
+        ? 'Совпадений нет. Впиши другой запрос или модель целиком.'
+        : 'Список пуст. Впиши идентификатор модели в поле поиска.';
+      modelList.appendChild(empty);
+    }
+
+    if (!models.length) {
+      modelCount.textContent = 'Моделей нет';
+    } else if (query) {
+      modelCount.textContent = 'Найдено ' + filtered.length + ' из ' + models.length;
+    } else {
+      modelCount.textContent = 'Моделей: ' + models.length;
+    }
+    setActive(-1);
+  }
+
+  function showModelMessage(message, withKeyButton) {
+    if (!modelMessage) return;
+    modelMessageText.textContent = message;
+    modelKey.hidden = !withKeyButton;
+    modelMessage.hidden = false;
+  }
+
+  function hideModelMessage() {
+    if (modelMessage) modelMessage.hidden = true;
+    if (modelKey) modelKey.hidden = true;
+  }
+
+  async function refreshModels(showProgress) {
+    if (showProgress) modelNote.textContent = 'Загружаю список моделей...';
+    try {
+      const response = await fetch('/api/models');
+      const data = await response.json().catch(function () { return {}; });
+      if (!response.ok) {
+        const detail = data.detail || modelHintFailed;
+        const noKey = response.status === 400 && detail.indexOf('Ключ API') !== -1;
+        showModelMessage(detail, noKey);
+        modelNote.textContent = '';
+        return;
+      }
+      models = Array.isArray(data.models) ? data.models : [];
+      modelsLoaded = true;
+      hideModelMessage();
+      modelNote.textContent = models.length
+        ? 'Выбери модель или впиши идентификатор вручную.'
+        : 'Провайдер не вернул моделей. Впиши модель вручную.';
+      renderModels();
+    } catch (error) {
+      showModelMessage(modelHintFailed, false);
+      modelNote.textContent = '';
+    }
+  }
+
+  function mobileSheet() {
+    return window.matchMedia && window.matchMedia('(max-width: 640px)').matches;
+  }
+
+  function reducedMotion() {
+    return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  function openSheet() {
+    if (!modelSheet.hidden) return;
+    lastFocus = document.activeElement;
+    modelSheet.hidden = false;
+    sheetClosing = false;
+    setBackgroundHidden(true);
+    document.body.classList.add('model-open');
+    modelTrigger.setAttribute('aria-expanded', 'true');
+    hideModelMessage();
+    renderModels();
+    if (modelsLoaded) {
+      modelNote.textContent = models.length
+        ? 'Выбери модель или впиши идентификатор вручную.'
+        : 'Провайдер не вернул моделей. Впиши модель вручную.';
+    } else {
+      refreshModels(true);
+    }
+    try {
+      history.pushState({ maillensModelSheet: true }, '', location.href);
+      sheetHistory = true;
+    } catch (error) {
+      sheetHistory = false;
+    }
+    window.requestAnimationFrame(function () { modelSheet.classList.add('is-open'); });
+    const fine = window.matchMedia && window.matchMedia('(pointer: fine)').matches;
+    window.setTimeout(function () {
+      if (fine) {
+        modelSearch.focus();
+        modelSearch.select();
+      } else {
+        modelPanel.focus();
+      }
+    }, 40);
+  }
+
+  function closeSheet(fromPopstate) {
+    if (modelSheet.hidden || sheetClosing) return;
+    sheetClosing = true;
+    drag = null;
+    modelPanel.style.transition = '';
+    modelPanel.style.transform = '';
+    modelSheet.classList.remove('is-open');
+    setBackgroundHidden(false);
+    document.body.classList.remove('model-open');
+    modelTrigger.setAttribute('aria-expanded', 'false');
+    const hide = function () {
+      modelSheet.hidden = true;
+      sheetClosing = false;
+    };
+    if (reducedMotion()) {
+      hide();
+    } else {
+      window.setTimeout(hide, 180);
+    }
+    if (!fromPopstate && sheetHistory) {
+      try { history.back(); } catch (error) { /* history is unavailable */ }
+    }
+    sheetHistory = false;
+    if (lastFocus && typeof lastFocus.focus === 'function' && document.contains(lastFocus)) {
+      lastFocus.focus({ preventScroll: true });
+    }
+  }
+
+  function stopDrag(spring) {
+    drag = null;
+    if (!spring) return;
+    if (reducedMotion()) {
+      modelPanel.style.transition = '';
+      modelPanel.style.transform = '';
+      return;
+    }
+    modelPanel.style.transition = 'transform .24s cubic-bezier(.2, .8, .2, 1)';
+    modelPanel.style.transform = '';
+    window.setTimeout(function () { modelPanel.style.transition = ''; }, 260);
+  }
+
+  modelTrigger.addEventListener('click', openSheet);
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-model-close]'), function (element) {
+    element.addEventListener('click', function () { closeSheet(false); });
+  });
+
+  modelKey.addEventListener('click', function () {
+    closeSheet(false);
+    apiKeyInput.scrollIntoView({ block: 'center' });
+    apiKeyInput.focus({ preventScroll: true });
+  });
+
+  modelsButton.addEventListener('click', function () {
+    hideModelMessage();
+    refreshModels(true);
+  });
+
+  modelSearch.addEventListener('input', function () {
+    renderModels();
+  });
+
+  document.addEventListener('keydown', function (event) {
+    if (modelSheet.hidden) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeSheet(false);
+      return;
+    }
+    if (event.key === 'Tab') {
+      trapFocus(event);
+      return;
+    }
+    if (event.target !== modelSearch && event.target !== modelPanel) return;
+    const rows = modelList.querySelectorAll('.model-row');
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (!rows.length) return;
+      if (activeIndex < 0) {
+        activeIndex = event.key === 'ArrowDown' ? 0 : rows.length - 1;
+      } else {
+        activeIndex = (activeIndex + (event.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length;
+      }
+      setActive(activeIndex);
+      return;
+    }
+    if (event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      if (!rows.length) return;
+      setActive(event.key === 'Home' ? 0 : rows.length - 1);
+      return;
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (activeIndex >= 0 && rows[activeIndex]) {
+        rows[activeIndex].click();
+        return;
+      }
+      const query = modelSearch.value.trim();
+      if (query) selectModel(query);
+    }
+  });
+
+  window.addEventListener('popstate', function () {
+    if (!modelSheet.hidden && !sheetClosing) {
+      closeSheet(true);
+      return;
+    }
+    sheetHistory = false;
+  });
+
+  modelPanel.addEventListener('touchstart', function (event) {
+    if (modelSheet.hidden || !mobileSheet() || event.touches.length !== 1) return;
+    if (event.target.closest('input, textarea, select, button, a')) return;
+    if (modelList.scrollTop > 0) return;
+    drag = {
+      startY: event.touches[0].clientY,
+      startX: event.touches[0].clientX,
+      dy: 0,
+      time: Date.now(),
+      active: true
+    };
+  }, { passive: true });
+
+  modelPanel.addEventListener('touchmove', function (event) {
+    if (!drag || !drag.active) return;
+    const touch = event.touches[0];
+    const dy = touch.clientY - drag.startY;
+    const dx = touch.clientX - drag.startX;
+    if (dy <= 0 || Math.abs(dx) > Math.abs(dy)) {
+      if (dy < -10) drag.active = false;
+      return;
+    }
+    if (dy > 8) {
+      if (event.cancelable) event.preventDefault();
+      drag.dy = dy;
+      modelPanel.style.transition = 'none';
+      modelPanel.style.transform = 'translateY(' + dy + 'px)';
+    }
+  }, { passive: false });
+
+  modelPanel.addEventListener('touchend', function () {
+    if (!drag || !drag.active) {
+      drag = null;
+      return;
+    }
+    const elapsed = Math.max(1, Date.now() - drag.time);
+    const velocity = drag.dy / elapsed;
+    const moved = drag.dy;
+    const shouldClose = moved > 96 || (moved > 24 && velocity > 0.5);
+    drag = null;
+    if (shouldClose) {
+      closeSheet(false);
+      return;
+    }
+    if (moved > 0) stopDrag(true);
+  });
+
+  modelPanel.addEventListener('touchcancel', function () { stopDrag(true); });
+
   connectionForm.addEventListener('submit', function (event) {
     event.preventDefault();
     saveConnection();
-  });
-  modelsButton.addEventListener('click', function () {
-    refreshModels(true);
   });
   document.getElementById('save').addEventListener('click', savePrompt);
   document.getElementById('today').addEventListener('click', function () {
@@ -355,26 +724,8 @@ const settingsScript = `
     cutoffBox.value = '';
     saveConnection();
   });
-  document.getElementById('rebuild').addEventListener('click', async function () {
-    connectionStatus.textContent = 'Запускаю сбор...';
-    try {
-      const response = await fetch('/api/refresh', { method: 'POST' });
-      if (response.status === 409) {
-        connectionStatus.textContent = 'Сбор уже идёт. Дождись окончания.';
-        return;
-      }
-      if (response.status === 429) {
-        connectionStatus.textContent = 'Слишком часто. Подожди минуту.';
-        return;
-      }
-      connectionStatus.textContent = 'Сбор запущен. Дайджест обновится через минуту.';
-    } catch (error) {
-      connectionStatus.textContent = 'Сервер не ответил на запуск сбора.';
-    }
-  });
 
   load();
-  refreshModels(false);
 `
 
 // checkScript is the page script for the self-check page.
@@ -466,6 +817,20 @@ const sharedTemplates = `{{define "head"}}<meta charset="utf-8">
     </nav>
   </div>
 </header>{{end}}
+
+{{define "run"}}<div class="run" data-run>
+  <div class="run-head">
+    <h2 class="run-title" id="run-title">Дайджест</h2>
+    <p class="run-hint" data-run-hint>{{.RunHint}}</p>
+  </div>
+  <div class="run-actions">
+    <button class="btn btn-primary" id="run-start" type="button" data-run-start{{if .RunFirst}} data-run-first="1"{{end}}>{{if .RunFirst}}Собрать дайджест{{else}}Пересобрать дайджест{{end}}</button>
+    <a class="btn btn-ghost" id="run-open" href="/" data-run-open hidden>Открыть дайджест</a>
+  </div>
+  <p class="run-status" data-run-status></p>
+  <div class="run-progress" data-run-progress role="progressbar" aria-label="Ход сбора дайджеста" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><span data-run-bar></span></div>
+  <p class="sr-only" data-run-live aria-live="polite"></p>
+</div>{{end}}
 `
 
 // digestTemplate is the digest page: hero chips, note, progress, filters,
@@ -516,7 +881,7 @@ const digestTemplate = `{{define "card"}}<details class="card {{.Level}}" data-u
 <main class="page">
   <section class="hero">
     <h1>Дайджест почты</h1>
-    <p class="hero-sub">Собрано {{.Generated}}</p>
+    <p class="hero-sub">{{if .HasGenerated}}Собрано {{.Generated}}{{else}}Дайджест ещё не собирался.{{end}}</p>
     <div class="meta-row">
       {{if .Mode}}<span class="chip"><span class="chip-dot" aria-hidden="true"></span>{{.Mode}}</span>{{end}}
       <span class="chip"><span class="chip-num" id="countChip">{{.CountText}}</span></span>
@@ -526,10 +891,10 @@ const digestTemplate = `{{define "card"}}<details class="card {{.Level}}" data-u
 
   <div class="banner banner-note" id="noteBanner"{{if not .HasNote}} hidden{{end}}><div><strong id="noteText">{{.Note}}</strong></div></div>
 
-  <div class="banner" id="progressBanner" role="status"{{if .Complete}} hidden{{end}}>
-    <span class="spinner" aria-hidden="true"></span>
+  <div class="banner" id="progressBanner" role="status"{{if not .ShowProgress}} hidden{{end}}>
+    <span class="spinner" id="progressSpinner" aria-hidden="true"></span>
     <div>
-      <strong>Идёт сбор дайджеста</strong>
+      <strong id="progressTitle">Идёт сбор дайджеста</strong>
       <p id="progressText">Обработано {{.Scanned}} из {{.Target}} писем. Список обновится сам.</p>
     </div>
     <div class="progress" id="progressBarWrap" role="progressbar" aria-valuemin="0" aria-valuemax="{{.Target}}" aria-valuenow="{{.Scanned}}">
@@ -569,12 +934,11 @@ const digestTemplate = `{{define "card"}}<details class="card {{.Level}}" data-u
     <button class="btn btn-ghost" type="button" id="resetFilter">Показать все</button>
   </div>
 
-  <div class="state-card" id="stateEmpty"{{if .HasItems}} hidden{{end}}>
+  <div class="state-card state-run" id="stateEmpty"{{if .HasItems}} hidden{{end}}>
     <span class="state-icon ok" aria-hidden="true">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5.5" width="18" height="13" rx="3"></rect><path d="m4.5 8 7.5 5 7.5-5"></path></svg>
     </span>
-    <h2>Новых писем нет</h2>
-    <p id="stateEmptyText">{{.EmptyNote}}</p>
+    {{template "run" .}}
     <div class="state-actions">
       <a class="btn btn-ghost" href="/settings">Настройки</a>
     </div>
@@ -658,13 +1022,13 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
           <p class="hint">Корень OpenAI-совместимого API без завершающего слэша.</p>
         </div>
         <div>
-          <label class="field" for="model">Модель</label>
-          <input class="input" id="model" type="text" list="model-options" value="{{.Model}}" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="model-hint">
-          <datalist id="model-options"></datalist>
-          <div class="row">
-            <button class="btn btn-ghost" id="models-refresh" type="button" aria-label="Обновить список моделей">Обновить список</button>
-          </div>
-          <p class="hint" id="model-hint" role="status">Модель передаётся в каждом запросе к API. Список моделей подгружается с сервера, можно вписать вручную.</p>
+          <label class="field" for="model-trigger">Модель</label>
+          <input id="model" type="hidden" value="{{.Model}}">
+          <button class="model-trigger" id="model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="model-sheet" aria-describedby="model-hint">
+            <span class="model-value" id="model-current">{{.Model}}</span>
+            <span class="model-chev" aria-hidden="true">{{icon "chevron"}}</span>
+          </button>
+          <p class="hint" id="model-hint">Модель передаётся в каждом запросе к API. Список можно обновить в окне выбора.</p>
         </div>
       </div>
 
@@ -721,10 +1085,48 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
     <p class="status" id="status" role="status">{{.Status}}</p>
   </section>
 
-  <div class="row">
-    <button class="btn btn-ghost" id="rebuild" type="button">Пересобрать дайджест</button>
-  </div>
+  <section class="panel run-panel">
+    {{template "run" .}}
+  </section>
+
+  <section class="panel">
+    <h2>Система</h2>
+    <dl class="facts">
+      <dt>Автозапуск и уведомления</dt>
+      <dd>Только на Windows.</dd>
+      <dt>Фоновая работа</dt>
+      <dd>На Windows - пока запущен сервер. На Android - только пока открыто приложение.</dd>
+      <dt>Остальные возможности</dt>
+      <dd>Работают одинаково на обеих платформах.</dd>
+    </dl>
+  </section>
 </main>
+
+<div class="model-sheet" id="model-sheet" hidden>
+  <div class="model-backdrop" data-model-close aria-hidden="true"></div>
+  <div class="model-panel" id="model-panel" role="dialog" aria-modal="true" aria-labelledby="model-sheet-title" aria-describedby="model-sheet-hint" tabindex="-1">
+    <span class="model-handle" aria-hidden="true"></span>
+    <div class="model-head">
+      <h2 id="model-sheet-title">Выбор модели</h2>
+      <button class="model-x" type="button" data-model-close aria-label="Закрыть">&times;</button>
+    </div>
+    <p class="hint" id="model-sheet-hint">Найди модель в списке провайдера или впиши идентификатор вручную.</p>
+    <div class="model-message" id="model-message" hidden>
+      <p id="model-message-text"></p>
+      <button class="btn btn-primary" id="model-key" type="button" hidden>Перейти к ключу API</button>
+    </div>
+    <input class="input" id="model-search" type="search" placeholder="Найти или вписать модель" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-controls="model-list">
+    <div class="model-meta">
+      <span id="model-count">Моделей: 0</span>
+      <span id="model-note" role="status"></span>
+    </div>
+    <div class="model-list" id="model-list" role="listbox" aria-label="Модели"></div>
+    <div class="model-foot">
+      <button class="btn btn-ghost" id="model-refresh" type="button">Обновить список</button>
+      <button class="btn btn-primary" id="model-close" type="button" data-model-close>Закрыть</button>
+    </div>
+  </div>
+</div>
 <script>
 {{.JS}}
 </script>

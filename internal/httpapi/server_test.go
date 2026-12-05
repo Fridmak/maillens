@@ -161,6 +161,36 @@ func TestIndexAndDigest(t *testing.T) {
 	}
 }
 
+func TestDigestRunningFlag(t *testing.T) {
+	server, fixture := newServer(t)
+	payload := do(t, server, http.MethodGet, "/api/digest", "", nil)
+	if payload.Code != http.StatusOK {
+		t.Fatalf("digest status: %d", payload.Code)
+	}
+	var idle struct {
+		domain.Digest
+		Running bool `json:"running"`
+	}
+	if err := json.Unmarshal(payload.Body.Bytes(), &idle); err != nil {
+		t.Fatalf("digest json: %v", err)
+	}
+	if idle.Running {
+		t.Fatalf("idle digest reports running: %s", payload.Body.String())
+	}
+	if idle.Total != 1 || !strings.Contains(payload.Body.String(), `"running":false`) {
+		t.Fatalf("digest payload=%s", payload.Body.String())
+	}
+
+	fixture.runBusy = true
+	payload = do(t, server, http.MethodGet, "/api/digest", "", nil)
+	if payload.Code != http.StatusOK {
+		t.Fatalf("running digest status: %d", payload.Code)
+	}
+	if !strings.Contains(payload.Body.String(), `"running":true`) {
+		t.Fatalf("running digest payload=%s", payload.Body.String())
+	}
+}
+
 func TestSettingsAndPrompt(t *testing.T) {
 	server, fixture := newServer(t)
 	page := do(t, server, http.MethodGet, "/settings", "", nil)
@@ -608,6 +638,45 @@ func TestRefreshCooldownAndBusy(t *testing.T) {
 	}
 	if fixture.runCalls != 1 {
 		t.Fatalf("run calls=%d", fixture.runCalls)
+	}
+}
+
+func TestRefreshCooldownRetryAfter(t *testing.T) {
+	server, _ := newServer(t)
+	if response := do(t, server, http.MethodPost, "/api/refresh", "", nil); response.Code != http.StatusAccepted {
+		t.Fatalf("first refresh: %d", response.Code)
+	}
+	response := do(t, server, http.MethodPost, "/api/refresh", "", nil)
+	if response.Code != http.StatusTooManyRequests {
+		t.Fatalf("cooldown: %d", response.Code)
+	}
+	if got := response.Header().Get("Retry-After"); got != "60" {
+		t.Fatalf("Retry-After=%q, want 60", got)
+	}
+	var payload struct {
+		Status     string `json:"status"`
+		RetryAfter int    `json:"retry_after"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("cooldown json: %v", err)
+	}
+	if payload.Status != "cooldown" || payload.RetryAfter != 60 {
+		t.Fatalf("cooldown payload=%+v", payload)
+	}
+
+	// A cooldown that has almost elapsed still asks for at least one second.
+	server.mu.Lock()
+	server.lastRefresh = server.deps.Now().Add(-59*time.Second - 500*time.Millisecond)
+	server.mu.Unlock()
+	response = do(t, server, http.MethodPost, "/api/refresh", "", nil)
+	if response.Code != http.StatusTooManyRequests {
+		t.Fatalf("almost elapsed cooldown: %d", response.Code)
+	}
+	if got := response.Header().Get("Retry-After"); got != "1" {
+		t.Fatalf("Retry-After=%q, want 1", got)
+	}
+	if !strings.Contains(response.Body.String(), `"retry_after":1`) {
+		t.Fatalf("cooldown body=%s", response.Body.String())
 	}
 }
 

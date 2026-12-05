@@ -121,7 +121,11 @@
     };
   }
 
-  var data = { items: [], history: [], total: 0, complete: true, scanned: 0, target: 0, note: '' };
+  var data = {
+    items: [], history: [], total: 0,
+    generated: '', revision: 0, running: false, complete: true,
+    scanned: 0, target: 0, note: ''
+  };
   var state = { filter: 'all', sort: 'important', hsort: 'important' };
   try {
     var saved = JSON.parse(localStorage.getItem('maillens.view') || '{}');
@@ -150,7 +154,6 @@
   var historyCount = document.getElementById('historyCount');
   var countChip = document.getElementById('countChip');
   var liveStatus = document.getElementById('liveStatus');
-  var emptyText = document.getElementById('stateEmptyText');
   var noteBanner = document.getElementById('noteBanner');
   var noteText = document.getElementById('noteText');
 
@@ -302,9 +305,6 @@
   function renderEmptyState() {
     var empty = data.items.length === 0;
     stateEmpty.hidden = !empty;
-    if (empty && emptyText) {
-      emptyText.textContent = data.note || 'Новых писем нет. Показываем прошлый дайджест.';
-    }
     toolbar.hidden = empty;
     list.hidden = empty;
     if (noteBanner) {
@@ -316,15 +316,34 @@
 
   function renderProgress() {
     if (!banner) return;
-    var scanning = data.complete === false;
-    banner.hidden = !scanning;
-    if (!scanning) return;
-    var target = data.target || data.items.length;
-    var scanned = data.scanned || data.items.length;
-    progressText.textContent = 'Обработано ' + scanned + ' из ' + target + ' писем. Список обновится сам.';
-    progressWrap.setAttribute('aria-valuenow', String(scanned));
-    progressWrap.setAttribute('aria-valuemax', String(target));
-    progressBar.style.width = (target ? Math.round(scanned / target * 100) : 0) + '%';
+    var hasItems = data.items.length > 0;
+    var running = data.running === true;
+    var interrupted = !running && data.complete === false && data.generated !== '';
+    banner.hidden = !hasItems || (!running && !interrupted);
+    if (banner.hidden) return;
+    var title = document.getElementById('progressTitle');
+    var spinner = document.getElementById('progressSpinner');
+    if (!running) {
+      if (title) title.textContent = 'Сбор прервался';
+      progressText.textContent = 'Дайджест может быть неполным. Запусти сбор ещё раз.';
+      if (spinner) spinner.hidden = true;
+      if (progressWrap) progressWrap.hidden = true;
+      return;
+    }
+    if (title) title.textContent = 'Идёт сбор дайджеста';
+    if (spinner) spinner.hidden = false;
+    if (progressWrap) progressWrap.hidden = false;
+    var target = data.target || 0;
+    var scanned = Math.min(data.scanned || 0, target);
+    if (target > 0) {
+      progressText.textContent = 'Обработано ' + scanned + ' из ' + target + ' писем. Список обновится сам.';
+      progressWrap.setAttribute('aria-valuenow', String(scanned));
+      progressWrap.setAttribute('aria-valuemax', String(target));
+      progressBar.style.width = Math.round(scanned / target * 100) + '%';
+    } else {
+      progressText.textContent = 'Сервер собирает дайджест.';
+      progressBar.style.width = '0%';
+    }
   }
 
   function renderAll() {
@@ -348,33 +367,55 @@
 
   var lastKey = null;
 
+  function applyPayload(payload, forceRender) {
+    data = {
+      items: (payload.items || []).map(mapItem),
+      history: (payload.history || []).map(mapHistory),
+      total: payload.total || 0,
+      generated: payload.generated || '',
+      revision: payload.revision || 0,
+      running: payload.running === true,
+      complete: payload.complete !== false,
+      scanned: payload.scanned || 0,
+      target: payload.target || 0,
+      note: payload.note || ''
+    };
+    var key = [
+      data.revision, data.generated, data.items.length, data.note,
+      data.running ? '1' : '0', data.complete ? '1' : '0'
+    ].join('|');
+    if (forceRender || lastKey === null || key !== lastKey) {
+      lastKey = key;
+      renderAll();
+    } else {
+      renderProgress();
+    }
+    stateError.hidden = true;
+    document.body.dataset.live = '1';
+  }
+
   async function refresh(forceRender) {
     try {
       var response = await fetch('/api/digest', { cache: 'no-store' });
       if (!response.ok) throw new Error('status ' + response.status);
-      var payload = await response.json();
-      data = {
-        items: (payload.items || []).map(mapItem),
-        history: (payload.history || []).map(mapHistory),
-        total: payload.total || 0,
-        complete: payload.complete !== false,
-        scanned: payload.scanned || 0,
-        target: payload.target || 0,
-        note: payload.note || ''
-      };
-      var key = [payload.revision, data.items.length, data.note].join('|');
-      if (forceRender || lastKey === null || key !== lastKey) {
-        lastKey = key;
-        renderAll();
-      } else {
-        renderProgress();
-      }
-      stateError.hidden = true;
-      document.body.dataset.live = '1';
+      applyPayload(await response.json(), forceRender);
     } catch (error) {
       renderError();
     }
   }
+
+  // The shared run controller already polls while a run is active; reuse its
+  // payload instead of issuing a second request.
+  document.addEventListener('maillens:digest', function (event) {
+    if (!event.detail) return;
+    try {
+      applyPayload(event.detail, false);
+    } catch (error) { /* malformed payload is ignored */ }
+  });
+
+  document.addEventListener('maillens:run-complete', function () {
+    refresh(true);
+  });
 
   var toastTimer = null;
   function toast(text) {

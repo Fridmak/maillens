@@ -57,33 +57,47 @@ func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
 			percent = 100
 		}
 	}
+	hasGenerated := strings.TrimSpace(d.Generated) != ""
 	note := strings.TrimSpace(d.Note)
+	if !hasGenerated {
+		// Without a generation timestamp there is no previous digest, so a
+		// stale note about showing it must not reach the page.
+		note = ""
+	}
 	emptyNote := note
-	if emptyNote == "" {
-		emptyNote = "Новых писем нет. Показываем прошлый дайджест."
+	if !hasGenerated {
+		emptyNote = "Дайджест ещё не собирался. Запусти первый сбор."
+	} else if emptyNote == "" {
+		emptyNote = "Новых писем нет."
+	}
+	runHint := emptyNote
+	if hasGenerated && !d.Complete {
+		runHint = "Последний сбор не завершён. Проверь состояние."
 	}
 	page := digestPage{
-		pageHead:   newHead("Дайджест почты — MailLens", digestNav(), bannerNoteCSS),
-		Generated:  formatGenerated(d.Generated),
-		Mode:       strings.TrimSpace(mode),
-		CountText:  fmt.Sprintf("%d %s", len(cards), pluralRU(len(cards), "письмо", "письма", "писем")),
-		Cutoff:     cutoff,
-		Note:       note,
-		HasNote:    note != "",
-		Complete:   d.Complete,
-		Scanned:    scanned,
-		Target:     target,
-		Percent:    percent,
-		CountAll:   len(cards),
-		CountHigh:  high,
-		CountMed:   medium,
-		CountLow:   len(cards) - high - medium,
-		HasItems:   len(cards) > 0,
-		Items:      cards,
-		EmptyNote:  emptyNote,
-		History:    rows,
-		HasHistory: len(rows) > 0,
-		JS:         template.JS(digestJS), // #nosec G203 -- trusted embedded script
+		pageHead:     newHead("Дайджест почты - MailLens", digestNav(), bannerNoteCSS),
+		Generated:    formatGenerated(d.Generated),
+		HasGenerated: hasGenerated,
+		Mode:         strings.TrimSpace(mode),
+		CountText:    fmt.Sprintf("%d %s", len(cards), pluralRU(len(cards), "письмо", "письма", "писем")),
+		Cutoff:       cutoff,
+		Note:         note,
+		HasNote:      note != "",
+		ShowProgress: !d.Complete && hasGenerated && len(cards) > 0,
+		Scanned:      scanned,
+		Target:       target,
+		Percent:      percent,
+		CountAll:     len(cards),
+		CountHigh:    high,
+		CountMed:     medium,
+		CountLow:     len(cards) - high - medium,
+		HasItems:     len(cards) > 0,
+		Items:        cards,
+		RunFirst:     !hasGenerated,
+		RunHint:      runHint,
+		History:      rows,
+		HasHistory:   len(rows) > 0,
+		JS:           template.JS(runJS + "\n" + digestJS), // #nosec G203 -- trusted embedded scripts
 	}
 	return executePage("digest", page)
 }
@@ -145,7 +159,9 @@ func RenderSettings(cfg config.Config, instructions, contract string, passwordSe
 		Contract:         contract,
 		Status:           "",
 		ConnectionStatus: status,
-		JS:               template.JS(settingsScript),
+		RunFirst:         false,
+		RunHint:          "Собери свежий дайджест. Ход сбора виден на этой странице.",
+		JS:               template.JS(runJS + "\n" + settingsScript),
 	}
 	return executePage("settings", page)
 }

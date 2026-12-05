@@ -98,6 +98,8 @@ func TestRenderDigestContainsPageParts(t *testing.T) {
 		"прочитано",
 		`id="toast"`,
 		`id="countChip"`,
+		`data-run`,
+		`id="run-start"`,
 		"точка отсчёта: 2026-12-01",
 		"модель test-model",
 		`rel="icon" href="data:image/svg`,
@@ -126,11 +128,17 @@ func TestRenderDigestEmbedsAssets(t *testing.T) {
 	if !strings.Contains(digestJS, "maillens.view") || !strings.Contains(digestJS, "/api/mark") {
 		t.Fatal("embedded JS does not look like digest.js")
 	}
+	if !strings.Contains(runJS, "MailLensRun") || !strings.Contains(runJS, "/api/refresh") {
+		t.Fatal("embedded JS does not look like run.js")
+	}
 	if !strings.Contains(page, digestCSS) {
 		t.Error("digest page does not inline the stylesheet")
 	}
-	if !strings.Contains(page, digestJS) {
-		t.Error("digest page does not inline the script")
+	if !strings.Contains(page, runJS) || !strings.Contains(page, digestJS) {
+		t.Error("digest page does not inline both scripts")
+	}
+	if strings.Index(page, runJS) > strings.Index(page, digestJS) {
+		t.Error("run controller is not prepended to the digest script")
 	}
 	if CSS() != digestCSS {
 		t.Error("CSS() does not return the embedded stylesheet")
@@ -164,6 +172,55 @@ func TestRenderDigestEmptyState(t *testing.T) {
 	}
 	if !strings.Contains(page, "Пока ничего не обработано.") {
 		t.Error("empty history placeholder is missing")
+	}
+}
+
+func TestRenderDigestFirstRun(t *testing.T) {
+	page := RenderDigest(domain.Digest{}, nil)
+	if !strings.Contains(page, "Дайджест ещё не собирался") {
+		t.Error("first run does not say that no digest was built")
+	}
+	if !strings.Contains(page, ">Собрать дайджест</button>") {
+		t.Error("first run does not offer the first rebuild button")
+	}
+	if strings.Contains(page, ">Пересобрать дайджест</button>") {
+		t.Error("first run offers a rebuild button before the first digest")
+	}
+	state := tagWithID(t, page, "stateEmpty")
+	if strings.Contains(state, "hidden") {
+		t.Errorf("first-run empty state is hidden: %s", state)
+	}
+	if !strings.Contains(page, `data-run`) || !strings.Contains(page, ">Собрать дайджест</button>") {
+		t.Error("first-run empty state has no run component")
+	}
+	if !strings.Contains(page, `href="/settings">Настройки</a>`) {
+		t.Error("first-run empty state has no settings link")
+	}
+	if tag := tagWithID(t, page, "progressBanner"); !strings.Contains(tag, "hidden") {
+		t.Errorf("empty digest.json looks like a running digest: %s", tag)
+	}
+}
+
+func TestRenderDigestEmptyRunDoesNotShowProgressBanner(t *testing.T) {
+	digest := domain.Digest{
+		Generated: time.Now().Format(time.RFC3339),
+		Complete:  false,
+		Scanned:   1,
+		Target:    10,
+	}
+	page := RenderDigest(digest, []domain.HistoryEntry{})
+	if tag := tagWithID(t, page, "progressBanner"); !strings.Contains(tag, "hidden") {
+		t.Errorf("empty digest shows the top progress banner: %s", tag)
+	}
+	state := tagWithID(t, page, "stateEmpty")
+	if strings.Contains(state, "hidden") {
+		t.Errorf("empty digest hides the run card: %s", state)
+	}
+	if !strings.Contains(page, "data-run-progress") || !strings.Contains(page, `role="progressbar"`) {
+		t.Error("run card has no progress bar")
+	}
+	if !strings.Contains(page, ">Пересобрать дайджест</button>") {
+		t.Error("empty digest with a previous digest does not offer a rebuild button")
 	}
 }
 
@@ -263,7 +320,9 @@ func TestRenderSettings(t *testing.T) {
 	markers := []string{
 		"Настройки",
 		"Подключение",
-		`id="model" type="text" list="model-options" value="test-model"`,
+		`id="model" type="hidden" value="test-model"`,
+		`id="model-trigger" type="button"`,
+		`id="model-sheet" hidden`,
 		`id="count" type="number" min="1" max="100" step="1" value="7"`,
 		`id="cutoff" type="date" value="2026-12-01"`,
 		`id="today"`,
@@ -272,14 +331,23 @@ func TestRenderSettings(t *testing.T) {
 		`id="contract"`,
 		`id="save"`,
 		`id="save-connection"`,
-		`id="rebuild"`,
+		`data-run`,
+		`id="run-start"`,
 		`id="status"`,
 		`id="connection-status"`,
+		`id="model-list" role="listbox"`,
+		`id="model-search" type="search" placeholder="Найти или вписать модель"`,
+		`id="model-refresh" type="button">Обновить список</button>`,
+		`id="model-close" type="button"`,
+		"Выбор модели",
+		"Система",
+		"Только на Windows.",
 		"Формат ответа - только чтение",
 		"Точка отсчёта: всё раньше 2026-12-01",
 		"/api/settings",
 		"/api/prompt",
 		"/api/refresh",
+		"/api/models",
 	}
 	for _, marker := range markers {
 		if !strings.Contains(page, marker) {
@@ -308,8 +376,11 @@ func TestRenderSettingsDefaults(t *testing.T) {
 	if !strings.Contains(page, "Ограничения по дате нет.") {
 		t.Error("empty cutoff status is missing")
 	}
-	if !strings.Contains(page, `id="model" type="text" list="model-options" value="deepseek-v4.1-flash"`) {
+	if !strings.Contains(page, `id="model" type="hidden" value="deepseek-v4.1-flash"`) {
 		t.Error("model input is not rendered")
+	}
+	if !strings.Contains(page, `id="model-current">deepseek-v4.1-flash</span>`) {
+		t.Error("model trigger does not show the current model")
 	}
 	if !strings.Contains(page, `value="imap.gmail.com"`) {
 		t.Error("empty config does not fall back to the default IMAP host")
@@ -386,17 +457,26 @@ func TestRenderSettingsMaskedKey(t *testing.T) {
 	}
 }
 
-func TestRenderSettingsModelList(t *testing.T) {
+func TestRenderSettingsModelPicker(t *testing.T) {
 	cfg := config.Default()
 	cfg.LLM.Model = "current-model"
 	page := RenderSettings(cfg, "", "", false, false, "")
 	markers := []string{
-		`<datalist id="model-options"></datalist>`,
-		`id="models-refresh" type="button"`,
-		`aria-describedby="model-hint"`,
-		`aria-label="Обновить список моделей"`,
-		`id="model-hint" role="status"`,
-		`value="current-model"`,
+		`id="model" type="hidden" value="current-model"`,
+		`id="model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="model-sheet"`,
+		`id="model-current">current-model</span>`,
+		`id="model-sheet" hidden`,
+		`id="model-panel" role="dialog" aria-modal="true" aria-labelledby="model-sheet-title" aria-describedby="model-sheet-hint"`,
+		`id="model-sheet-title">Выбор модели</h2>`,
+		`id="model-sheet-hint"`,
+		`id="model-search" type="search" placeholder="Найти или вписать модель"`,
+		`id="model-count"`,
+		`id="model-note" role="status"`,
+		`id="model-list" role="listbox"`,
+		`id="model-refresh" type="button">Обновить список</button>`,
+		`id="model-close" type="button"`,
+		`id="model-key" type="button" hidden`,
+		`id="model-message" hidden`,
 		"/api/models",
 	}
 	for _, marker := range markers {
@@ -404,13 +484,24 @@ func TestRenderSettingsModelList(t *testing.T) {
 			t.Errorf("settings page is missing marker %q", marker)
 		}
 	}
-	// The input keeps the manual value: the datalist only suggests options.
-	modelTag := tagWithID(t, page, "model")
-	if !strings.Contains(modelTag, `list="model-options"`) || !strings.Contains(modelTag, `value="current-model"`) {
-		t.Errorf("model input does not keep the current value and the datalist link: %s", modelTag)
+	if strings.Contains(page, "datalist") || strings.Contains(page, `id="model" type="text"`) {
+		t.Error("settings page still uses the datalist model input")
 	}
-	if strings.Contains(modelTag, "<select") {
-		t.Error("model input became a strict select")
+	if strings.Contains(page, `id="rebuild"`) {
+		t.Error("settings page still has the old bottom rebuild row")
+	}
+	if !strings.Contains(page, runJS) || strings.Index(page, runJS) > strings.Index(page, settingsScript) {
+		t.Error("run controller is not prepended to the settings script")
+	}
+	if !strings.Contains(page, "MailLensRun.sync") {
+		t.Error("settings save does not sync the run controller")
+	}
+	modelTag := tagWithID(t, page, "model")
+	if !strings.Contains(modelTag, `type="hidden"`) || !strings.Contains(modelTag, `value="current-model"`) {
+		t.Errorf("model input no longer carries the current value: %s", modelTag)
+	}
+	if !strings.Contains(page, "prefers-reduced-motion") {
+		t.Error("model sheet has no reduced-motion rule")
 	}
 }
 

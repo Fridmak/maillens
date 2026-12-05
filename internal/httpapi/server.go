@@ -231,13 +231,23 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 	writeHTML(w, renderCheck())
 }
 
+// digestResponse is the JSON view of the digest.
+//
+// Running is transport state from the run lock and is never written to
+// digest.json, so the file keeps the domain.Digest contract.
+type digestResponse struct {
+	domain.Digest
+	Running bool `json:"running"`
+}
+
 func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 	d, err := s.deps.Digest()
 	if err != nil {
 		http.Error(w, "digest is not available", http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, d, http.StatusOK)
+	running := s.deps.RunActive != nil && s.deps.RunActive()
+	writeJSON(w, digestResponse{Digest: d, Running: running}, http.StatusOK)
 }
 
 // settingsLLM is the nested model section of the settings API.
@@ -604,10 +614,19 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	if !s.lastRefresh.IsZero() && s.deps.Now().Sub(s.lastRefresh) < 60*time.Second {
-		s.mu.Unlock()
-		writeJSON(w, map[string]string{"status": "cooldown"}, http.StatusTooManyRequests)
-		return
+	if !s.lastRefresh.IsZero() {
+		remaining := 60*time.Second - s.deps.Now().Sub(s.lastRefresh)
+		if remaining > 0 {
+			s.mu.Unlock()
+			// Round up so a client never retries before the window ends.
+			seconds := int((remaining + time.Second - 1) / time.Second)
+			if seconds < 1 {
+				seconds = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(seconds))
+			writeJSON(w, map[string]any{"status": "cooldown", "retry_after": seconds}, http.StatusTooManyRequests)
+			return
+		}
 	}
 	s.mu.Unlock()
 	if s.deps.RunAsync == nil {

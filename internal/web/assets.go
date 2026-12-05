@@ -18,6 +18,9 @@ var digestCSS string
 //go:embed assets/digest.js
 var digestJS string
 
+//go:embed assets/run.js
+var runJS string
+
 // CSS returns the embedded digest stylesheet.
 //
 // The server uses it to answer /assets/digest.css; RenderDigest inlines the
