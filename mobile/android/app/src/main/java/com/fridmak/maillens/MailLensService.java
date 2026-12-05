@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo;
 import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 import java.util.TimeZone;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -62,11 +63,41 @@ public final class MailLensService extends Service {
     private volatile Listener listener;
     private volatile boolean destroyed;
     private volatile boolean stopping;
+    private PowerManager.WakeLock wakeLock;
 
     @Override
     public void onCreate() {
         super.onCreate();
+        acquireWakeLock();
         createChannels();
+    }
+
+    /**
+     * Keeps the CPU awake while the service runs, so short background intervals
+     * are not postponed by the screen turning off.
+     *
+     * A partial wake lock does not keep the screen on; the ongoing notification
+     * still tells the user that collection is active.
+     */
+    private void acquireWakeLock() {
+        PowerManager manager = getSystemService(PowerManager.class);
+        if (manager == null) {
+            return;
+        }
+        PowerManager.WakeLock lock = manager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK, "maillens:background");
+        lock.setReferenceCounted(false);
+        lock.acquire();
+        wakeLock = lock;
+    }
+
+    /** Releases the wake lock; a missing or already released lock is fine. */
+    private void releaseWakeLock() {
+        PowerManager.WakeLock lock = wakeLock;
+        wakeLock = null;
+        if (lock != null && lock.isHeld()) {
+            lock.release();
+        }
     }
 
     @Override
@@ -238,6 +269,7 @@ public final class MailLensService extends Service {
             // Avoid blocking the main thread while a digest run is winding down.
             new Thread(current::stop, "maillens-destroy").start();
         }
+        releaseWakeLock();
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }
