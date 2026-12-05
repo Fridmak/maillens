@@ -1,0 +1,47 @@
+{
+  "name": "MailLens",
+  "short_name": "MailLens",
+  "description": "Локальный дайджест Gmail",
+  "lang": "ru",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0e1116",
+  "theme_color": "#2563eb",
+  "categories": ["productivity", "utilities"],
+  "prefer_related_applications": false,
+  "icons": [
+    {
+      "src": "/assets/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/assets/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Настройки",
+      "short_name": "Настройки",
+      "url": "/settings"
+    },
+    {
+      "name": "Проверка",
+      "short_name": "Проверка",
+      "url": "/check"
+    }
+  ]
+}

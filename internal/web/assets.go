@@ -21,6 +21,21 @@ var digestJS string
 //go:embed assets/run.js
 var runJS string
 
+//go:embed assets/manifest.webmanifest
+var manifestJSON []byte
+
+//go:embed assets/sw.js
+var serviceWorkerJS []byte
+
+//go:embed assets/icon-192.png
+var icon192PNG []byte
+
+//go:embed assets/icon-512.png
+var icon512PNG []byte
+
+//go:embed assets/icon-maskable-512.png
+var iconMaskablePNG []byte
+
 // CSS returns the embedded digest stylesheet.
 //
 // The server uses it to answer /assets/digest.css; RenderDigest inlines the
@@ -32,6 +47,28 @@ func CSS() string { return digestCSS }
 // The script expects the /api/digest, /api/mark and /api/refresh routes of the
 // local server. RenderDigest inlines the same text into the page.
 func JS() string { return digestJS }
+
+// Manifest returns the PWA manifest served at /manifest.webmanifest.
+func Manifest() []byte { return cloneBytes(manifestJSON) }
+
+// ServiceWorker returns the script served at /sw.js.
+func ServiceWorker() []byte { return cloneBytes(serviceWorkerJS) }
+
+// Icon192 returns the 192x192 PNG icon.
+func Icon192() []byte { return cloneBytes(icon192PNG) }
+
+// Icon512 returns the 512x512 PNG icon.
+func Icon512() []byte { return cloneBytes(icon512PNG) }
+
+// IconMaskable returns the 512x512 maskable PNG icon.
+func IconMaskable() []byte { return cloneBytes(iconMaskablePNG) }
+
+// cloneBytes returns a copy so a caller cannot mutate the embedded asset.
+func cloneBytes(value []byte) []byte {
+	out := make([]byte, len(value))
+	copy(out, value)
+	return out
+}
 
 // faviconSVG is the blue envelope with a red unread dot, matching the Python
 // version of MailLens.

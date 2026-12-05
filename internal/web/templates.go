@@ -808,6 +808,15 @@ const sharedTemplates = `{{define "head"}}<meta charset="utf-8">
 <meta name="theme-color" content="#0e1116" media="(prefers-color-scheme: dark)">
 <title>{{.Title}}</title>
 <link rel="icon" href="{{.Favicon}}">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/assets/icon-192.png">
+<script>
+if ('serviceWorker' in navigator && !/Android/i.test(navigator.userAgent)) {
+  window.addEventListener('load', function () {
+    navigator.serviceWorker.register('/sw.js').catch(function () {});
+  });
+}
+</script>
 <style>
 {{.CSS}}
 {{.ExtraCSS}}

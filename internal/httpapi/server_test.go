@@ -788,6 +788,30 @@ func TestAssetsAndHealth(t *testing.T) {
 	if health.Code != http.StatusOK || !strings.Contains(health.Body.String(), "MailLens") {
 		t.Fatalf("health: %d", health.Code)
 	}
+	manifest := do(t, server, http.MethodGet, "/manifest.webmanifest", "", nil)
+	if manifest.Code != http.StatusOK ||
+		!strings.Contains(manifest.Header().Get("Content-Type"), "manifest") ||
+		!strings.Contains(manifest.Body.String(), `"display": "standalone"`) {
+		t.Fatalf("manifest: %d %s", manifest.Code, manifest.Body.String())
+	}
+	worker := do(t, server, http.MethodGet, "/sw.js", "", nil)
+	if worker.Code != http.StatusOK ||
+		!strings.Contains(worker.Header().Get("Content-Type"), "javascript") ||
+		!strings.Contains(worker.Body.String(), "addEventListener('fetch'") {
+		t.Fatalf("service worker: %d", worker.Code)
+	}
+	for _, path := range []string{"/assets/icon-192.png", "/assets/icon-512.png", "/assets/icon-maskable-512.png"} {
+		icon := do(t, server, http.MethodGet, path, "", nil)
+		if icon.Code != http.StatusOK || !strings.HasPrefix(icon.Body.String(), "\x89PNG") {
+			t.Fatalf("%s: %d", path, icon.Code)
+		}
+	}
+	page := do(t, server, http.MethodGet, "/", "", nil)
+	if page.Code != http.StatusOK ||
+		!strings.Contains(page.Body.String(), `rel="manifest"`) ||
+		!strings.Contains(page.Body.String(), "serviceWorker.register('/sw.js')") {
+		t.Fatalf("page does not register the PWA: %d", page.Code)
+	}
 }
 
 func TestLocalRequest(t *testing.T) {

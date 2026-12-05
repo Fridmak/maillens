@@ -139,12 +139,46 @@ func run() error {
 	return listener.Close()
 }
 
+// openBrowser opens the digest in a standalone Edge/Chrome window when those
+// browsers are installed. The --app window has no address bar or tabs; if no
+// supported browser is found, the default handler opens the normal browser.
 func openBrowser(url string) {
+	if browser := findAppBrowser(); browser != "" {
+		cmd := exec.Command(browser, "--app="+url, "--window-size=1220,900") // #nosec G204 -- browser path is resolved from fixed install locations
+		if err := cmd.Start(); err == nil {
+			_ = cmd.Process.Release()
+			return
+		}
+	}
 	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", url) // #nosec G204 -- fixed Windows handler
 	if err := cmd.Start(); err != nil {
 		return
 	}
 	_ = cmd.Process.Release()
+}
+
+// findAppBrowser returns the first installed Edge or Chrome executable.
+//
+// Edge is preferred because it ships with Windows. An empty result means the
+// caller should use the default protocol handler.
+func findAppBrowser() string {
+	var candidates []string
+	for _, env := range []string{"ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"} {
+		base := os.Getenv(env)
+		if base == "" {
+			continue
+		}
+		candidates = append(candidates,
+			filepath.Join(base, "Microsoft", "Edge", "Application", "msedge.exe"),
+			filepath.Join(base, "Google", "Chrome", "Application", "chrome.exe"),
+		)
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return ""
 }
 
 // installAutostart writes an ASCII launcher and points the Startup shortcut at

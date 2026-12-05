@@ -139,6 +139,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/refresh", s.handleRefresh)
 	mux.HandleFunc("POST /api/selfcheck", s.handleSelfcheck)
 	mux.HandleFunc("GET /assets/digest.css", s.handleCSS)
+	mux.HandleFunc("GET /assets/icon-192.png", s.handleIcon)
+	mux.HandleFunc("GET /assets/icon-512.png", s.handleIcon)
+	mux.HandleFunc("GET /assets/icon-maskable-512.png", s.handleIcon)
+	mux.HandleFunc("GET /manifest.webmanifest", s.handleManifest)
+	mux.HandleFunc("GET /sw.js", s.handleServiceWorker)
 	mux.HandleFunc("GET /favicon.ico", s.handleFavicon)
 	mux.HandleFunc("GET /favicon.svg", s.handleFavicon)
 	mux.HandleFunc("GET /health", s.handleHealth)
@@ -711,6 +716,41 @@ func (s *Server) handleCSS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.WriteString(w, s.deps.CSS())
+}
+
+// handleManifest serves the PWA manifest from the root so its scope covers
+// the whole app.
+func (s *Server) handleManifest(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(web.Manifest())
+}
+
+// handleServiceWorker serves the root-scoped service worker.
+func (s *Server) handleServiceWorker(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Service-Worker-Allowed", "/")
+	_, _ = w.Write(web.ServiceWorker())
+}
+
+// handleIcon serves the PNG icons referenced by the manifest.
+func (s *Server) handleIcon(w http.ResponseWriter, r *http.Request) {
+	var payload []byte
+	switch r.URL.Path {
+	case "/assets/icon-192.png":
+		payload = web.Icon192()
+	case "/assets/icon-512.png":
+		payload = web.Icon512()
+	case "/assets/icon-maskable-512.png":
+		payload = web.IconMaskable()
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(payload)
 }
 
 func (s *Server) handleFavicon(w http.ResponseWriter, r *http.Request) {
