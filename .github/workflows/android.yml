@@ -1,0 +1,149 @@
+name: Android APK
+
+# The Android sources live on the mobile branch and are not part of every
+# change. This workflow is reusable so the release workflow can attach the APK
+# to a tag, and it can also be started by hand. It probes for the Gradle
+# project first: before the mobile merge it reports "not present" and stays
+# green; after the merge the APK is built automatically on mobile changes.
+on:
+  workflow_call:
+    inputs:
+      version_name:
+        description: "Android versionName, usually the release tag"
+        required: false
+        type: string
+        default: ""
+      version_code:
+        description: "Android versionCode, a monotonically increasing integer"
+        required: false
+        type: string
+        default: ""
+  workflow_dispatch:
+  push:
+    branches: [main, develop, mobile]
+    paths:
+      - mobile/**
+      - scripts/android/**
+      - .github/workflows/android.yml
+  pull_request:
+    paths:
+      - mobile/**
+      - scripts/android/**
+      - .github/workflows/android.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+  NDK_VERSION: 27.2.12479018
+
+jobs:
+  apk:
+    name: Build arm64 debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Probe for the Android project
+        id: probe
+        run: |
+          if [ -f mobile/android/app/build.gradle.kts ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "Android project found, the APK will be built." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Android APK not built"
+              echo
+              echo "mobile/android/app/build.gradle.kts is not present in this ref."
+              echo "The Android sources live on the mobile branch; this job becomes"
+              echo "active after that branch is merged. See docs/ci.md."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Set up Go
+        if: steps.probe.outputs.present == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Set up JDK 17
+        if: steps.probe.outputs.present == 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        if: steps.probe.outputs.present == 'true'
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;${{ env.NDK_VERSION }}"
+          accept-android-sdk-licenses: true
+
+      - name: Install gomobile
+        if: steps.probe.outputs.present == 'true'
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261202152028-1141fba19917
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build the Go AAR
+        if: steps.probe.outputs.present == 'true'
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          mkdir -p mobile/android/app/libs
+          gomobile bind -target=android/arm64 -androidapi 26 \
+            -o mobile/android/app/libs/maillens.aar ./mobile
+
+      - name: Build the debug APK
+        if: steps.probe.outputs.present == 'true'
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > mobile/android/local.properties
+          chmod +x mobile/android/gradlew
+          cd mobile/android
+          args=()
+          if [ -n "$VERSION_NAME" ]; then args+=("-PversionName=$VERSION_NAME"); fi
+          if [ -n "$VERSION_CODE" ]; then args+=("-PversionCode=$VERSION_CODE"); fi
+          ./gradlew assembleDebug --no-daemon "${args[@]}"
+
+      - name: Collect the APK and checksum
+        if: steps.probe.outputs.present == 'true'
+        run: |
+          apk="$(find mobile/android/app/build/outputs/apk/debug -name '*.apk' -print -quit)"
+          if [ -z "$apk" ]; then
+            echo "Gradle did not produce an APK"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$apk" dist/maillens-debug.apk
+          (
+            cd dist
+            sha256sum maillens-debug.apk > maillens-debug.apk.sha256
+          )
+          echo "APK: $(du -h dist/maillens-debug.apk | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the APK
+        if: steps.probe.outputs.present == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-apk
+          path: dist
+          retention-days: 14
+          if-no-files-found: error

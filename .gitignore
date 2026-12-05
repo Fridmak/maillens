@@ -28,6 +28,10 @@ _reference/
 .smoke/
 coverage.out
 
+# CI output
+artifacts/
+__pycache__/
+
 
 maillens.db
 maillens.db-wal

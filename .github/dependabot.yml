@@ -1,0 +1,27 @@
+version: 2
+
+updates:
+  # Keep the SHA-pinned actions current. Dependabot updates both the SHA and
+  # the version comment next to it.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Go modules are few and all pure Go. Group patches and minors to keep the
+  # review load low; a major update still gets its own pull request.
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      go-modules:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]

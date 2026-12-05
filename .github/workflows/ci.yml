@@ -1,0 +1,279 @@
+name: CI
+
+# Runs on every change to the protected branches and on pull requests. The
+# release workflow calls this file as a reusable workflow, so a tag is gated by
+# exactly the same checks as a pull request.
+on:
+  push:
+    branches: [main, develop, mobile]
+  pull_request:
+    branches: [main, develop, mobile]
+  workflow_dispatch:
+  workflow_call:
+
+# The default token is read-only. Jobs that need more ask for it explicitly.
+permissions:
+  contents: read
+
+# A newer push to the same ref cancels an older run. Tags and releases are
+# never cancelled by a branch push because the group includes the ref.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Fail instead of silently downloading a different toolchain than go.mod.
+  GOTOOLCHAIN: local
+
+jobs:
+  # Stage 1: cheap checks that catch formatting, vet, module and workflow
+  # mistakes before the expensive jobs start.
+  checks:
+    name: Fast checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Run fast checks
+        run: bash scripts/ci/check.sh
+
+      - name: Install actionlint
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+      - name: Lint workflows
+        run: '"$(go env GOPATH)/bin/actionlint" -color'
+
+  # Stage 2: the full suite with the race detector. The JSON stream is kept as
+  # a raw artifact and converted to JUnit for humans and for the quality gate.
+  test:
+    name: Tests (race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: checks
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Run tests with coverage
+        # pipefail is not the default in the runner shell.
+        run: |
+          set -o pipefail
+          go test -race -count=1 -covermode=atomic -coverprofile=coverage.out -json ./... 2>&1 | tee test-output.json
+
+      - name: Convert results to JUnit and summary
+        if: always()
+        run: >
+          python3 scripts/ci/go-junit.py
+          --input test-output.json
+          --junit artifacts/test/junit.xml
+          --summary artifacts/test/test-summary.json
+
+      - name: Upload test artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results
+          path: |
+            coverage.out
+            test-output.json
+            artifacts/test/junit.xml
+            artifacts/test/test-summary.json
+          retention-days: 14
+          if-no-files-found: warn
+
+  # Stage 3: static analysis, vulnerabilities and secret scanning. Findings are
+  # evidence for the quality gate; only tool crashes fail this job. staticcheck
+  # is a lint check, so its findings do fail here.
+  security:
+    name: Security scans
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: checks
+    permissions:
+      contents: read
+      # Needed only for the optional SARIF upload. The upload is disabled unless
+      # the repository variable ENABLE_CODE_SCANNING is true.
+      security-events: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # gitleaks needs the full history, not a shallow clone.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Install pinned scanners
+        # Tool versions are pinned. Go verifies module checksums against the
+        # checksum database, so the binaries match the published sources.
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          go install github.com/zricethezav/gitleaks/v8@v8.30.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run staticcheck
+        run: |
+          mkdir -p artifacts/security
+          set -o pipefail
+          staticcheck ./... 2>&1 | tee artifacts/security/staticcheck.txt
+
+      - name: Run gosec
+        # -no-fail keeps findings as evidence. The quality gate fails the
+        # pipeline on high and critical findings.
+        run: |
+          mkdir -p artifacts/security
+          gosec -no-fail -fmt sarif -out artifacts/security/gosec.sarif ./...
+
+      - name: Run govulncheck
+        # govulncheck exits 3 when vulnerabilities are found. That exit code is
+        # recorded for the gate; any other non-zero code is a tool failure.
+        run: |
+          set +e
+          govulncheck -format json ./... > artifacts/security/govulncheck.json
+          status=$?
+          set -e
+          echo "$status" > artifacts/security/govulncheck.exit
+          if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
+            echo "govulncheck failed with exit code $status"
+            exit "$status"
+          fi
+
+      - name: Run gitleaks
+        # --exit-code 0 keeps findings as evidence. The gate parses the SARIF
+        # and fails on any leak; a tool crash still fails this step.
+        run: |
+          gitleaks git --no-banner --redact --exit-code 0 \
+            --report-format sarif \
+            --report-path artifacts/security/gitleaks.sarif .
+
+      - name: Upload SARIF to code scanning (optional)
+        # Private repositories need GitHub Code Security for code scanning.
+        # Leave the repository variable unset to keep the artifact-only mode.
+        if: vars.ENABLE_CODE_SCANNING == 'true'
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: artifacts/security
+          category: maillens
+
+      - name: Upload security artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-results
+          path: artifacts/security
+          retention-days: 14
+          if-no-files-found: warn
+
+  # Stage 4: the only place that decides whether thresholds are met. It reads
+  # the artifacts produced above and fails closed when anything is missing.
+  quality:
+    name: Quality gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [test, security]
+    if: always()
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download test artifacts
+        if: always()
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-results
+          path: artifacts/test
+
+      - name: Download security artifacts
+        if: always()
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: security-results
+          path: artifacts/security
+
+      - name: Enforce thresholds
+        # Always write the summary, even when an upstream job failed.
+        if: always()
+        env:
+          TEST_JOB_RESULT: ${{ needs.test.result }}
+          SECURITY_JOB_RESULT: ${{ needs.security.result }}
+        run: >
+          python3 scripts/ci/quality.py
+          --test-summary artifacts/test/test-summary.json
+          --coverage artifacts/test/coverage.out
+          --gosec artifacts/security/gosec.sarif
+          --govulncheck artifacts/security/govulncheck.json
+          --govulncheck-exit artifacts/security/govulncheck.exit
+          --gitleaks artifacts/security/gitleaks.sarif
+          --min-coverage 80
+          --test-job-result "$TEST_JOB_RESULT"
+          --security-job-result "$SECURITY_JOB_RESULT"
+          --summary "$GITHUB_STEP_SUMMARY"
+
+  # Stage 5: cross-compile the server for Linux and Windows. The build script
+  # is shared with local use and produces deterministic binaries and hashes.
+  build:
+    name: Build binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: quality
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Build
+        run: bash scripts/ci/build.sh
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries
+          path: dist
+          retention-days: 14
+          if-no-files-found: error
