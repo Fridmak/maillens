@@ -72,11 +72,11 @@
     return state.generated ? 'Пересобрать дайджест' : 'Собрать дайджест';
   }
 
-  function setButton(disabled) {
+  function setButton(disabled, label) {
     if (!button) return;
     button.disabled = disabled;
     button.setAttribute('aria-busy', disabled ? 'true' : 'false');
-    if (!disabled) text(button, buttonLabel());
+    text(button, disabled ? (label || 'Идёт сбор...') : buttonLabel());
   }
 
   function setOpen(visible) {
@@ -137,7 +137,7 @@
     kind = 'starting';
     text(hint, 'Запускаю сбор.');
     text(status, 'Ждём подтверждения от сервера.');
-    setButton(true);
+    setButton(true, 'Запускаю...');
     setOpen(false);
     setProgress('indeterminate');
   }
@@ -146,21 +146,22 @@
     kind = 'running';
     if (!runStartedAt) runStartedAt = Date.now();
     var slow = Date.now() - runStartedAt > SLOW_MS;
-    text(hint, 'Идёт сбор дайджеста.');
+    var message;
     if (state.target > 0) {
-      text(status, 'Обработано ' + state.scanned + ' из ' + state.target + ' ' +
-        plural(state.target, 'письма', 'писем', 'писем') + '.');
+      message = 'Обработано ' + state.scanned + ' из ' + state.target + ' ' +
+        plural(state.target, 'письма', 'писем', 'писем') + '.';
     } else {
-      text(status, 'Сервер собирает дайджест.');
+      message = 'Сервер собирает дайджест.';
     }
     if (slow) {
-      text(status, (status ? status.textContent : '') + ' Сбор идёт больше двух минут.');
+      message += ' Сбор идёт больше двух минут.';
       if (!slowAnnounced) {
         slowAnnounced = true;
         announce('Сбор идёт больше двух минут.');
       }
     }
-    setButton(true);
+    text(status, message);
+    setButton(true, 'Идёт сбор...');
     setOpen(false);
     setProgress(state.target > 0 ? 'determinate' : 'indeterminate', state.scanned, state.target);
   }
@@ -233,7 +234,7 @@
     text(hint, 'Пауза между запусками.');
     text(status, 'Повторить можно через ' + cooldownLeft + ' ' +
       plural(cooldownLeft, 'секунду', 'секунды', 'секунд') + '.');
-    setButton(true);
+    setButton(true, 'Повторить через ' + cooldownLeft + ' с');
     setOpen(false);
     setProgress('hidden');
   }

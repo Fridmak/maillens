@@ -1108,14 +1108,14 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
     <span class="model-handle" aria-hidden="true"></span>
     <div class="model-head">
       <h2 id="model-sheet-title">Выбор модели</h2>
-      <button class="model-x" type="button" data-model-close aria-label="Закрыть">&times;</button>
+      <button class="model-x" type="button" data-model-close aria-label="Закрыть выбор модели">&times;</button>
     </div>
     <p class="hint" id="model-sheet-hint">Найди модель в списке провайдера или впиши идентификатор вручную.</p>
     <div class="model-message" id="model-message" hidden>
       <p id="model-message-text"></p>
       <button class="btn btn-primary" id="model-key" type="button" hidden>Перейти к ключу API</button>
     </div>
-    <input class="input" id="model-search" type="search" placeholder="Найти или вписать модель" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-controls="model-list">
+    <input class="input" id="model-search" type="search" placeholder="Найти или вписать модель" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-label="Поиск модели" aria-controls="model-list">
     <div class="model-meta">
       <span id="model-count">Моделей: 0</span>
       <span id="model-note" role="status"></span>
