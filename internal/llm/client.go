@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,6 +25,8 @@ const (
 	// errorBodyLimit is the maximum number of characters of an HTTP error body
 	// included in the returned error.
 	errorBodyLimit = 300
+	// maxResponseBytes bounds a successful response body.
+	maxResponseBytes = 8 << 20
 	// userAgent identifies MailLens to the API.
 	userAgent = "MailLens-Go/1.0"
 	// sessionHeader groups all requests made by this application.
@@ -102,7 +105,26 @@ func New(opts Options) *Client {
 		apiKey:    strings.TrimSpace(opts.APIKey),
 		model:     model,
 		maxTokens: maxTokens,
-		http:      &http.Client{Timeout: timeout},
+		http: &http.Client{
+			Timeout: timeout,
+			// A redirect must not send the bearer token and mail text to another
+			// host or downgrade the connection to plain HTTP.
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) == 0 {
+					return nil
+				}
+				if req.URL.Host != via[0].URL.Host {
+					return errors.New("llm: redirect to another host refused")
+				}
+				if req.URL.Scheme != "https" {
+					loopback := req.URL.Hostname() == "127.0.0.1" || req.URL.Hostname() == "localhost"
+					if !(req.URL.Scheme == "http" && loopback) {
+						return errors.New("llm: redirect downgrades to http")
+					}
+				}
+				return nil
+			},
+		},
 	}
 }
 
@@ -180,9 +202,12 @@ func (c *Client) completeOnce(ctx context.Context, prompt string, maxTokens int)
 		return Result{}, false, fmt.Errorf("llm: http %s: %s", response.Status, detail)
 	}
 
-	data, err := io.ReadAll(response.Body)
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if err != nil {
 		return Result{}, false, fmt.Errorf("llm: read response: %w", err)
+	}
+	if len(data) > maxResponseBytes {
+		return Result{}, false, fmt.Errorf("llm: response exceeds %d bytes", maxResponseBytes)
 	}
 	var body chatResponse
 	if err := json.Unmarshal(data, &body); err != nil {

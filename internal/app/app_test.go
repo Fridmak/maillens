@@ -174,7 +174,7 @@ func TestRunOnceBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Remove(lock)
-	if _, err := f.app.RunOnce(context.Background(), false, true); !errors.Is(err, ErrBusy) {
+	if _, err := f.app.RunOnce(context.Background(), false, true); !errors.Is(err, httpapi.ErrBusy) {
 		t.Fatalf("expected ErrBusy, got %v", err)
 	}
 }

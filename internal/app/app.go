@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fridmak/maillens/internal/classify"
@@ -30,19 +31,19 @@ import (
 // ErrTooSoon means the previous run is inside the configured interval.
 var ErrTooSoon = errors.New("app: previous run is too recent")
 
-// ErrBusy means another digest run holds the lock.
-var ErrBusy = errors.New("app: digest run is active")
-
 // App owns the configured dependencies of one MailLens instance.
 type App struct {
+	cfgMu        sync.RWMutex
 	cfg          config.Config
 	cfgPath      string
 	baseDir      string
 	promptPath   string
 	paths        digest.Paths
 	service      *digest.Service
+	baseDeps     digest.Deps
 	journal      *sqlite.Store
 	dbPath       string
+	customModel  digest.Model
 	notifier     notify.Notifier
 	lockPath     string
 	digestURL    string
@@ -116,7 +117,14 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("app: invalid config: %w", err)
 	}
 	baseDir := filepath.Dir(absolute)
-	outputDir := filepath.Join(baseDir, "output")
+	dataDir := strings.TrimSpace(os.Getenv("MAILLENS_DATA_DIR"))
+	if dataDir == "" {
+		dataDir = baseDir
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("app: create data dir: %w", err)
+	}
+	outputDir := filepath.Join(dataDir, "output")
 	if err := os.MkdirAll(outputDir, 0o755); err != nil {
 		return nil, fmt.Errorf("app: create output dir: %w", err)
 	}
@@ -126,18 +134,18 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		cfgPath:      absolute,
 		baseDir:      baseDir,
 		promptPath:   filepath.Join(baseDir, "prompt.txt"),
-		lockPath:     filepath.Join(baseDir, "run.lock"),
+		lockPath:     filepath.Join(dataDir, "run.lock"),
 		digestURL:    "http://127.0.0.1:47821/",
 		now:          time.Now,
 		historyLimit: 15,
-		logPath:      filepath.Join(baseDir, "dashboard.log"),
-		dbPath:       filepath.Join(baseDir, "maillens.db"),
+		logPath:      filepath.Join(dataDir, "dashboard.log"),
+		dbPath:       filepath.Join(dataDir, "maillens.db"),
 		paths: digest.Paths{
 			DigestJSON: filepath.Join(outputDir, "digest.json"),
 			DigestHTML: filepath.Join(outputDir, "digest.html"),
 			DigestMD:   filepath.Join(outputDir, "digest.md"),
-			UsageJSON:  filepath.Join(baseDir, "usage.json"),
-			UsageLog:   filepath.Join(baseDir, "usage.log"),
+			UsageJSON:  filepath.Join(dataDir, "usage.json"),
+			UsageLog:   filepath.Join(dataDir, "usage.log"),
 		},
 	}
 
@@ -174,7 +182,7 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 	if custom.notifier != nil {
 		application.notifier = custom.notifier
 	} else {
-		application.notifier = notify.NewWindows()
+		application.notifier = notify.Async(notify.NewWindows())
 	}
 	if custom.now != nil {
 		application.now = custom.now
@@ -188,20 +196,6 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 	if renderer == nil {
 		renderer = web.RenderDigest
 	}
-	var model digest.Model
-	if custom.model != nil {
-		model = custom.model
-	} else if key, err := secrets.APIKey(cfg); err == nil && key != "" {
-		client := llm.New(llm.Options{
-			BaseURL:   cfg.LLM.BaseURL,
-			APIKey:    key,
-			Model:     cfg.LLM.Model,
-			MaxTokens: cfg.LLM.MaxTokens,
-			Timeout:   180 * time.Second,
-		})
-		model = llmAdapter{client: client}
-	}
-
 	parseItems := custom.parseItems
 	if parseItems == nil {
 		parseItems = llm.ParseItems
@@ -211,9 +205,9 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		local = classify.Local
 	}
 
-	application.service = digest.New(digest.Deps{
+	application.customModel = custom.model
+	application.baseDeps = digest.Deps{
 		Mailboxes:    dial,
-		Model:        model,
 		ParseItems:   parseItems,
 		Local:        local,
 		BuildPrompt:  prompt.Build,
@@ -221,8 +215,10 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		Renderer:     renderer,
 		Notifier:     application.notifier,
 		Journal:      application.journal,
+		Logger:       application.Log,
 		Now:          application.now,
-	})
+	}
+	application.service = digest.New(application.baseDeps)
 	return application, nil
 }
 
@@ -288,16 +284,37 @@ func (a llmAdapter) Complete(ctx context.Context, promptText string) (digest.Com
 }
 
 // Config returns the loaded configuration.
-func (a *App) Config() config.Config { return a.cfg }
+func (a *App) Config() config.Config { return a.configSnapshot() }
+
+// configSnapshot returns a copy of the configuration safe for other goroutines.
+func (a *App) configSnapshot() config.Config {
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	return a.cfg
+}
 
 // BaseDir returns the directory with config, state and output.
 func (a *App) BaseDir() string { return a.baseDir }
+
+// ConfigPath returns the absolute path of the loaded config.json.
+func (a *App) ConfigPath() string { return a.cfgPath }
 
 // Paths returns digest file locations.
 func (a *App) Paths() digest.Paths { return a.paths }
 
 // DigestURL returns the local page URL.
-func (a *App) DigestURL() string { return a.digestURL }
+func (a *App) DigestURL() string {
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	return a.digestURL
+}
+
+// SetPort points notification links at the port the server actually uses.
+func (a *App) SetPort(port int) {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	a.digestURL = fmt.Sprintf("http://127.0.0.1:%d/", port)
+}
 
 // SaveConfig validates and persists the configuration.
 func (a *App) SaveConfig(cfg config.Config) error {
@@ -307,7 +324,9 @@ func (a *App) SaveConfig(cfg config.Config) error {
 	if err := config.Save(a.cfgPath, cfg); err != nil {
 		return fmt.Errorf("app: save config: %w", err)
 	}
+	a.cfgMu.Lock()
 	a.cfg = cfg
+	a.cfgMu.Unlock()
 	return nil
 }
 
@@ -338,7 +357,7 @@ func (a *App) Digest() (domain.Digest, error) {
 	if err != nil {
 		return domain.Digest{}, err
 	}
-	cutoff := strings.TrimSpace(a.cfg.CutoffDate)
+	cutoff := strings.TrimSpace(a.configSnapshot().CutoffDate)
 	items := digest.FilterByCutoff(current.Items, cutoff)
 	if cutoff != "" {
 		current.Note = cutoffNote(current.Note, cutoff, len(items))
@@ -369,34 +388,76 @@ func (a *App) MarkRead(uid string) (digest.MarkResult, error) {
 
 // RunOnce performs one digest run guarded by the lock and interval.
 func (a *App) RunOnce(ctx context.Context, dryRun, force bool) (digest.Result, error) {
-	if !force && a.tooSoon() {
+	cfg := a.configSnapshot()
+	if !force && a.tooSoon(cfg) {
 		return digest.Result{}, ErrTooSoon
 	}
 	lock, err := platform.Acquire(a.lockPath, 30*time.Minute)
 	if err != nil {
 		if a.RunActive() {
-			return digest.Result{}, ErrBusy
+			return digest.Result{}, httpapi.ErrBusy
 		}
 		return digest.Result{}, fmt.Errorf("app: lock: %w", err)
 	}
 	defer func() { _ = lock.Release() }()
 
-	since := a.since()
-	result, err := a.service.Run(ctx, digest.RunOptions{
+	stopHeartbeat := make(chan struct{})
+	defer close(stopHeartbeat)
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopHeartbeat:
+				return
+			case <-ticker.C:
+				if err := lock.Touch(); err != nil {
+					a.Log("lock heartbeat: " + err.Error())
+				}
+			}
+		}
+	}()
+
+	deps := a.baseDeps
+	deps.Model = a.modelFor(cfg)
+	service := digest.New(deps)
+
+	result, err := service.Run(ctx, digest.RunOptions{
 		Paths:      a.paths,
-		Since:      since,
-		Limit:      a.cfg.EffectiveMaxEmails(),
-		Cutoff:     strings.TrimSpace(a.cfg.CutoffDate),
-		DailyLimit: a.cfg.DailyEmailLimit,
+		Since:      a.since(cfg),
+		Limit:      cfg.EffectiveMaxEmails(),
+		Cutoff:     strings.TrimSpace(cfg.CutoffDate),
+		DailyLimit: cfg.DailyEmailLimit,
+		BodyChars:  cfg.BodyChars,
 		DryRun:     dryRun,
-		ModelLabel: a.cfg.LLM.Model,
-		DigestURL:  a.digestURL,
+		ModelLabel: cfg.LLM.Model,
+		DigestURL:  a.DigestURL(),
 	})
 	if err != nil {
 		a.Log(fmt.Sprintf("run failed: %v", err))
 		return digest.Result{}, err
 	}
 	return result, nil
+}
+
+// modelFor builds a model client from the current configuration. Changing the
+// model on the settings page takes effect on the next run without a restart.
+func (a *App) modelFor(cfg config.Config) digest.Model {
+	if a.customModel != nil {
+		return a.customModel
+	}
+	key, err := secrets.APIKey(cfg)
+	if err != nil || key == "" {
+		return nil
+	}
+	client := llm.New(llm.Options{
+		BaseURL:   cfg.LLM.BaseURL,
+		APIKey:    key,
+		Model:     cfg.LLM.Model,
+		MaxTokens: cfg.LLM.MaxTokens,
+		Timeout:   180 * time.Second,
+	})
+	return llmAdapter{client: client}
 }
 
 // RunAsync starts a run in the background.
@@ -409,14 +470,22 @@ func (a *App) RunAsync(force bool) error {
 		defer cancel()
 		if _, err := a.RunOnce(ctx, false, force); err != nil && !errors.Is(err, ErrTooSoon) {
 			a.Log(fmt.Sprintf("background run: %v", err))
-			_ = a.notifier.Notify("MailLens: ошибка сбора", err.Error()[:min(160, len(err.Error()))], a.digestURL)
+			_ = a.notifier.Notify("MailLens: ошибка сбора", truncateRunes(err.Error(), 160), a.DigestURL())
 		}
 	}()
 	return nil
 }
 
-func (a *App) tooSoon() bool {
-	if a.cfg.MinIntervalMinutes <= 0 {
+func truncateRunes(value string, limit int) string {
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return string(runes[:limit])
+}
+
+func (a *App) tooSoon(cfg config.Config) bool {
+	if cfg.MinIntervalMinutes <= 0 {
 		return false
 	}
 	payload, err := os.ReadFile(a.paths.UsageJSON)
@@ -433,14 +502,14 @@ func (a *App) tooSoon() bool {
 	if err != nil {
 		return false
 	}
-	return a.now().Sub(last) < time.Duration(a.cfg.MinIntervalMinutes)*time.Minute
+	return a.now().Sub(last) < time.Duration(cfg.MinIntervalMinutes)*time.Minute
 }
 
-func (a *App) since() time.Time {
-	if cutoff, ok, err := a.cfg.CutoffTime(); err == nil && ok {
+func (a *App) since(cfg config.Config) time.Time {
+	if cutoff, ok, err := cfg.CutoffTime(); err == nil && ok {
 		return cutoff
 	}
-	days := a.cfg.DaysBack
+	days := cfg.DaysBack
 	if days <= 0 {
 		days = 7
 	}
@@ -465,7 +534,7 @@ func (a *App) NewServer() *httpapi.Server {
 	return httpapi.New(httpapi.Deps{
 		Version:          "1.0",
 		DigestURL:        a.digestURL,
-		LoadConfig:       func() (config.Config, error) { return a.cfg, nil },
+		LoadConfig:       func() (config.Config, error) { return a.configSnapshot(), nil },
 		SaveConfig:       a.SaveConfig,
 		Instructions:     a.Instructions,
 		SaveInstructions: a.SaveInstructions,
@@ -484,26 +553,27 @@ func (a *App) NewServer() *httpapi.Server {
 
 // Selfcheck runs local diagnostics without touching the network unless asked.
 func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
+	cfg := a.configSnapshot()
 	checks := make([]httpapi.Check, 0, 12)
 	add := func(name string, ok bool, detail string) {
 		checks = append(checks, httpapi.Check{Name: name, OK: ok, Detail: detail})
 	}
 
-	if err := a.cfg.Validate(); err != nil {
+	if err := cfg.Validate(); err != nil {
 		add("config.json", false, err.Error())
 	} else {
 		add("config.json", true, "читается")
 	}
-	if cutoff, ok, err := a.cfg.CutoffTime(); err != nil {
+	if cutoff, ok, err := cfg.CutoffTime(); err != nil {
 		add("Точка отсчёта", false, "не ISO-дата в config.json")
 	} else if !ok {
 		add("Точка отсчёта", true, "без ограничения")
 	} else {
 		add("Точка отсчёта", true, cutoff.Format("2006-01-02"))
 	}
-	add("Писем за запуск", true, fmt.Sprintf("лимит %d", a.cfg.EffectiveMaxEmails()))
+	add("Писем за запуск", true, fmt.Sprintf("лимит %d", cfg.EffectiveMaxEmails()))
 
-	if password, err := secrets.Password(a.cfg); err != nil {
+	if password, err := secrets.Password(cfg); err != nil {
 		add("Пароль Gmail", false, err.Error())
 	} else if password == "" {
 		add("Пароль Gmail", false, "пустой пароль")
@@ -527,7 +597,7 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 		}
 	}
 
-	if key, err := secrets.APIKey(a.cfg); err != nil || key == "" {
+	if key, err := secrets.APIKey(cfg); err != nil || key == "" {
 		add("Ключ OpenCode Go", false, "нет файла или переменной")
 	} else {
 		add("Ключ OpenCode Go", true, "найден")
@@ -551,7 +621,7 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 	if dbErr != nil {
 		add("Журнал SQLite", false, dbErr.Error())
 	} else {
-		add("Журнал SQLite", true, fmt.Sprintf("%d обработанных, uidvalidity %s, файл %s", dbCount, dbValidity, a.dbPath))
+		add("Журнал SQLite", true, fmt.Sprintf("%d обработанных, uidvalidity %s, файл %s", dbCount, dbValidity, filepath.Base(a.dbPath)))
 	}
 
 	probe := filepath.Join(filepath.Dir(a.paths.DigestJSON), ".write_test")
@@ -570,18 +640,18 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 	}
 
 	if includeLLM {
-		if key, err := secrets.APIKey(a.cfg); err == nil && key != "" {
+		if key, err := secrets.APIKey(cfg); err == nil && key != "" {
 			started := a.now()
 			client := llm.New(llm.Options{
-				BaseURL: a.cfg.LLM.BaseURL, APIKey: key, Model: a.cfg.LLM.Model,
-				MaxTokens: a.cfg.LLM.MaxTokens, Timeout: 60 * time.Second,
+				BaseURL: cfg.LLM.BaseURL, APIKey: key, Model: cfg.LLM.Model,
+				MaxTokens: cfg.LLM.MaxTokens, Timeout: 60 * time.Second,
 			})
 			result, callErr := client.Complete(ctx, "Ответь одним словом: работает")
 			elapsed := int(a.now().Sub(started) / time.Millisecond)
 			if callErr != nil {
 				add("Модель", false, callErr.Error())
 			} else {
-				add("Модель", strings.TrimSpace(result.Content) != "", fmt.Sprintf("%s: %s (%d мс)", a.cfg.LLM.Model, strings.TrimSpace(result.Content), elapsed))
+				add("Модель", strings.TrimSpace(result.Content) != "", fmt.Sprintf("%s: %s (%d мс)", cfg.LLM.Model, strings.TrimSpace(result.Content), elapsed))
 			}
 		}
 	}

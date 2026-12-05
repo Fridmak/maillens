@@ -13,9 +13,9 @@ var msk = time.FixedZone("MSK", 3*60*60)
 // freezeNow replaces Now for the duration of a test.
 func freezeNow(t *testing.T, now time.Time) {
 	t.Helper()
-	previous := Now
-	Now = func() time.Time { return now }
-	t.Cleanup(func() { Now = previous })
+	previous := clockNow
+	clockNow = func() time.Time { return now }
+	t.Cleanup(func() { clockNow = previous })
 }
 
 func TestLocalRules(t *testing.T) {

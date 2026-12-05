@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Fridmak/maillens/internal/app"
+	"github.com/Fridmak/maillens/internal/httpapi"
 	"github.com/Fridmak/maillens/internal/platform"
 )
 
@@ -67,7 +68,7 @@ func run() error {
 			fmt.Println("Слишком рано: прошлый запуск был меньше минимального интервала.")
 			return nil
 		}
-		if errors.Is(err, app.ErrBusy) {
+		if errors.Is(err, httpapi.ErrBusy) {
 			fmt.Println("Сбор уже идёт: параллельный запуск пропущен.")
 			return nil
 		}
@@ -79,6 +80,7 @@ func run() error {
 	}
 
 	server := application.NewServer()
+	application.SetPort(*port)
 	listener, err := server.Listen(*port)
 	if err != nil {
 		application.Log(err.Error())
@@ -87,14 +89,26 @@ func run() error {
 	url := fmt.Sprintf("http://127.0.0.1:%d/", *port)
 	application.Log("serving " + url)
 	fmt.Println("Открыто:", url)
-	if !*noBrowser {
+	if !*noBrowser && application.Config().OpenBrowser {
 		openBrowser(url)
 	}
 
 	go func() {
 		if _, runErr := application.RunOnce(context.Background(), false, false); runErr != nil &&
-			!errors.Is(runErr, app.ErrTooSoon) && !errors.Is(runErr, app.ErrBusy) {
+			!errors.Is(runErr, app.ErrTooSoon) && !errors.Is(runErr, httpapi.ErrBusy) {
 			application.Log("startup run: " + runErr.Error())
+		}
+	}()
+
+	// The interval check lives in RunOnce, so a short tick simply skips early
+	// runs. This is what makes new mail appear without a manual refresh.
+	go func() {
+		ticker := time.NewTicker(15 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			if err := application.RunAsync(false); err != nil && !errors.Is(err, httpapi.ErrBusy) {
+				application.Log("periodic run: " + err.Error())
+			}
 		}
 	}()
 
@@ -141,7 +155,7 @@ func installAutostart(application *app.App) error {
 	if err := os.MkdirAll(installDir, 0o755); err != nil {
 		return fmt.Errorf("create install dir: %w", err)
 	}
-	configPath := filepath.Join(application.BaseDir(), "config.json")
+	configPath := application.ConfigPath()
 	launcher := filepath.Join(installDir, "start.cmd")
 	content := "@echo off\r\n" +
 		"chcp 65001 >nul\r\n" +

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -93,6 +92,7 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 func do(t *testing.T, server *Server, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	request := httptest.NewRequest(method, path, strings.NewReader(body))
+	request.Host = "127.0.0.1:47821"
 	if body != "" {
 		request.Header.Set("Content-Type", "application/json")
 	}
@@ -213,6 +213,46 @@ func TestRefreshCooldownAndBusy(t *testing.T) {
 	}
 }
 
+func TestRefreshCooldownOnlyAfterSuccess(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.runErr = errors.New("boom")
+	if response := do(t, server, http.MethodPost, "/api/refresh", "", nil); response.Code != http.StatusInternalServerError {
+		t.Fatalf("failed start: %d", response.Code)
+	}
+	fixture.runErr = nil
+	if response := do(t, server, http.MethodPost, "/api/refresh", "", nil); response.Code != http.StatusAccepted {
+		t.Fatalf("retry after failure must start: %d", response.Code)
+	}
+	if response := do(t, server, http.MethodPost, "/api/refresh", "", nil); response.Code != http.StatusTooManyRequests {
+		t.Fatalf("cooldown after success: %d", response.Code)
+	}
+}
+
+func TestForeignHostRejected(t *testing.T) {
+	server, _ := newServer(t)
+	request := httptest.NewRequest(http.MethodGet, "/api/digest", nil)
+	request.Host = "evil.example:47821"
+	recorder := httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("foreign host GET: %d", recorder.Code)
+	}
+}
+
+func TestSecurityHeaders(t *testing.T) {
+	server, _ := newServer(t)
+	response := do(t, server, http.MethodGet, "/", "", nil)
+	if response.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatal("missing X-Frame-Options")
+	}
+	if !strings.Contains(response.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Fatal("missing frame-ancestors")
+	}
+	if response.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatal("missing nosniff")
+	}
+}
+
 func TestSelfcheck(t *testing.T) {
 	server, fixture := newServer(t)
 	response := do(t, server, http.MethodPost, "/api/selfcheck", `{"llm":true}`, nil)
@@ -244,27 +284,54 @@ func TestAssetsAndHealth(t *testing.T) {
 }
 
 func TestLocalRequest(t *testing.T) {
-	request := httptest.NewRequest(http.MethodPost, "/", io.NopCloser(strings.NewReader("{}")))
-	request.Host = "127.0.0.1:47821"
-	if !localRequest(request) {
-		t.Fatal("local request rejected")
+	cases := []struct {
+		host   string
+		origin string
+		want   bool
+	}{
+		{"127.0.0.1:47821", "", true},
+		{"127.0.0.1", "", true},
+		{"localhost:80", "", true},
+		{"[::1]:47821", "", true},
+		{"evil.example", "", false},
+		{"evil.example:47821", "", false},
+		{"127.0.0.1:47821", "http://evil.example", false},
+		{"127.0.0.1:47821", "http://127.0.0.1:47821", true},
+		{"127.0.0.1:47821", "ftp://127.0.0.1", false},
 	}
-	request.Header.Set("Origin", "http://evil.example")
-	if localRequest(request) {
-		t.Fatal("foreign origin accepted")
-	}
-	request.Header.Del("Origin")
-	request.Host = "evil.example:47821"
-	if localRequest(request) {
-		t.Fatal("foreign host accepted")
+	for _, testCase := range cases {
+		request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{}"))
+		request.Host = testCase.host
+		if testCase.origin != "" {
+			request.Header.Set("Origin", testCase.origin)
+		}
+		if got := localRequest(request); got != testCase.want {
+			t.Fatalf("host=%q origin=%q: got %v", testCase.host, testCase.origin, got)
+		}
 	}
 }
 
 func TestDecodeJSONRejectsPlainText(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"uid":"1"}`))
 	request.Header.Set("Content-Type", "text/plain")
-	if _, err := decodeJSON[markPayload](request); err == nil {
+	recorder := httptest.NewRecorder()
+	if _, err := decodeJSON[markPayload](recorder, request); err == nil {
 		t.Fatal("expected content type error")
+	}
+}
+
+func TestDecodeJSONRejectsTooLargeBody(t *testing.T) {
+	payload := `{"uid":"` + strings.Repeat("a", 300*1024) + `"}`
+	request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(payload))
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	if _, err := decodeJSON[markPayload](recorder, request); err == nil {
+		t.Fatal("expected too large error")
+	} else {
+		writeDecodeError(recorder, err)
+		if recorder.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status=%d", recorder.Code)
+		}
 	}
 }
 
@@ -280,7 +347,7 @@ func TestServerListenAndServe(t *testing.T) {
 	go func() {
 		_ = server.Serve(listener)
 	}()
-	response, err := http.Get("http://" + listener.Addr().String() + "/health")
+	response, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + listener.Addr().String() + "/health")
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}

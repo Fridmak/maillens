@@ -78,6 +78,20 @@ func TestEnsureShortcutUsesDistTarget(t *testing.T) {
 	}
 }
 
+func TestEnsureShortcutRejectsNonASCII(t *testing.T) {
+	project := filepath.Join(t.TempDir(), "Рабочий стол")
+	if err := os.MkdirAll(project, 0o755); err != nil {
+		t.Fatalf("create project: %v", err)
+	}
+	autostart := &Autostart{Runner: func(context.Context, string) error {
+		t.Error("runner must not be called for a non-ASCII path")
+		return nil
+	}}
+	if err := autostart.EnsureShortcut(project, filepath.Join(t.TempDir(), "Startup")); err == nil {
+		t.Fatal("expected ASCII validation error")
+	}
+}
+
 func TestEnsureShortcutRunnerError(t *testing.T) {
 	autostart := &Autostart{Runner: func(context.Context, string) error {
 		return errors.New("runner broke")

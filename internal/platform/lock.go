@@ -63,6 +63,21 @@ func Acquire(path string, stale time.Duration) (*Lock, error) {
 	return lock, nil
 }
 
+// Touch refreshes the lock modification time.
+//
+// A digest run can take longer than the stale window; the owner calls Touch
+// from a heartbeat so a live run is never mistaken for an abandoned one.
+func (l *Lock) Touch() error {
+	if l == nil || strings.TrimSpace(l.path) == "" {
+		return errors.New("platform: lock is not held")
+	}
+	now := time.Now()
+	if err := os.Chtimes(l.path, now, now); err != nil {
+		return fmt.Errorf("platform: touch lock %s: %w", l.path, err)
+	}
+	return nil
+}
+
 // Release removes the lock file.
 //
 // A missing file is not an error, so Release can be deferred safely and called

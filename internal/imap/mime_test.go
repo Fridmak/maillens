@@ -51,10 +51,13 @@ func TestDecodeHeader(t *testing.T) {
 }
 
 func TestGmailLink(t *testing.T) {
-	if got, want := gmailLink("abc@example.com", "ignored"), gmailSearchBase+url.QueryEscape("rfc822msgid:abc@example.com"); got != want {
+	escape := func(value string) string {
+		return strings.ReplaceAll(url.QueryEscape(value), "+", "%20")
+	}
+	if got, want := gmailLink("abc@example.com", "ignored"), gmailSearchBase+escape("rfc822msgid:abc@example.com"); got != want {
 		t.Fatalf("link = %q, want %q", got, want)
 	}
-	if got, want := gmailLink("", "Hello world"), gmailSearchBase+url.QueryEscape("Hello world"); got != want {
+	if got, want := gmailLink("", "Hello world"), gmailSearchBase+escape("Hello world"); got != want {
 		t.Fatalf("link = %q, want %q", got, want)
 	}
 }

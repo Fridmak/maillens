@@ -50,7 +50,7 @@ func gmailLink(messageID, subject string) string {
 	if messageID != "" {
 		query = "rfc822msgid:" + messageID
 	}
-	return gmailSearchBase + url.QueryEscape(query)
+	return gmailSearchBase + strings.ReplaceAll(url.QueryEscape(query), "+", "%20")
 }
 
 // splitEntity separates a header block from a body. A message without the

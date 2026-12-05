@@ -2,8 +2,8 @@ package sqlite
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Fridmak/maillens/internal/domain"
@@ -254,7 +254,61 @@ func TestErrorsAreWrapped(t *testing.T) {
 	if _, err := store.MarkProcessed(context.Background(), entry("70", "", "x")); err == nil {
 		t.Fatal("expected error after close")
 	}
-	if !errors.Is(context.Canceled, context.Canceled) {
-		t.Fatal("unreachable")
+}
+
+func TestRejectsUnsafePath(t *testing.T) {
+	if _, err := Open(filepath.Join(t.TempDir(), "bad?name.db")); err == nil {
+		t.Fatal("expected path validation error")
+	}
+}
+
+func TestWALAndBusyTimeout(t *testing.T) {
+	store := openTestStore(t)
+	var mode string
+	if err := store.db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+		t.Fatalf("journal_mode: %v", err)
+	}
+	if !strings.EqualFold(mode, "wal") {
+		t.Fatalf("journal_mode=%q", mode)
+	}
+	var timeout int
+	if err := store.db.QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil {
+		t.Fatalf("busy_timeout: %v", err)
+	}
+	if timeout != 5000 {
+		t.Fatalf("busy_timeout=%d", timeout)
+	}
+}
+
+func TestHistoryKeepsSender(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	item := entry("80", "<m80@x>", "2026-12-05T19:00:00Z")
+	item.From = "HR <hr@example.com>"
+	if _, err := store.MarkProcessed(ctx, item); err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	history, err := store.History(ctx, 1)
+	if err != nil || len(history) != 1 {
+		t.Fatalf("history=%v err=%v", history, err)
+	}
+	if history[0].From != item.From {
+		t.Fatalf("from=%q", history[0].From)
+	}
+}
+
+func TestProcessedStoredInUTC(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	item := entry("81", "<m81@x>", "2026-12-05T19:00:00+05:00")
+	if _, err := store.MarkProcessed(ctx, item); err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	history, err := store.History(ctx, 1)
+	if err != nil || len(history) != 1 {
+		t.Fatalf("history=%v err=%v", history, err)
+	}
+	if history[0].Processed != "2026-12-05T14:00:00Z" {
+		t.Fatalf("processed=%q", history[0].Processed)
 	}
 }

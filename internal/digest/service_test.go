@@ -115,6 +115,8 @@ func testMessage(index int, date time.Time) domain.Message {
 type fakeMailbox struct {
 	uids      []string
 	messages  map[string]domain.Message
+	failures  map[string]error
+	fetched   []string
 	uidv      string
 	selectErr error
 	searchErr error
@@ -137,6 +139,10 @@ func (f *fakeMailbox) SearchUnseenSince(context.Context, time.Time) ([]string, e
 }
 
 func (f *fakeMailbox) Fetch(_ context.Context, uid string) (domain.Message, error) {
+	f.fetched = append(f.fetched, uid)
+	if err, ok := f.failures[uid]; ok {
+		return domain.Message{}, err
+	}
 	if f.fetchErr != nil {
 		return domain.Message{}, f.fetchErr
 	}
@@ -373,7 +379,7 @@ func TestRunNoMessagesKeepsPrevious(t *testing.T) {
 
 func TestRunDryRunWritesSeparateFiles(t *testing.T) {
 	paths := newPaths(t)
-	live := []byte("live")
+	live := []byte(`{"generated":"2026-12-05T18:00:00Z","revision":5,"total":0,"items":[]}`)
 	if err := os.WriteFile(paths.DigestJSON, live, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +394,7 @@ func TestRunDryRunWritesSeparateFiles(t *testing.T) {
 		t.Fatalf("run: %v", err)
 	}
 	after, _ := os.ReadFile(paths.DigestJSON)
-	if string(after) != "live" {
+	if string(after) != string(live) {
 		t.Fatal("dry run overwrote the live digest")
 	}
 	dir := filepath.Dir(paths.DigestJSON)
@@ -415,6 +421,130 @@ func TestRunDryRunNoMessagesKeepsLiveFile(t *testing.T) {
 	after, _ := os.ReadFile(paths.DigestJSON)
 	if string(after) != string(live) {
 		t.Fatal("dry run with no messages overwrote the live digest")
+	}
+}
+
+func TestDryRunDoesNotResetJournal(t *testing.T) {
+	paths := newPaths(t)
+	mailbox := &fakeMailbox{uidv: "2", messages: map[string]domain.Message{
+		"u1": testMessage(0, time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)),
+	}, uids: []string{"u1"}}
+	jr := &fakeJournal{uidValidity: "1", entries: []domain.HistoryEntry{{UID: "old"}}}
+	service := newService(mailbox, &fakeModel{}, &recordingNotifier{}, jr)
+	if _, err := service.Run(context.Background(), RunOptions{
+		Paths: paths, Since: time.Now(), Limit: 5, DryRun: true,
+	}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if jr.uidValidity != "1" {
+		t.Fatalf("dry run changed uidvalidity to %q", jr.uidValidity)
+	}
+	if count, _ := jr.Count(context.Background()); count != 1 {
+		t.Fatalf("dry run reset the journal: %d", count)
+	}
+}
+
+func TestPageIndicesContinue(t *testing.T) {
+	paths := newPaths(t)
+	mailbox := &fakeMailbox{uidv: "1", messages: map[string]domain.Message{}}
+	for i := 0; i < 15; i++ {
+		message := testMessage(i, time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC))
+		mailbox.uids = append(mailbox.uids, message.UID)
+		mailbox.messages[message.UID] = message
+	}
+	jr := &fakeJournal{}
+	service := newService(mailbox, &fakeModel{}, &recordingNotifier{}, jr)
+	result, err := service.Run(context.Background(), RunOptions{
+		Paths: paths, Since: time.Now(), Limit: 15, PageSize: 10,
+	})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if result.Items[0].Index != 1 || result.Items[len(result.Items)-1].Index != 15 {
+		t.Fatalf("indices: first=%d last=%d", result.Items[0].Index, result.Items[len(result.Items)-1].Index)
+	}
+}
+
+func TestFetchSkipsBrokenMessage(t *testing.T) {
+	paths := newPaths(t)
+	mailbox := &fakeMailbox{
+		uidv: "1",
+		uids: []string{"1", "2", "3"},
+		messages: map[string]domain.Message{
+			"1": testMessage(0, time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)),
+			"3": testMessage(2, time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)),
+		},
+		failures: map[string]error{"2": errors.New("fetch failed")},
+	}
+	jr := &fakeJournal{}
+	service := newService(mailbox, &fakeModel{}, &recordingNotifier{}, jr)
+	result, err := service.Run(context.Background(), RunOptions{
+		Paths: paths, Since: time.Now(), Limit: 5,
+	})
+	if err != nil {
+		t.Fatalf("run must survive one broken message: %v", err)
+	}
+	if len(result.Items) != 2 {
+		t.Fatalf("items=%d", len(result.Items))
+	}
+	if count, _ := jr.Count(context.Background()); count != 2 {
+		t.Fatalf("journal=%d", count)
+	}
+}
+
+func TestFetchPrefersNewestUIDs(t *testing.T) {
+	paths := newPaths(t)
+	mailbox := &fakeMailbox{uidv: "1", messages: map[string]domain.Message{}}
+	for _, uid := range []string{"10", "11", "12"} {
+		message := testMessage(0, time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC))
+		message.UID = uid
+		message.MessageID = "<" + uid + "@x>"
+		mailbox.uids = append(mailbox.uids, uid)
+		mailbox.messages[uid] = message
+	}
+	service := newService(mailbox, &fakeModel{}, &recordingNotifier{}, &fakeJournal{})
+	if _, err := service.Run(context.Background(), RunOptions{
+		Paths: paths, Since: time.Now(), Limit: 2,
+	}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(mailbox.fetched) != 2 || mailbox.fetched[0] != "12" || mailbox.fetched[1] != "11" {
+		t.Fatalf("fetched=%v", mailbox.fetched)
+	}
+}
+
+func TestCorruptDigestIsBackedUp(t *testing.T) {
+	paths := newPaths(t)
+	if err := os.WriteFile(paths.DigestJSON, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mailbox := &fakeMailbox{uidv: "1", messages: map[string]domain.Message{
+		"1": testMessage(0, time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)),
+	}, uids: []string{"1"}}
+	service := newService(mailbox, &fakeModel{}, &recordingNotifier{}, &fakeJournal{})
+	if _, err := service.Run(context.Background(), RunOptions{
+		Paths: paths, Since: time.Now(), Limit: 5,
+	}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if _, err := os.Stat(paths.DigestJSON + ".corrupt"); err != nil {
+		t.Fatalf("corrupt digest was not preserved: %v", err)
+	}
+}
+
+func TestBrokenUsageDoesNotFail(t *testing.T) {
+	paths := newPaths(t)
+	if err := os.WriteFile(paths.UsageJSON, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mailbox := &fakeMailbox{uidv: "1", messages: map[string]domain.Message{
+		"1": testMessage(0, time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)),
+	}, uids: []string{"1"}}
+	service := newService(mailbox, &fakeModel{}, &recordingNotifier{}, &fakeJournal{})
+	if _, err := service.Run(context.Background(), RunOptions{
+		Paths: paths, Since: time.Now(), Limit: 5,
+	}); err != nil {
+		t.Fatalf("run must survive broken usage.json: %v", err)
 	}
 }
 
@@ -499,6 +629,24 @@ func TestRunResetsJournalOnUIDValidityChange(t *testing.T) {
 	count, _ := jr.Count(context.Background())
 	if count != 1 {
 		t.Fatalf("old entries must be cleared, count=%d", count)
+	}
+}
+
+func TestRenderMarkdownEscapesMailText(t *testing.T) {
+	items := []domain.Item{{
+		Index: 1, Importance: domain.ImportanceHigh, Subject: "[x](javascript:alert(1)) <b>",
+		From: "a@example.com", Category: domain.CategoryQuestion, Summary: "*жирный*",
+		Action: "`код`", Link: "https://mail.google.com/x",
+	}}
+	output := renderMarkdown(items, nil)
+	if strings.Contains(output, "[x](javascript:") {
+		t.Fatal("markdown link injection was not escaped")
+	}
+	if strings.Contains(output, "<b>") {
+		t.Fatal("raw HTML was not escaped")
+	}
+	if !strings.Contains(output, "\\[x\\]") {
+		t.Fatalf("expected escaped brackets:\n%s", output)
 	}
 }
 

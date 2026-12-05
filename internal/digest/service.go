@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fridmak/maillens/internal/domain"
@@ -76,12 +78,17 @@ type Deps struct {
 	Renderer     Renderer
 	Notifier     Notifier
 	Journal      journal.Journal
+	Logger       func(string)
 	Now          func() time.Time
 }
 
 // Service performs digest runs and mark-as-read actions.
+//
+// Run and MarkRead are serialized: both rewrite digest.json, and an interleaved
+// write could lose a mark or the result of a run.
 type Service struct {
 	deps Deps
+	mu   sync.Mutex
 }
 
 // New builds a Service and fills safe defaults.
@@ -91,6 +98,9 @@ func New(deps Deps) *Service {
 	}
 	if deps.Notifier == nil {
 		deps.Notifier = noopNotifier{}
+	}
+	if deps.Logger == nil {
+		deps.Logger = func(string) {}
 	}
 	return &Service{deps: deps}
 }
@@ -102,6 +112,7 @@ type RunOptions struct {
 	Limit      int
 	Cutoff     string
 	DailyLimit int
+	BodyChars  int
 	DryRun     bool
 	ModelLabel string
 	PageSize   int
@@ -134,6 +145,8 @@ const (
 
 // Run performs one digest pass.
 func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if opts.PageSize <= 0 {
 		opts.PageSize = defaultPageSize
 	}
@@ -148,7 +161,14 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	}
 	journalStore := s.deps.Journal
 
-	previous, _ := readDigest(opts.Paths.DigestJSON)
+	previous, err := readDigest(opts.Paths.DigestJSON)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.deps.Logger(fmt.Sprintf("digest: past digest is broken: %v", err))
+		corrupt := opts.Paths.DigestJSON + ".corrupt"
+		if renameErr := os.Rename(opts.Paths.DigestJSON, corrupt); renameErr != nil {
+			s.deps.Logger(fmt.Sprintf("digest: keep broken digest: %v", renameErr))
+		}
+	}
 	revision := previous.Revision
 
 	storedValidity, err := journalStore.UIDValidity(ctx)
@@ -160,7 +180,12 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if uidValidity != "" {
+	if opts.BodyChars > 0 {
+		for i := range messages {
+			messages[i].Body = truncateRunes(messages[i].Body, opts.BodyChars)
+		}
+	}
+	if uidValidity != "" && !opts.DryRun {
 		if storedValidity != "" && storedValidity != uidValidity {
 			if err := journalStore.Reset(ctx); err != nil {
 				return Result{}, fmt.Errorf("digest: reset journal: %w", err)
@@ -224,20 +249,25 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	if localOnly {
 		source = "local"
 	}
+	totalTokens := 0
+	totalCost := 0.0
 
 	for pageIndex, page := range pages {
-		pageItems, pageSource := s.classifyPage(ctx, page, instructions, opts, localOnly)
-		if pageSource != "llm" {
-			source = "local"
-		}
-		attach(pageItems, page)
-		all = append(all, pageItems...)
-		if !opts.DryRun && pageSource == "llm" {
-			entries := make([]domain.HistoryEntry, 0, len(pageItems))
-			for _, item := range pageItems {
-				entries = append(entries, item.ToHistory(generated))
+		pageItems, pageSources, tokens, cost := s.classifyPage(ctx, page, instructions, opts, localOnly)
+		totalTokens += tokens
+		totalCost += cost
+		attach(pageItems, page, len(all))
+		llmEntries := make([]domain.HistoryEntry, 0, len(pageItems))
+		for i, item := range pageItems {
+			if i < len(pageSources) && pageSources[i] {
+				llmEntries = append(llmEntries, item.ToHistory(generated))
+			} else {
+				source = "local"
 			}
-			if _, err := journalStore.AddProcessed(ctx, entries); err != nil {
+		}
+		all = append(all, pageItems...)
+		if !opts.DryRun && len(llmEntries) > 0 {
+			if _, err := journalStore.AddProcessed(ctx, llmEntries); err != nil {
 				return Result{}, fmt.Errorf("digest: save journal: %w", err)
 			}
 		}
@@ -306,7 +336,7 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		return result, nil
 	}
 
-	if err := s.recordUsage(opts.Paths, len(messages), result.Source, opts.ModelLabel); err != nil {
+	if err := s.recordUsage(opts.Paths, len(messages), result.Source, opts.ModelLabel, totalTokens, totalCost); err != nil {
 		return Result{}, err
 	}
 	message := "Открыть " + opts.DigestURL
@@ -324,6 +354,8 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 // MarkRead moves one card into the processed journal and rewrites the digest.
 // It is idempotent: a repeated call returns Already without duplicating the row.
 func (s *Service) MarkRead(ctx context.Context, uid string, paths Paths, historyLimit int) (MarkResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.deps.Journal == nil {
 		return MarkResult{}, errors.New("digest: journal is not configured")
 	}
@@ -379,32 +411,38 @@ func (s *Service) MarkRead(ctx context.Context, uid string, paths Paths, history
 
 func (s *Service) classifyPage(
 	ctx context.Context, page []domain.Message, instructions string, opts RunOptions, localOnly bool,
-) ([]domain.Item, string) {
+) ([]domain.Item, []bool, int, float64) {
 	if localOnly || s.deps.Model == nil || s.deps.BuildPrompt == nil || s.deps.ParseItems == nil {
-		return s.deps.Local(page), "local"
+		local := s.deps.Local(page)
+		sources := make([]bool, len(local))
+		return local, sources, 0, 0
 	}
 	var items []domain.Item
-	allLLM := true
+	var sources []bool
+	tokens := 0
+	cost := 0.0
 	for _, batch := range chunk(page, opts.BatchSize) {
 		prompt := s.deps.BuildPrompt(instructions, batch)
 		completion, err := s.deps.Model.Complete(ctx, prompt)
+		tokens += completion.Tokens
+		cost += completion.Cost
 		if err != nil {
 			items = append(items, s.deps.Local(batch)...)
-			allLLM = false
+			sources = append(sources, make([]bool, len(batch))...)
 			continue
 		}
 		parsed, err := s.deps.ParseItems(completion.Content, batch)
 		if err != nil {
 			items = append(items, s.deps.Local(batch)...)
-			allLLM = false
+			sources = append(sources, make([]bool, len(batch))...)
 			continue
 		}
 		items = append(items, parsed...)
+		for range parsed {
+			sources = append(sources, true)
+		}
 	}
-	if allLLM {
-		return items, "llm"
-	}
-	return items, "local"
+	return items, sources, tokens, cost
 }
 
 func (s *Service) fetch(
@@ -436,6 +474,16 @@ func (s *Service) fetch(
 	if err != nil {
 		return nil, "", fmt.Errorf("digest: search: %w", err)
 	}
+	// Newest first: UIDs grow with arrival order, and the per-run limit must
+	// cover fresh mail before older backlog.
+	sort.SliceStable(uids, func(i, j int) bool {
+		left, leftErr := strconv.Atoi(uids[i])
+		right, rightErr := strconv.Atoi(uids[j])
+		if leftErr == nil && rightErr == nil {
+			return left > right
+		}
+		return uids[i] > uids[j]
+	})
 
 	var messages []domain.Message
 	local := make(map[string]bool)
@@ -448,7 +496,8 @@ func (s *Service) fetch(
 		}
 		message, err := mailbox.Fetch(ctx, uid)
 		if err != nil {
-			return nil, "", fmt.Errorf("digest: fetch %s: %w", uid, err)
+			s.deps.Logger(fmt.Sprintf("digest: skip uid %s: %v", uid, err))
+			continue
 		}
 		if message.MessageID != "" && seenIDs[message.MessageID] {
 			continue
@@ -550,7 +599,8 @@ func (s *Service) dailyCount(path string) (int, error) {
 		} `json:"daily"`
 	}
 	if err := json.Unmarshal(payload, &usage); err != nil {
-		return 0, fmt.Errorf("digest: parse usage: %w", err)
+		s.deps.Logger(fmt.Sprintf("digest: usage.json is broken, counting from zero: %v", err))
+		return 0, nil
 	}
 	if usage.Daily.Date != s.deps.Now().Format("2006-01-02") {
 		return 0, nil
@@ -558,7 +608,7 @@ func (s *Service) dailyCount(path string) (int, error) {
 	return usage.Daily.Emails, nil
 }
 
-func (s *Service) recordUsage(paths Paths, count int, source, model string) error {
+func (s *Service) recordUsage(paths Paths, count int, source, model string, tokens int, cost float64) error {
 	if paths.UsageJSON == "" {
 		return nil
 	}
@@ -568,6 +618,8 @@ func (s *Service) recordUsage(paths Paths, count int, source, model string) erro
 		"daily": map[string]any{
 			"date":   now.Format("2006-01-02"),
 			"emails": s.mustDaily(paths.UsageJSON) + count,
+			"tokens": tokens,
+			"cost":   cost,
 		},
 	}
 	payload, err := json.MarshalIndent(usage, "", "  ")
@@ -583,6 +635,8 @@ func (s *Service) recordUsage(paths Paths, count int, source, model string) erro
 			"model":    model,
 			"messages": count,
 			"source":   source,
+			"tokens":   tokens,
+			"cost":     cost,
 		})
 		file, err := os.OpenFile(paths.UsageLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 		if err == nil {
@@ -616,9 +670,9 @@ func filterByCutoff(items []domain.Item, cutoff string) []domain.Item {
 	return visible
 }
 
-func attach(items []domain.Item, messages []domain.Message) {
+func attach(items []domain.Item, messages []domain.Message, start int) {
 	for i := range items {
-		items[i].Index = i + 1
+		items[i].Index = start + i + 1
 		if i < len(messages) {
 			items[i].UID = messages[i].UID
 			items[i].MessageID = messages[i].MessageID
@@ -628,6 +682,17 @@ func attach(items []domain.Item, messages []domain.Message) {
 			}
 		}
 	}
+}
+
+func truncateRunes(value string, limit int) string {
+	if limit <= 0 {
+		return value
+	}
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return string(runes[:limit])
 }
 
 func countHigh(items []domain.Item) int {
@@ -668,18 +733,37 @@ func renderMarkdown(items []domain.Item, history []domain.HistoryEntry) string {
 	var builder strings.Builder
 	builder.WriteString("# Дайджест почты\n\n")
 	for _, item := range items {
-		fmt.Fprintf(&builder, "## %d. [%s] %s\n\n", item.Index, item.Importance, item.Subject)
-		fmt.Fprintf(&builder, "**От:** %s  \n", item.From)
-		fmt.Fprintf(&builder, "**Категория:** %s  \n", item.Category)
-		fmt.Fprintf(&builder, "**Суть:** %s  \n", item.Summary)
+		fmt.Fprintf(&builder, "## %d. [%s] %s\n\n", item.Index, item.Importance, mdSafe(item.Subject))
+		fmt.Fprintf(&builder, "**От:** %s  \n", mdSafe(item.From))
+		fmt.Fprintf(&builder, "**Категория:** %s  \n", mdSafe(string(item.Category)))
+		fmt.Fprintf(&builder, "**Суть:** %s  \n", mdSafe(item.Summary))
 		if item.Action != "" {
-			fmt.Fprintf(&builder, "**Что сделать:** %s  \n", item.Action)
+			fmt.Fprintf(&builder, "**Что сделать:** %s  \n", mdSafe(item.Action))
 		}
 		fmt.Fprintf(&builder, "[Открыть в Gmail](%s)\n\n", item.Link)
 	}
 	builder.WriteString("## Ранее обработанные\n\n")
 	for _, entry := range history {
-		fmt.Fprintf(&builder, "- [%s] %s\n", entry.Importance, entry.Subject)
+		fmt.Fprintf(&builder, "- [%s] %s\n", entry.Importance, mdSafe(entry.Subject))
 	}
 	return builder.String()
+}
+
+// mdSafe escapes Markdown control characters so mail text cannot inject links
+// or raw HTML when digest.md is opened in a Markdown renderer.
+func mdSafe(value string) string {
+	replacer := strings.NewReplacer(
+		"\\", "\\\\",
+		"`", "\\`",
+		"*", "\\*",
+		"_", "\\_",
+		"[", "\\[",
+		"]", "\\]",
+		"<", "&lt;",
+		">", "&gt;",
+		"#", "\\#",
+		"\n", " ",
+		"\r", " ",
+	)
+	return replacer.Replace(value)
 }

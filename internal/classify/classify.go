@@ -12,7 +12,7 @@ import (
 
 // Now returns the current time. Tests replace it to make relative date labels
 // deterministic.
-var Now = time.Now
+var clockNow = time.Now
 
 var (
 	// bounceWords match delivery failures.
@@ -84,7 +84,7 @@ func Local(messages []domain.Message) []domain.Item {
 	if len(messages) == 0 {
 		return nil
 	}
-	now := Now()
+	now := clockNow()
 	items := make([]domain.Item, 0, len(messages))
 	for position, message := range messages {
 		importance, category, action := rule(

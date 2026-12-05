@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -194,8 +195,24 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.LLM.BaseURL) == "" {
 		return errors.New("llm.base_url: укажите адрес API")
 	}
+	parsed, err := url.Parse(strings.TrimSpace(c.LLM.BaseURL))
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("llm.base_url: некорректный адрес %q", c.LLM.BaseURL)
+	}
+	if parsed.User != nil || parsed.Fragment != "" {
+		return errors.New("llm.base_url: логин в URL и fragment запрещены")
+	}
+	loopback := parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost" || parsed.Hostname() == "::1"
+	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && loopback) {
+		return fmt.Errorf("llm.base_url: нужен https, получено %q", parsed.Scheme)
+	}
 	if strings.TrimSpace(c.LLM.Model) == "" {
 		return errors.New("llm.model: укажите модель")
+	}
+	if host := strings.TrimSpace(c.IMAPHost); host == "" {
+		return errors.New("imap_host: укажите сервер")
+	} else if strings.Contains(host, "://") || strings.ContainsAny(host, " \t\r\n/:") {
+		return fmt.Errorf("imap_host: ожидается имя хоста без схемы и порта, получено %q", host)
 	}
 	return nil
 }

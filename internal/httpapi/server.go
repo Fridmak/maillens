@@ -111,7 +111,34 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /favicon.ico", s.handleFavicon)
 	mux.HandleFunc("GET /favicon.svg", s.handleFavicon)
 	mux.HandleFunc("GET /health", s.handleHealth)
-	return s.withLogging(mux)
+	return s.withSecurity(s.withLocalGuard(s.withLogging(mux)))
+}
+
+// withSecurity adds defense-in-depth headers to every response.
+func (s *Server) withSecurity(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header := w.Header()
+		header.Set("X-Frame-Options", "DENY")
+		header.Set("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
+		header.Set("X-Content-Type-Options", "nosniff")
+		header.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// withLocalGuard rejects requests whose Host is not this machine.
+//
+// GET endpoints need it as well: DNS rebinding makes a foreign page same-origin
+// with 127.0.0.1, and without the Host check it could read the digest and the
+// prompt even though POST requests are already protected.
+func (s *Server) withLocalGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !localRequest(r) {
+			writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -183,9 +210,9 @@ func (s *Server) handleSavePrompt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
-	payload, err := decodeJSON[promptPayload](r)
+	payload, err := decodeJSON[promptPayload](w, r)
 	if err != nil {
-		writeJSON(w, map[string]string{"status": "bad request"}, http.StatusBadRequest)
+		writeDecodeError(w, err)
 		return
 	}
 	cfg, err := s.deps.LoadConfig()
@@ -193,16 +220,15 @@ func (s *Server) handleSavePrompt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "config is not available"}, http.StatusInternalServerError)
 		return
 	}
+	instructions := ""
+	hasPrompt := false
 	if payload.Prompt != nil {
-		text := strings.TrimSpace(*payload.Prompt)
-		if text == "" {
+		instructions = strings.TrimSpace(*payload.Prompt)
+		if instructions == "" {
 			writeJSON(w, map[string]string{"status": "empty prompt"}, http.StatusBadRequest)
 			return
 		}
-		if err := s.deps.SaveInstructions(text); err != nil {
-			writeJSON(w, map[string]string{"status": "save failed", "detail": err.Error()}, http.StatusInternalServerError)
-			return
-		}
+		hasPrompt = true
 	}
 	if payload.Model != nil && strings.TrimSpace(*payload.Model) != "" {
 		cfg.LLM.Model = strings.TrimSpace(*payload.Model)
@@ -228,6 +254,12 @@ func (s *Server) handleSavePrompt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "save failed", "detail": err.Error()}, http.StatusInternalServerError)
 		return
 	}
+	if hasPrompt {
+		if err := s.deps.SaveInstructions(instructions); err != nil {
+			writeJSON(w, map[string]string{"status": "prompt save failed", "detail": err.Error()}, http.StatusInternalServerError)
+			return
+		}
+	}
 	writeJSON(w, map[string]any{"status": "saved", "cutoff": cfg.CutoffDate, "max_emails": cfg.MaxEmails}, http.StatusOK)
 }
 
@@ -240,8 +272,12 @@ func (s *Server) handleMark(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
-	payload, err := decodeJSON[markPayload](r)
-	if err != nil || strings.TrimSpace(payload.UID) == "" {
+	payload, err := decodeJSON[markPayload](w, r)
+	if err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if strings.TrimSpace(payload.UID) == "" {
 		writeJSON(w, map[string]string{"status": "no uid"}, http.StatusBadRequest)
 		return
 	}
@@ -280,7 +316,6 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "cooldown"}, http.StatusTooManyRequests)
 		return
 	}
-	s.lastRefresh = s.deps.Now()
 	s.mu.Unlock()
 	if s.deps.RunAsync == nil {
 		writeJSON(w, map[string]string{"status": "run is not configured"}, http.StatusInternalServerError)
@@ -294,6 +329,9 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "start failed", "detail": err.Error()}, http.StatusInternalServerError)
 		return
 	}
+	s.mu.Lock()
+	s.lastRefresh = s.deps.Now()
+	s.mu.Unlock()
 	writeJSON(w, map[string]string{"status": "started"}, http.StatusAccepted)
 }
 
@@ -306,9 +344,9 @@ func (s *Server) handleSelfcheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
-	payload, err := decodeJSON[selfcheckPayload](r)
+	payload, err := decodeJSON[selfcheckPayload](w, r)
 	if err != nil {
-		writeJSON(w, map[string]string{"status": "bad request"}, http.StatusBadRequest)
+		writeDecodeError(w, err)
 		return
 	}
 	if s.deps.Selfcheck == nil {
@@ -361,49 +399,94 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/assets/") || r.URL.Path == "/favicon.ico" {
 			return
 		}
-		s.deps.Logger(fmt.Sprintf("%s %s %s", r.Method, r.URL.Path, s.deps.Now().Sub(started)))
+		path := strings.Map(func(ch rune) rune {
+			if ch < 0x20 || ch == 0x7f {
+				return '?'
+			}
+			return ch
+		}, r.URL.Path)
+		if len(path) > 120 {
+			path = path[:120]
+		}
+		s.deps.Logger(fmt.Sprintf("%s %s %s", r.Method, path, s.deps.Now().Sub(started)))
 	})
 }
 
 // localRequest rejects foreign Origin and Host headers so a random website
 // cannot change settings or start a run through the browser.
+//
+// Host may arrive without a port (port 80), so the hostname is parsed with a
+// fallback; an empty or foreign hostname is rejected even without a port.
 func localRequest(r *http.Request) bool {
-	host := r.Host
-	allowed := map[string]bool{}
-	if host != "" {
-		allowed[host] = true
+	hostname, ok := localHostname(r.Host)
+	if !ok {
+		return false
 	}
 	if origin := r.Header.Get("Origin"); origin != "" {
 		parsed, err := url.Parse(origin)
 		if err != nil {
 			return false
 		}
-		if parsed.Host != host {
+		if parsed.Scheme != "http" && parsed.Scheme != "https" {
 			return false
 		}
-	}
-	if host == "" {
-		return false
-	}
-	hostname, _, err := net.SplitHostPort(host)
-	if err == nil && hostname != "127.0.0.1" && hostname != "localhost" {
-		return false
+		originHost, ok := localHostname(parsed.Host)
+		if !ok || originHost != hostname {
+			return false
+		}
 	}
 	return true
 }
 
-func decodeJSON[T any](r *http.Request) (T, error) {
+// localHostname returns the lowercase hostname when it points at this machine.
+func localHostname(host string) (string, bool) {
+	if host == "" {
+		return "", false
+	}
+	hostname := host
+	if parsed, _, err := net.SplitHostPort(host); err == nil {
+		hostname = parsed
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		hostname = strings.Trim(host, "[]")
+	} else if strings.Count(host, ":") > 1 {
+		// IPv6 literal without brackets cannot be verified safely.
+		return "", false
+	} else if strings.Contains(host, ":") {
+		// "host:port" with a non-numeric port is not a valid authority.
+		return "", false
+	}
+	hostname = strings.ToLower(strings.TrimSuffix(hostname, "."))
+	switch hostname {
+	case "127.0.0.1", "localhost", "::1":
+		return hostname, true
+	default:
+		return "", false
+	}
+}
+
+func decodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
 	var zero T
 	contentType := r.Header.Get("Content-Type")
 	if !strings.HasPrefix(contentType, "application/json") {
 		return zero, errors.New("content type must be application/json")
 	}
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 256*1024))
+	body := http.MaxBytesReader(w, r.Body, 256*1024)
+	decoder := json.NewDecoder(body)
 	var value T
 	if err := decoder.Decode(&value); err != nil {
 		return zero, err
 	}
 	return value, nil
+}
+
+// writeDecodeError maps a body error to 413 or 400.
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeJSON(w, map[string]string{"status": "too large"}, http.StatusRequestEntityTooLarge)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "bad request"}, http.StatusBadRequest)
 }
 
 func renderDigest(d domain.Digest) string {

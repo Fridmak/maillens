@@ -334,6 +334,19 @@ func (c *Client) command(ctx context.Context, format string, args ...any) ([]res
 	if _, err := io.WriteString(c.conn, tag+" "+command+"\r\n"); err != nil {
 		return nil, err
 	}
+	// Interrupt a blocking read as soon as the context is canceled; the next
+	// command resets the deadline, so the connection stays usable.
+	done := make(chan struct{})
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = c.conn.SetDeadline(time.Now())
+			case <-done:
+			}
+		}()
+	}
+	defer close(done)
 	var responses []response
 	for {
 		item, err := c.readResponse()

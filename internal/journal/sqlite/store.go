@@ -6,7 +6,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite" // pure-Go driver, works on Windows and Android
 
@@ -50,26 +53,33 @@ func Open(path string) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("sqlite: database path is empty")
 	}
-	db, err := sql.Open("sqlite", path)
+	if strings.ContainsAny(path, "?#") {
+		return nil, fmt.Errorf("sqlite: path must not contain '?' or '#': %s", path)
+	}
+	db, err := sql.Open("sqlite", dsn(path))
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: open %s: %w", path, err)
 	}
 	db.SetMaxOpenConns(1)
-	for _, pragma := range []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA foreign_keys=ON",
-	} {
-		if _, err := db.Exec(pragma); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("sqlite: %s: %w", pragma, err)
-		}
-	}
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite: apply schema: %w", err)
 	}
+	// The journal contains mail subjects and summaries; keep it user-only.
+	if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, os.ErrPermission) {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite: chmod %s: %w", path, err)
+	}
 	return &Store{db: db, path: path}, nil
+}
+
+// dsn builds a connection string with per-connection pragmas.
+//
+// PRAGMAs issued through Exec apply to one pooled connection only; putting them
+// in the DSN keeps WAL and busy_timeout after a reconnect.
+func dsn(path string) string {
+	return "file:" + filepath.ToSlash(path) +
+		"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 }
 
 // Close releases the database handle.
@@ -186,6 +196,7 @@ func markProcessed(ctx context.Context, exec executor, entry domain.HistoryEntry
 	if strings.TrimSpace(entry.UID) == "" {
 		return false, errors.New("sqlite: uid is empty")
 	}
+	entry.Processed = normalizeTime(entry.Processed)
 	var existingUID string
 	query := `SELECT uid FROM mails WHERE uid = ?`
 	args := []any{entry.UID}
@@ -196,15 +207,8 @@ func markProcessed(ctx context.Context, exec executor, entry domain.HistoryEntry
 	err := exec.QueryRowContext(ctx, query, args...).Scan(&existingUID)
 	switch {
 	case err == nil:
-		if _, err := exec.ExecContext(ctx, `
-			UPDATE mails SET
-				message_id = CASE WHEN message_id = '' THEN ? ELSE message_id END,
-				summary    = CASE WHEN summary = '' THEN ? ELSE summary END,
-				action     = CASE WHEN action = '' THEN ? ELSE action END,
-				link       = CASE WHEN link = '' THEN ? ELSE link END
-			WHERE uid = ?`,
-			entry.MessageID, entry.Summary, entry.Action, entry.Link, existingUID); err != nil {
-			return false, fmt.Errorf("sqlite: update %s: %w", existingUID, err)
+		if err := enrichRow(ctx, exec, existingUID, entry); err != nil {
+			return false, err
 		}
 		return false, nil
 	case errors.Is(err, sql.ErrNoRows):
@@ -212,14 +216,51 @@ func markProcessed(ctx context.Context, exec executor, entry domain.HistoryEntry
 			INSERT INTO mails(uid, message_id, subject, from_addr, mail_date, importance,
 			                  category, summary, action, link, processed_at)
 			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			entry.UID, entry.MessageID, entry.Subject, "", entry.Date, string(entry.Importance),
+			entry.UID, entry.MessageID, entry.Subject, entry.From, entry.Date, string(entry.Importance),
 			string(entry.Category), entry.Summary, entry.Action, entry.Link, entry.Processed); err != nil {
+			// A concurrent writer may have inserted the same Message-ID under a
+			// different uid between the SELECT and the INSERT.
+			var conflictUID string
+			lookupErr := exec.QueryRowContext(ctx,
+				`SELECT uid FROM mails WHERE message_id = ? AND message_id <> ''`,
+				entry.MessageID).Scan(&conflictUID)
+			if entry.MessageID != "" && lookupErr == nil {
+				if err := enrichRow(ctx, exec, conflictUID, entry); err != nil {
+					return false, err
+				}
+				return false, nil
+			}
 			return false, fmt.Errorf("sqlite: insert %s: %w", entry.UID, err)
 		}
 		return true, nil
 	default:
 		return false, fmt.Errorf("sqlite: lookup %s: %w", entry.UID, err)
 	}
+}
+
+// enrichRow fills empty fields of an existing record without overwriting data.
+func enrichRow(ctx context.Context, exec executor, uid string, entry domain.HistoryEntry) error {
+	if _, err := exec.ExecContext(ctx, `
+		UPDATE mails SET
+			message_id = CASE WHEN message_id = '' THEN ? ELSE message_id END,
+			summary    = CASE WHEN summary = '' THEN ? ELSE summary END,
+			action     = CASE WHEN action = '' THEN ? ELSE action END,
+			link       = CASE WHEN link = '' THEN ? ELSE link END,
+			from_addr  = CASE WHEN from_addr = '' THEN ? ELSE from_addr END
+		WHERE uid = ?`,
+		entry.MessageID, entry.Summary, entry.Action, entry.Link, entry.From, uid); err != nil {
+		return fmt.Errorf("sqlite: update %s: %w", uid, err)
+	}
+	return nil
+}
+
+// normalizeTime stores timestamps in UTC so lexical ordering matches time order.
+func normalizeTime(value string) string {
+	moment, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return value
+	}
+	return moment.UTC().Format(time.RFC3339)
 }
 
 // AddProcessed stores several records in one transaction.
@@ -247,7 +288,7 @@ func (s *Store) AddProcessed(ctx context.Context, entries []domain.HistoryEntry)
 
 // History returns the newest records first.
 func (s *Store) History(ctx context.Context, limit int) ([]domain.HistoryEntry, error) {
-	query := `SELECT uid, message_id, subject, mail_date, importance, category,
+	query := `SELECT uid, message_id, subject, from_addr, mail_date, importance, category,
 	                 summary, action, link, processed_at
 	          FROM mails ORDER BY processed_at DESC, uid DESC`
 	args := []any{}
@@ -264,7 +305,7 @@ func (s *Store) History(ctx context.Context, limit int) ([]domain.HistoryEntry, 
 	for rows.Next() {
 		var entry domain.HistoryEntry
 		var messageID sql.NullString
-		if err := rows.Scan(&entry.UID, &messageID, &entry.Subject, &entry.Date,
+		if err := rows.Scan(&entry.UID, &messageID, &entry.Subject, &entry.From, &entry.Date,
 			&entry.Importance, &entry.Category, &entry.Summary, &entry.Action,
 			&entry.Link, &entry.Processed); err != nil {
 			return nil, fmt.Errorf("sqlite: scan history: %w", err)
@@ -294,21 +335,42 @@ func (s *Store) Count(ctx context.Context) (int, error) {
 // A non-empty database is left untouched, so the import is safe to run on every
 // start: it only happens once, right after the migration.
 func (s *Store) ImportState(ctx context.Context, state domain.State) (int, error) {
-	count, err := s.Count(ctx)
-	if err != nil {
-		return 0, err
-	}
-	if count > 0 || len(state.Seen) == 0 {
+	if len(state.Seen) == 0 {
 		return 0, nil
 	}
-	inserted, err := s.AddProcessed(ctx, state.Seen)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return inserted, err
+		return 0, fmt.Errorf("sqlite: begin import: %w", err)
 	}
-	if state.UIDValidity != "" {
-		if err := s.SetUIDValidity(ctx, state.UIDValidity); err != nil {
+	defer func() { _ = tx.Rollback() }()
+
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM mails`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("sqlite: count import: %w", err)
+	}
+	if count > 0 {
+		return 0, nil
+	}
+	inserted := 0
+	for _, entry := range state.Seen {
+		created, err := markProcessed(ctx, tx, entry)
+		if err != nil {
 			return inserted, err
 		}
+		if created {
+			inserted++
+		}
+	}
+	if state.UIDValidity != "" {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO meta(key, value) VALUES('uidvalidity', ?)
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			state.UIDValidity); err != nil {
+			return inserted, fmt.Errorf("sqlite: import uidvalidity: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return inserted, fmt.Errorf("sqlite: commit import: %w", err)
 	}
 	return inserted, nil
 }

@@ -333,6 +333,41 @@ func TestValidate(t *testing.T) {
 			mutate:  func(c *Config) { c.LLM.Model = "" },
 			wantErr: "model",
 		},
+		{
+			name:    "base url plain http",
+			mutate:  func(c *Config) { c.LLM.BaseURL = "http://api.example.com/v1" },
+			wantErr: "https",
+		},
+		{
+			name:    "base url loopback http allowed",
+			mutate:  func(c *Config) { c.LLM.BaseURL = "http://127.0.0.1:8080/v1" },
+			wantErr: "",
+		},
+		{
+			name:    "base url userinfo",
+			mutate:  func(c *Config) { c.LLM.BaseURL = "https://user:pass@api.example.com/v1" },
+			wantErr: "base_url",
+		},
+		{
+			name:    "base url fragment",
+			mutate:  func(c *Config) { c.LLM.BaseURL = "https://api.example.com/v1#frag" },
+			wantErr: "base_url",
+		},
+		{
+			name:    "imap host with scheme",
+			mutate:  func(c *Config) { c.IMAPHost = "imaps://imap.gmail.com" },
+			wantErr: "imap_host",
+		},
+		{
+			name:    "imap host with port",
+			mutate:  func(c *Config) { c.IMAPHost = "imap.gmail.com:993" },
+			wantErr: "imap_host",
+		},
+		{
+			name:    "imap host valid",
+			mutate:  func(c *Config) { c.IMAPHost = "imap.gmail.com" },
+			wantErr: "",
+		},
 	}
 
 	for _, tt := range tests {

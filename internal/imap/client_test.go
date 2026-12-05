@@ -454,7 +454,7 @@ func TestFetchMissingSubject(t *testing.T) {
 	if message.Subject != "(без темы)" {
 		t.Fatalf("subject = %q", message.Subject)
 	}
-	wantLink := gmailSearchBase + url.QueryEscape("(без темы)")
+	wantLink := gmailSearchBase + strings.ReplaceAll(url.QueryEscape("(без темы)"), "+", "%20")
 	if message.Link != wantLink {
 		t.Fatalf("link = %q, want %q", message.Link, wantLink)
 	}

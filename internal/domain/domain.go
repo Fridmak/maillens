@@ -129,6 +129,7 @@ type HistoryEntry struct {
 	UID        string     `json:"uid"`
 	MessageID  string     `json:"message_id,omitempty"`
 	Subject    string     `json:"subject"`
+	From       string     `json:"from,omitempty"`
 	Date       string     `json:"date"`
 	Importance Importance `json:"importance"`
 	Category   Category   `json:"category"`
@@ -167,6 +168,7 @@ func (i Item) ToHistory(processed time.Time) HistoryEntry {
 		UID:        i.UID,
 		MessageID:  i.MessageID,
 		Subject:    i.Subject,
+		From:       i.From,
 		Date:       i.Date,
 		Importance: i.Importance,
 		Category:   i.Category,

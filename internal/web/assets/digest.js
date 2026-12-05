@@ -56,6 +56,24 @@
     return text.length > limit ? text.slice(0, limit - 1).trim() + '…' : text;
   }
 
+  // safeLink accepts only Gmail HTTPS links; anything else becomes a no-op.
+  function safeLink(value) {
+    try {
+      var url = new URL(String(value || ''), location.origin);
+      if (url.protocol === 'https:' && url.hostname === 'mail.google.com') {
+        return url.href;
+      }
+    } catch (error) { /* invalid URL */ }
+    return '#';
+  }
+
+  function cssEscape(value) {
+    if (window.CSS && typeof CSS.escape === 'function') {
+      return CSS.escape(String(value));
+    }
+    return String(value).replace(/["\\\]\[]/g, '\\$&');
+  }
+
   function parseFrom(raw) {
     var match = /^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/.exec(String(raw || ''));
     if (match) {
@@ -165,7 +183,7 @@
         '<p class="card-summary">' + esc(item.summary) + '</p>' +
         action +
         '<div class="card-actions">' +
-          '<a class="btn btn-primary" href="' + esc(item.link) + '" target="_blank" rel="noopener">' +
+          '<a class="btn btn-primary" href="' + esc(safeLink(item.link)) + '" target="_blank" rel="noopener">' +
             ICONS.gmail + 'Открыть в Gmail</a>' +
           mark +
         '</div>' +
@@ -197,7 +215,7 @@
         '<p class="action-text">' + esc(entry.action) + '</p></div>';
     }
     var link = entry.link || ('https://mail.google.com/mail/u/0/#search/' + encodeURIComponent(entry.subject));
-    parts += '<div class="card-actions"><a class="btn btn-primary" href="' + esc(link) +
+    parts += '<div class="card-actions"><a class="btn btn-primary" href="' + esc(safeLink(link)) +
       '" target="_blank" rel="noopener">' + ICONS.gmail + 'Открыть в Gmail</a></div>';
     return '<li class="h-wrap"><details class="h-item">' + head +
       '<div class="h-body">' + parts + '</div></details></li>';
@@ -243,7 +261,7 @@
     list.innerHTML = shown.map(cardHtml).join('');
 
     Object.keys(open).forEach(function (uid) {
-      var card = list.querySelector('details[data-uid="' + uid + '"]');
+      var card = list.querySelector('details[data-uid="' + cssEscape(uid) + '"]');
       if (card) card.open = true;
     });
 

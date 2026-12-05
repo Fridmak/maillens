@@ -1,7 +1,7 @@
 # MailLens Go — архитектура
 
-Порт Python-версии MailLens на Go. Только стандартная библиотека, без внешних зависимостей.
-Модуль: `maillens`. Go 1.27.
+Порт Python-версии MailLens на Go. Стандартная библиотека и `modernc.org/sqlite` (чистый Go, без cgo).
+Модуль: `github.com/Fridmak/maillens`. Go 1.27.4.
 
 ## Правила
 
@@ -42,20 +42,20 @@
 ```go
 // imap
 type Options struct { Host string; Port int; Email, Password string; Timeout time.Duration }
-type Client interface {
-    SelectINBOX(ctx context.Context) (uidValidity string, err error)
-    SearchUnseenSince(ctx context.Context, since time.Time) ([]string, error)
-    Fetch(ctx context.Context, uid string) (domain.Message, error)
-    Close() error
-}
-func Dial(ctx context.Context, opts Options) (*Client, error) // *Client реализует интерфейс
+// imap: concrete *Client implements the digest.Mailbox interface, which is
+// declared by the consumer.
+func Dial(ctx context.Context, opts Options) (*imap.Client, error)
+func (c *imap.Client) SelectINBOX(ctx context.Context) (uidValidity string, err error)
+func (c *imap.Client) SearchUnseenSince(ctx context.Context, since time.Time) ([]string, error)
+func (c *imap.Client) Fetch(ctx context.Context, uid string) (domain.Message, error)
+func (c *imap.Client) Close() error
 
 // llm
 type Options struct { BaseURL, APIKey, Model string; MaxTokens int; Timeout time.Duration }
 type Result struct { Content string; Usage Usage; Cost float64 }
 func New(opts Options) *Client
 func (c *Client) Complete(ctx context.Context, prompt string) (Result, error) // повтор с удвоенным MaxTokens
-func ParseItems(content string, count int) ([]domain.Item, error)             // строгая валидация
+func ParseItems(content string, messages []domain.Message) ([]domain.Item, error) // строгая валидация
 
 // prompt
 func LoadInstructions(path string) (string, error)

@@ -3,7 +3,7 @@
 Локальный дайджест Gmail: читает непрочитанные письма по IMAP, разбирает их через
 LLM и показывает страницу с важностью, кратким содержанием и действиями.
 
-Порт Python-версии на Go. Только стандартная библиотека, без внешних зависимостей.
+Порт Python-версии на Go. Стандартная библиотека плюс единственная зависимость — чистый Go-драйвер `modernc.org/sqlite` (без cgo).
 
 ## Возможности
 
@@ -24,6 +24,25 @@ LLM и показывает страницу с важностью, кратки
 - `usage.json` и `usage.log` — расход и дневной лимит.
 
 Драйвер — `modernc.org/sqlite`, чистый Go без cgo: работает на Windows и собирается под Android.
+
+Каталог данных по умолчанию — папка проекта. Если она синхронизируется (OneDrive, Dropbox), укажи отдельный локальный каталог:
+
+```powershell
+setx MAILLENS_DATA_DIR "$env:LOCALAPPDATA\MailLens\data"
+```
+
+Тогда `maillens.db`, `output/`, `usage.*`, `dashboard.log` и `run.lock` будут лежать там, а `config.json` и `prompt.txt` останутся в проекте.
+
+## Безопасность
+
+- Сервер слушает только `127.0.0.1`; все маршруты, включая GET, отклоняют чужой `Host` и `Origin` (защита от DNS rebinding).
+- Ответы получают `X-Frame-Options: DENY` и `Content-Security-Policy: frame-ancestors 'none'`, поэтому встроить интерфейс в iframe нельзя.
+- `llm.base_url` обязан быть `https`, кроме loopback; редирект на другой хост или на `http` запрещён. Ключ API не уйдёт по открытому каналу.
+- Текст письма помечен как недоверенные данные: модели явно сказано не выполнять инструкции из тела, а строки, имитирующие `Письмо N`, `От:`, `Тема:`, экранируются.
+- `body_chars` применяется до отправки в модель, лишний текст не уходит.
+- `digest.js` принимает только ссылки `https://mail.google.com`, Markdown-файл экранируется.
+- Дочерние процессы PowerShell не наследуют `GMAIL_APP_PASSWORD` и `OPENCODE_API_KEY`.
+- `maillens.db` создаётся с правами только для пользователя; SQLite в режиме WAL, все запросы параметризованы.
 
 ## Скрипты
 
@@ -80,11 +99,12 @@ go test ./... -coverprofile coverage.out
 go tool cover -func coverage.out
 ```
 
-Текущее покрытие: 84% по модулю. По пакетам: domain 100, classify 100, llm 97.7,
-notify 97.2, web 94.5, state 93.6, secrets 92.9, config/prompt 90.3, imap 90.1,
-platform 83.7, digest 82.9, httpapi 77.3, app 70.
+Текущее покрытие: 81% по модулю. По пакетам: domain 100, classify 100, notify 98.9,
+web 94.4, secrets 92.9, prompt 92.3, state 92.6, imap 90.2, llm 90.2, config 89.3,
+psrun 87.1, digest 83.0, sqlite 79.8, httpapi 76.2, app 70.4, platform 70.2.
 
-`go test -race` требует cgo и в этом окружении недоступен.
+`go test -race` требует cgo и в этом окружении недоступен. Гонки закрыты мьютексом
+сервиса и RWMutex конфигурации, конкурентные сценарии описаны в тестах.
 
 ## Структура
 

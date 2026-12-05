@@ -85,6 +85,9 @@ func (a *Autostart) EnsureShortcutTarget(target, arguments, workDir, startupDir 
 	if strings.TrimSpace(workDir) == "" {
 		return errors.New("platform: working directory is required")
 	}
+	if !asciiOnly(target) || !asciiOnly(arguments) || !asciiOnly(workDir) || !asciiOnly(startup) {
+		return errors.New("platform: shortcut values must be ASCII; use the ASCII launcher")
+	}
 	if err := os.MkdirAll(startup, 0o755); err != nil {
 		return fmt.Errorf("platform: create startup directory %s: %w", startup, err)
 	}
@@ -120,6 +123,9 @@ func (a *Autostart) EnsureShortcut(projectDir, startupDir string) error {
 	}
 	config := filepath.Join(project, configName)
 	arguments := `--config "` + config + `"`
+	if !asciiOnly(project) || !asciiOnly(target) || !asciiOnly(config) {
+		return errors.New("platform: Windows shortcut values must be ASCII; use the ASCII launcher")
+	}
 	runner := a.Runner
 	if runner == nil {
 		runner = a.runPowerShell
@@ -203,6 +209,16 @@ func shortcutScript(shortcut, target, arguments, workDir string) string {
 // psQuote wraps value in single quotes and doubles embedded apostrophes.
 func psQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+// asciiOnly reports whether every character is ASCII.
+func asciiOnly(value string) bool {
+	for _, ch := range value {
+		if ch > 127 {
+			return false
+		}
+	}
+	return true
 }
 
 // runPowerShell executes script with the configured PowerShell executable.
