@@ -36,12 +36,20 @@ func run() error {
 		install    = flag.Bool("install-autostart", false, "create the Startup shortcut")
 		remove     = flag.Bool("remove-autostart", false, "remove the Startup shortcut")
 		showVer    = flag.Bool("version", false, "print the build version and exit")
+		focus      = flag.Bool("focus", false, "focus the running app window")
 	)
 	flag.Parse()
 
 	if *showVer {
 		fmt.Println(versionInfo())
 		return nil
+	}
+	if *focus {
+		focusMailLens(flag.Args())
+		return nil
+	}
+	if err := registerProtocol(); err != nil {
+		fmt.Fprintln(os.Stderr, "maillens: register protocol:", err)
 	}
 
 	application, err := app.Build(*configPath, app.WithVersion(version))

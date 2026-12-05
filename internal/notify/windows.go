@@ -87,10 +87,7 @@ func toastScript(title, message, url string) string {
 		title = "MailLens"
 	}
 	message = singleLine(message)
-	link := ""
-	if validToastURL(url) {
-		link = strings.TrimSpace(url)
-	}
+	link := toastLink(url)
 
 	var xml strings.Builder
 	xml.WriteString("<toast")
@@ -182,6 +179,25 @@ func singleLine(value string) string {
 		}
 	}
 	return strings.TrimSpace(out.String())
+}
+
+// toastLink turns a loopback digest URL into the maillens:// handler, so a
+// toast click focuses the running app window instead of opening a browser.
+// External http(s) links stay untouched.
+func toastLink(raw string) string {
+	text := strings.TrimSpace(raw)
+	if !validToastURL(text) {
+		return ""
+	}
+	parsed, err := url.Parse(text)
+	if err != nil {
+		return ""
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if parsed.Scheme == "http" && (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+		return "maillens://open?url=" + url.QueryEscape(text)
+	}
+	return text
 }
 
 // validToastURL reports whether url can be a protocol activation target.

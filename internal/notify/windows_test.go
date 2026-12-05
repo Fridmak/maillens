@@ -58,6 +58,22 @@ func TestWindowsNotifyBuildsToastScript(t *testing.T) {
 	}
 }
 
+func TestWindowsNotifyLoopbackUsesAppProtocol(t *testing.T) {
+	var script string
+	calls := 0
+	notifier := captureRunner(&script, &calls)
+	if err := notifier.Notify("Почта", "Открыть", "http://127.0.0.1:47821/"); err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	want := `launch="maillens://open?url=http%3A%2F%2F127.0.0.1%3A47821%2F"`
+	if !strings.Contains(script, want) {
+		t.Fatalf("toast script does not use the app protocol: %s", script)
+	}
+	if strings.Contains(script, `launch="http://127.0.0.1`) {
+		t.Fatal("toast still launches the browser URL")
+	}
+}
+
 func TestWindowsNotifyWithoutURL(t *testing.T) {
 	var script string
 	calls := 0
