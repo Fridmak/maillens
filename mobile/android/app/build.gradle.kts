@@ -7,6 +7,27 @@ plugins {
 val versionNameOverride = providers.gradleProperty("versionName").orNull
 val versionCodeOverride = providers.gradleProperty("versionCode").orNull?.toIntOrNull()
 
+// Tag builds decode the permanent release keystore from GitHub Secrets and
+// pass its path and credentials through the environment. Branch builds stay
+// debug-signed and do not need these values.
+val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+val releaseKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
+val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+val hasReleaseSigning = listOf(
+    releaseKeystorePath,
+    releaseKeystorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword,
+).all { !it.isNullOrBlank() }
+
+if (System.getenv("MAILLENS_REQUIRE_RELEASE_SIGNING") == "true" && !hasReleaseSigning) {
+    throw IllegalStateException(
+        "Release signing is required: set ANDROID_KEYSTORE_PATH, " +
+            "ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD",
+    )
+}
+
 android {
     namespace = "com.fridmak.maillens"
     compileSdk = 35
@@ -23,10 +44,24 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword!!
+                this.keyAlias = releaseKeyAlias!!
+                this.keyPassword = releaseKeyPassword!!
+            }
+        }
+    }
+
     buildTypes {
-        release {
+        getByName("release") {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

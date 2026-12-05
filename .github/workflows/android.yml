@@ -18,6 +18,20 @@ on:
         required: false
         type: string
         default: ""
+      release:
+        description: "Build a signed release APK instead of a debug APK"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
   workflow_dispatch:
   push:
     branches: [main, develop, mobile]
@@ -110,11 +124,28 @@ jobs:
           gomobile bind -target=android/arm64 -androidapi 26 \
             -o mobile/android/app/libs/maillens.aar ./mobile
 
-      - name: Build the debug APK
+      - name: Decode release keystore
+        if: inputs.release
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "ANDROID_KEYSTORE_BASE64 is not set" >&2
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/maillens-release.jks"
+          chmod 600 "$RUNNER_TEMP/maillens-release.jks"
+
+      - name: Build the APK
         if: steps.probe.outputs.present == 'true'
         env:
           VERSION_NAME: ${{ inputs.version_name }}
           VERSION_CODE: ${{ inputs.version_code }}
+          ANDROID_KEYSTORE_PATH: ${{ inputs.release && format('{0}/maillens-release.jks', runner.temp) || '' }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          MAILLENS_REQUIRE_RELEASE_SIGNING: ${{ inputs.release }}
         run: |
           echo "sdk.dir=$ANDROID_HOME" > mobile/android/local.properties
           chmod +x mobile/android/gradlew
@@ -122,23 +153,33 @@ jobs:
           args=()
           if [ -n "$VERSION_NAME" ]; then args+=("-PversionName=$VERSION_NAME"); fi
           if [ -n "$VERSION_CODE" ]; then args+=("-PversionCode=$VERSION_CODE"); fi
-          ./gradlew assembleDebug --no-daemon "${args[@]}"
+          if [ "${{ inputs.release }}" = "true" ]; then
+            ./gradlew assembleRelease --no-daemon "${args[@]}"
+          else
+            ./gradlew assembleDebug --no-daemon "${args[@]}"
+          fi
 
       - name: Collect the APK and checksum
         if: steps.probe.outputs.present == 'true'
         run: |
-          apk="$(find mobile/android/app/build/outputs/apk/debug -name '*.apk' -print -quit)"
+          if [ "${{ inputs.release }}" = "true" ]; then
+            apk="$(find mobile/android/app/build/outputs/apk/release -name 'app-release.apk' -print -quit)"
+            name="maillens-release.apk"
+          else
+            apk="$(find mobile/android/app/build/outputs/apk/debug -name 'app-debug.apk' -print -quit)"
+            name="maillens-debug.apk"
+          fi
           if [ -z "$apk" ]; then
             echo "Gradle did not produce an APK"
             exit 1
           fi
           mkdir -p dist
-          cp "$apk" dist/maillens-debug.apk
+          cp "$apk" "dist/$name"
           (
             cd dist
-            sha256sum maillens-debug.apk > maillens-debug.apk.sha256
+            sha256sum "$name" > "$name.sha256"
           )
-          echo "APK: $(du -h dist/maillens-debug.apk | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+          echo "APK: $(du -h "dist/$name" | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the APK
         if: steps.probe.outputs.present == 'true'

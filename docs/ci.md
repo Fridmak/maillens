@@ -9,7 +9,7 @@ workflows run on GitHub-hosted runners.
 | File | Trigger | Purpose |
 |---|---|---|
 | `.github/workflows/ci.yml` | push and pull request to `main`, `develop` and the short-lived `mobile` branch, manual dispatch, reusable call | Checks, tests, security scans, quality gate and server binaries |
-| `.github/workflows/android.yml` | push and pull request touching `mobile/**` or `scripts/android/**`, manual dispatch, reusable call | arm64 debug APK, conditional on the Android project being present |
+| `.github/workflows/android.yml` | push and pull request touching `mobile/**` or `scripts/android/**`, manual dispatch, reusable call | arm64 debug APK on branches, signed release APK on tags |
 | `.github/workflows/release.yml` | push of a `v*` tag on `main` | Runs `ci.yml` and `android.yml`, then publishes a GitHub Release |
 | `.github/dependabot.yml` | weekly | Updates pinned actions and Go modules |
 
@@ -35,9 +35,14 @@ pull request because `release.yml` calls `ci.yml` instead of duplicating it.
   cannot publish a release.
 - `versionName` for the Android APK comes from the tag (`v1.0.0` becomes
   `1.0.0`), and `versionCode` comes from the workflow run number, so every
-  release is installable over the previous one.
-- The desktop binaries and the APK are attached to the GitHub Release together
-  with a combined `SHA256SUMS`.
+  release has a higher version than the previous one.
+- Tag builds are signed with the permanent Android release keystore from
+  GitHub Secrets. Branch builds stay debug-signed and are never attached to a
+  release. The first switch from a debug-signed install to the release key
+  requires one uninstall; later releases update in place because the key and
+  `applicationId` stay the same.
+- The desktop binaries and the signed APK are attached to the GitHub Release
+  together with a combined `SHA256SUMS`.
 
 ## Stages
 
@@ -48,7 +53,7 @@ pull request because `release.yml` calls `ci.yml` instead of duplicating it.
 | 3. Security | `security` | staticcheck, gosec, govulncheck, gitleaks | staticcheck must pass; other findings go to the gate |
 | 4. Quality gate | `quality` | `scripts/ci/quality.py` on downloaded artifacts | Thresholds below |
 | 5. Build | `build` | `scripts/ci/build.sh` | Four binaries and SHA256SUMS |
-| 5. Android | `android.yml` | gomobile, Android SDK/NDK, Gradle | Debug APK when the project exists |
+| 5. Android | `android.yml` | gomobile, Android SDK/NDK, Gradle | Debug APK on branches, signed release APK on tags |
 | 6. Release | `release` | `gh release` with `GITHUB_TOKEN` | Tagged release with assets |
 
 ### Thresholds
@@ -145,21 +150,43 @@ writes a combined `SHA256SUMS` and attaches the files to the GitHub Release.
 
 ## Android
 
-The Android sources live on the short-lived `mobile` branch. The workflow checks
-for `mobile/android/app/build.gradle.kts`:
+The workflow checks for `mobile/android/app/build.gradle.kts`:
 
-- when the file is absent, the job stays green, writes an explicit note to the
-  step summary and uploads no APK;
-- when the file is present, it installs JDK 17, the Android SDK, NDK
-  27.2.12479018 and gomobile, builds the arm64 AAR, runs
-  `./gradlew assembleDebug` and uploads the debug APK.
+- when the file is absent, the job stays green, writes a note to the step
+  summary and uploads no APK;
+- on branch pushes it installs JDK 17, the Android SDK, NDK 27.2.12479018 and
+  gomobile, builds the arm64 AAR and runs `./gradlew assembleDebug`;
+- when called from `release.yml` with `release: true`, it decodes the release
+  keystore from secrets and runs `./gradlew assembleRelease`.
 
-After `mobile` is merged, the APK is built automatically on Android changes and
-attached to every tag. `release.yml` passes the tag as `versionName` and the run
-number as `versionCode`. The APK is debug signed, arm64 only and is not intended
-for Google Play. A stable release key can be added later through GitHub Secrets
-without changing the workflow structure; until then, treat the attached APK as a
-personal build, not a Play-ready artifact.
+`release.yml` passes the tag as `versionName` and the run number as
+`versionCode`. The signed APK is uploaded as `maillens-release.apk`, attached to
+the GitHub Release and covered by `SHA256SUMS`. It is arm64 only and is not
+intended for Google Play.
+
+## Android signing
+
+The permanent release key is stored outside the repository. The workflow uses
+four repository secrets:
+
+| Secret | Content |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | base64 of the PKCS12 keystore |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore password |
+| `ANDROID_KEY_ALIAS` | key alias, `maillens` |
+| `ANDROID_KEY_PASSWORD` | key password |
+
+The tag build decodes the keystore to a temporary file, sets
+`ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
+`ANDROID_KEY_PASSWORD` and `MAILLENS_REQUIRE_RELEASE_SIGNING=true`, then runs
+`assembleRelease`. Gradle fails instead of producing an unsigned APK if the
+signing values are missing.
+
+Keep the keystore and its password backed up. Losing them makes future updates
+impossible for an already installed app. The first transition from a
+debug-signed APK to the release key requires one uninstall; after that, updates
+install over the previous release because the key and `applicationId` match and
+`versionCode` increases.
 
 ## Permissions
 
@@ -186,9 +213,11 @@ GitHub Code Security for the repository.
   verifies its module.
 - **gitleaks scans the reachable git history**, not only the working tree. A
   secret that was committed earlier and later removed still fails the gate.
-- **Android is conditional by design.** Before the `mobile` merge there is
-  nothing to build. The job and the release summary say so explicitly; the
-  pipeline does not pretend an APK exists.
+- **Android signing is permanent.** Branch APKs are debug-signed and are not
+  release artifacts. Tag APKs use the release keystore from GitHub Secrets. If
+  the keystore is lost, an installed app cannot be updated; back it up outside
+  the repository. The first switch from a debug-signed install requires one
+  uninstall.
 - **The Windows binaries are cross-compiled and not executed in CI.** Linux
   tests exercise the same Go code, but Windows-only features (toasts, Startup
   shortcut) are not covered by the workflow.

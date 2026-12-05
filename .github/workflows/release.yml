@@ -34,8 +34,10 @@ jobs:
     permissions:
       contents: read
     with:
+      release: true
       version_name: ${{ github.ref_name }}
       version_code: ${{ github.run_number }}
+    secrets: inherit
 
   release:
     name: Publish release
@@ -78,19 +80,13 @@ jobs:
         run: |
           mkdir -p dist
           cp artifacts/binaries/* dist/
-          if [ -f artifacts/android-apk/maillens-debug.apk ]; then
-            mkdir -p dist/android
-            cp artifacts/android-apk/* dist/android/
-            echo "Android APK is included in this release." >> "$GITHUB_STEP_SUMMARY"
-          else
-            {
-              echo "### Android APK is not attached"
-              echo
-              echo "The Android sources are not present in this ref."
-              echo "They live on the mobile branch and appear after the merge."
-              echo "See docs/ci.md."
-            } >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -f artifacts/android-apk/maillens-release.apk ]; then
+            echo "Signed Android release APK is missing" >&2
+            exit 1
           fi
+          mkdir -p dist/android
+          cp artifacts/android-apk/* dist/android/
+          echo "Signed Android APK is included in this release." >> "$GITHUB_STEP_SUMMARY"
           find dist -type f ! -name SHA256SUMS -print0 \
             | sort -z \
             | xargs -0 sha256sum > dist/SHA256SUMS
