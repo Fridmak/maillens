@@ -25,7 +25,7 @@ func FilterByCutoff(items []domain.Item, cutoff string) []domain.Item {
 // readDigest loads digest.json. A missing file returns os.ErrNotExist wrapped
 // with the path, so callers can distinguish it from a broken file.
 func readDigest(path string) (domain.Digest, error) {
-	payload, err := os.ReadFile(path)
+	payload, err := os.ReadFile(path) // #nosec G304 -- digest path from config
 	if errors.Is(err, os.ErrNotExist) {
 		return domain.Digest{}, fmt.Errorf("digest: %s: %w", path, os.ErrNotExist)
 	}

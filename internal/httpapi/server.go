@@ -31,7 +31,7 @@ const (
 	// sessionCookie carries the mobile session token after the first load.
 	sessionCookie = "maillens_session"
 	// tokenHeader bootstraps the session from the Android WebView.
-	tokenHeader = "X-Maillens-Token"
+	tokenHeader = "X-Maillens-Token" // #nosec G101 -- HTTP header name, not a secret
 )
 
 // Check is one diagnostic row shown on the check page.
@@ -156,7 +156,7 @@ func (s *Server) withToken(next http.Handler) http.Handler {
 			return
 		}
 		if tokenEqual(r.Header.Get(tokenHeader), s.token) {
-			http.SetCookie(w, &http.Cookie{
+			http.SetCookie(w, &http.Cookie{ // #nosec G124 -- loopback HTTP; HttpOnly and SameSite are set
 				Name:     sessionCookie,
 				Value:    s.token,
 				Path:     "/",

@@ -246,7 +246,7 @@ func fillMissing(dst *domain.HistoryEntry, src domain.HistoryEntry) {
 // into place. The temporary file is removed when any step fails.
 func writeFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("create directory %q: %w", dir, err)
 	}
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")

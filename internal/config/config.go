@@ -107,14 +107,14 @@ func Default() Config {
 		DailyEmailLimit:    120,
 		OpenBrowser:        true,
 		OpenOnNewMail:      false,
-		LLM: LLMConfig{
+		LLM: LLMConfig{ // #nosec G101 -- environment variable name, not a secret
 			BaseURL:    "https://opencode.ai/inference/go/v1",
 			APIKeyEnv:  "OPENCODE_API_KEY",
 			APIKeyFile: "",
 			Model:      defaultModel,
 			MaxTokens:  12000,
 		},
-		Telegram: TelegramConfig{
+		Telegram: TelegramConfig{ // #nosec G101 -- environment variable name, not a secret
 			BotTokenEnv: "TELEGRAM_BOT_TOKEN",
 			ChatID:      "",
 		},
@@ -132,7 +132,7 @@ func Load(path string) (Config, error) {
 	if strings.TrimSpace(path) == "" {
 		return cfg, errors.New("config: path is empty")
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- operator-configured local path
 	if err != nil {
 		return Default(), fmt.Errorf("config: read %q: %w", path, err)
 	}
@@ -254,7 +254,7 @@ func (c Config) CutoffTime() (time.Time, bool, error) {
 // into place. The temporary file is removed when any step fails.
 func writeFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("create directory %q: %w", dir, err)
 	}
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")

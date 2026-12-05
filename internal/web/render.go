@@ -83,7 +83,7 @@ func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
 		EmptyNote:  emptyNote,
 		History:    rows,
 		HasHistory: len(rows) > 0,
-		JS:         template.JS(digestJS),
+		JS:         template.JS(digestJS), // #nosec G203 -- trusted embedded script
 	}
 	return executePage("digest", page)
 }
@@ -167,8 +167,8 @@ func newHead(title string, nav []navLink, extraCSS string) pageHead {
 	return pageHead{
 		Title:    title,
 		Favicon:  faviconDataURI,
-		CSS:      template.CSS(digestCSS),
-		ExtraCSS: template.CSS(extraCSS),
+		CSS:      template.CSS(digestCSS), // #nosec G203 -- trusted embedded stylesheet
+		ExtraCSS: template.CSS(extraCSS),  // #nosec G203 -- trusted embedded stylesheet
 		Nav:      nav,
 	}
 }

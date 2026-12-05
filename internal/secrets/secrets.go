@@ -25,7 +25,7 @@ func Value(envName, filePath string) (string, error) {
 	if filePath == "" {
 		return "", ErrEmpty
 	}
-	payload, err := os.ReadFile(filePath)
+	payload, err := os.ReadFile(filePath) // #nosec G304 -- secret file path from config
 	if err != nil {
 		return "", fmt.Errorf("secrets: read %s: %w", filePath, err)
 	}

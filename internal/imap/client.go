@@ -116,23 +116,23 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		deadline = ctxDeadline
 	}
 	if err := raw.SetDeadline(deadline); err != nil {
-		raw.Close()
+		_ = raw.Close()
 		return nil, fmt.Errorf("imap: dial %s: %w", addr, err)
 	}
 	tlsConn := tls.Client(raw, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		raw.Close()
+		_ = raw.Close()
 		return nil, fmt.Errorf("imap: tls handshake %s: %w", addr, err)
 	}
 	client := newClient(tlsConn, timeout)
 	preauth, err := client.greet(ctx)
 	if err != nil {
-		client.conn.Close()
+		_ = client.conn.Close()
 		return nil, err
 	}
 	if !preauth {
 		if err := client.login(ctx, opts.Email, opts.Password); err != nil {
-			client.conn.Close()
+			_ = client.conn.Close()
 			return nil, err
 		}
 	}

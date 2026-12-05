@@ -88,7 +88,7 @@ func (a *Autostart) EnsureShortcutTarget(target, arguments, workDir, startupDir 
 	if !asciiOnly(target) || !asciiOnly(arguments) || !asciiOnly(workDir) || !asciiOnly(startup) {
 		return errors.New("platform: shortcut values must be ASCII; use the ASCII launcher")
 	}
-	if err := os.MkdirAll(startup, 0o755); err != nil {
+	if err := os.MkdirAll(startup, 0o750); err != nil {
 		return fmt.Errorf("platform: create startup directory %s: %w", startup, err)
 	}
 	shortcut := filepath.Join(startup, shortcutName)
@@ -110,7 +110,7 @@ func (a *Autostart) EnsureShortcut(projectDir, startupDir string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(startup, 0o755); err != nil {
+	if err := os.MkdirAll(startup, 0o750); err != nil {
 		return fmt.Errorf("platform: create startup directory %s: %w", startup, err)
 	}
 	shortcut := filepath.Join(startup, shortcutName)

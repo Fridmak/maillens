@@ -82,13 +82,14 @@ jobs:
         # pipefail is not the default in the runner shell.
         run: |
           set -o pipefail
-          go test -race -count=1 -covermode=atomic -coverprofile=coverage.out -json ./... 2>&1 | tee test-output.json
+          mkdir -p artifacts/test
+          go test -race -count=1 -covermode=atomic -coverprofile=artifacts/test/coverage.out -json ./... 2>&1 | tee artifacts/test/test-output.json
 
       - name: Convert results to JUnit and summary
         if: always()
         run: >
           python3 scripts/ci/go-junit.py
-          --input test-output.json
+          --input artifacts/test/test-output.json
           --junit artifacts/test/junit.xml
           --summary artifacts/test/test-summary.json
 
@@ -97,11 +98,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-results
-          path: |
-            coverage.out
-            test-output.json
-            artifacts/test/junit.xml
-            artifacts/test/test-summary.json
+          path: artifacts/test
           retention-days: 14
           if-no-files-found: warn
 
@@ -151,10 +148,11 @@ jobs:
 
       - name: Run gosec
         # -no-fail keeps findings as evidence. The quality gate fails the
-        # pipeline on high and critical findings.
+        # pipeline on high and critical findings. Tests are excluded because
+        # their fake keys are fixtures, not credentials.
         run: |
           mkdir -p artifacts/security
-          gosec -no-fail -fmt sarif -out artifacts/security/gosec.sarif ./...
+          gosec -no-fail -tests=false -fmt sarif -out artifacts/security/gosec.sarif ./...
 
       - name: Run govulncheck
         # govulncheck exits 3 when vulnerabilities are found. That exit code is
@@ -172,9 +170,11 @@ jobs:
 
       - name: Run gitleaks
         # --exit-code 0 keeps findings as evidence. The gate parses the SARIF
-        # and fails on any leak; a tool crash still fails this step.
+        # and fails on any leak; a tool crash still fails this step. The config
+        # allowlists test fixtures and masked documentation examples.
         run: |
           gitleaks git --no-banner --redact --exit-code 0 \
+            --config .gitleaks.toml \
             --report-format sarif \
             --report-path artifacts/security/gitleaks.sarif .
 

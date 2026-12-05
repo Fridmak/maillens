@@ -42,7 +42,7 @@ const faviconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 // faviconDataURI is the favicon as a data URI for the link element.
 //
 // Base64 avoids escaping a raw SVG inside an attribute value.
-var faviconDataURI = template.URL("data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(faviconSVG)))
+var faviconDataURI = template.URL("data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(faviconSVG))) // #nosec G203 -- trusted embedded SVG data URI
 
 // iconGmail is the envelope glyph used by "Открыть в Gmail".
 const iconGmail = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" ` +

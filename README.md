@@ -146,7 +146,7 @@ go test ./... -coverprofile coverage.out
 go tool cover -func coverage.out
 ```
 
-Текущее покрытие: 82.4% по модулю. По пакетам: classify 100, domain 100, notify 98.9,
+Текущее покрытие: 82.3% по модулю. По пакетам: classify 100, domain 100, notify 98.9,
 web 95.2, llm 94.1, secrets 95.5, prompt 92.3, state 92.6, imap 90.2, config 89.3,
 psrun 87.1, mobile 83.3, digest 83.0, httpapi 81.9, sqlite 79.8, app 73.2, platform 70.2.
 

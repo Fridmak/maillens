@@ -137,7 +137,7 @@ func run() error {
 }
 
 func openBrowser(url string) {
-	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	cmd := exec.Command("rundll32", "url.dll,FileProtocolHandler", url) // #nosec G204 -- fixed Windows handler
 	if err := cmd.Start(); err != nil {
 		return
 	}
@@ -159,7 +159,7 @@ func installAutostart(application *app.App) error {
 		return fmt.Errorf("resolve executable: %w", err)
 	}
 	installDir := filepath.Join(localAppData, "MailLens")
-	if err := os.MkdirAll(installDir, 0o755); err != nil {
+	if err := os.MkdirAll(installDir, 0o750); err != nil { // #nosec G703 -- path under LOCALAPPDATA
 		return fmt.Errorf("create install dir: %w", err)
 	}
 	configPath := application.ConfigPath()
@@ -168,12 +168,12 @@ func installAutostart(application *app.App) error {
 		"chcp 65001 >nul\r\n" +
 		"cd /d \"" + application.BaseDir() + "\"\r\n" +
 		"start \"\" \"" + executable + "\" --config \"" + configPath + "\"\r\n"
-	if err := os.WriteFile(launcher, []byte(content), 0o755); err != nil {
+	if err := os.WriteFile(launcher, []byte(content), 0o600); err != nil { // #nosec G703 -- path under LOCALAPPDATA
 		return fmt.Errorf("write launcher: %w", err)
 	}
 	startupDir := filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
 	commandProcessor := filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
-	if _, err := os.Stat(commandProcessor); err != nil {
+	if _, err := os.Stat(commandProcessor); err != nil { // #nosec G703 -- fixed system path
 		commandProcessor = "cmd.exe"
 	}
 	return platform.EnsureShortcutTarget(commandProcessor, `/c "`+launcher+`"`, installDir, startupDir)

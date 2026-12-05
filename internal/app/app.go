@@ -148,11 +148,11 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 	if dataDir == "" {
 		dataDir = baseDir
 	}
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil { // #nosec G703 -- data dir from config/env
 		return nil, fmt.Errorf("app: create data dir: %w", err)
 	}
 	outputDir := filepath.Join(dataDir, "output")
-	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+	if err := os.MkdirAll(outputDir, 0o750); err != nil { // #nosec G703 -- output dir under data dir
 		return nil, fmt.Errorf("app: create output dir: %w", err)
 	}
 
@@ -794,7 +794,7 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 	startup := filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "MailLens.lnk")
 	if runtime.GOOS != "windows" {
 		add("Автозапуск", true, "не используется на этой платформе")
-	} else if _, err := os.Stat(startup); err != nil {
+	} else if _, err := os.Stat(startup); err != nil { // #nosec G703 -- fixed Startup path
 		add("Автозапуск", false, "ярлык не найден")
 	} else {
 		add("Автозапуск", true, startup)

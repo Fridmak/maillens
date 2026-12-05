@@ -114,7 +114,7 @@ func Active(path string, stale time.Duration) bool {
 // The file is closed before returning, so the caller can remove it on Windows
 // where an open file cannot be deleted.
 func createLock(path string) (*Lock, error) {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- local run lock path
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +133,7 @@ func createLock(path string) (*Lock, error) {
 
 // readPID returns the PID recorded in a lock file, or "unknown".
 func readPID(path string) string {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- local run lock path
 	if err != nil {
 		return "unknown"
 	}

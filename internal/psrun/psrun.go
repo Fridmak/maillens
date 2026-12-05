@@ -25,7 +25,7 @@ var secretEnv = map[string]bool{
 
 // Run executes the script with powershell.exe (or the provided executable).
 func Run(ctx context.Context, shell, script string) error {
-	command := exec.CommandContext(ctx, resolveShell(shell),
+	command := exec.CommandContext(ctx, resolveShell(shell), // #nosec G204 -- fixed shell path, encoded script
 		"-NoProfile", "-NonInteractive", "-EncodedCommand", Encode(script),
 	)
 	command.Env = sanitizedEnv(os.Environ())
@@ -48,7 +48,7 @@ func resolveShell(shell string) string {
 	}
 	if root := os.Getenv("SystemRoot"); root != "" {
 		candidate := filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-		if _, err := os.Stat(candidate); err == nil {
+		if _, err := os.Stat(candidate); err == nil { // #nosec G703 -- fixed system path
 			return candidate
 		}
 	}
@@ -76,7 +76,7 @@ func Encode(script string) string {
 	units := utf16.Encode([]rune(script))
 	payload := make([]byte, 0, len(units)*2)
 	for _, unit := range units {
-		payload = append(payload, byte(unit), byte(unit>>8))
+		payload = append(payload, byte(unit), byte(unit>>8)) // #nosec G115 -- intentional UTF-16LE low/high byte
 	}
 	return base64.StdEncoding.EncodeToString(payload)
 }

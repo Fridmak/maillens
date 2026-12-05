@@ -95,7 +95,7 @@ func LoadInstructions(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return DefaultInstructions, errors.New("prompt: path is empty")
 	}
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- prompt path from config
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return DefaultInstructions, nil
@@ -224,7 +224,7 @@ func messageDate(message domain.Message) string {
 // into place. The temporary file is removed when any step fails.
 func writeFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("create directory %q: %w", dir, err)
 	}
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")

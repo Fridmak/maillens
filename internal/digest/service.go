@@ -585,7 +585,7 @@ func (s *Service) dailyCount(path string) (int, error) {
 	if path == "" {
 		return 0, nil
 	}
-	payload, err := os.ReadFile(path)
+	payload, err := os.ReadFile(path) // #nosec G304 -- operator-configured usage path
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
 	}

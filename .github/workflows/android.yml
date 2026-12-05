@@ -98,6 +98,7 @@ jobs:
         if: steps.probe.outputs.present == 'true'
         run: |
           go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261202152028-1141fba19917
+          go install golang.org/x/mobile/cmd/gobind@v0.0.0-20261202152028-1141fba19917
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Build the Go AAR

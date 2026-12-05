@@ -1,0 +1,14 @@
+# Test fixtures contain fake keys such as sk-1234567890abcdefghij, and the
+# documentation shows a masked example. Neither is a real credential, so the
+# secret scanner should not fail the pipeline on them. Real leaks are still
+# reported.
+[allowlist]
+description = "Fake test keys and masked documentation examples"
+paths = [
+  '''internal/.*_test\.go''',
+  '''\.gitleaks\.toml''',
+]
+regexes = [
+  '''sk-1234567890abcdefghij''',
+  '''sk-a\.\.\.9f2c''',
+]
