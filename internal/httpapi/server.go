@@ -42,6 +42,7 @@ type Deps struct {
 	SaveConfig       func(config.Config) error
 	SaveSetup        func(config.Config, string, string) error
 	SecretStatus     func() (passwordSet, apiKeySet bool)
+	MaskedAPIKey     func() string
 	Models           func(ctx context.Context) ([]string, error)
 	Instructions     func() (string, error)
 	SaveInstructions func(text string) error
@@ -170,7 +171,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	passwordSet, apiKeySet := s.secretStatus()
-	writeHTML(w, renderSettings(cfg, instructions, s.deps.Contract, passwordSet, apiKeySet))
+	writeHTML(w, renderSettings(cfg, instructions, s.deps.Contract, passwordSet, apiKeySet, s.maskedAPIKey()))
 }
 
 func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
@@ -209,6 +210,7 @@ type settingsResponse struct {
 	LLM                settingsLLM `json:"llm"`
 	PasswordSet        bool        `json:"password_set"`
 	APIKeySet          bool        `json:"api_key_set"`
+	APIKeyMasked       string      `json:"api_key_masked"`
 }
 
 // settingsLLMPayload is the partial model section of a save request.
@@ -245,6 +247,15 @@ func (s *Server) secretStatus() (passwordSet, apiKeySet bool) {
 	return s.deps.SecretStatus()
 }
 
+// maskedAPIKey returns the display-safe key, treating a missing callback as
+// "not available" so a partial test server still renders.
+func (s *Server) maskedAPIKey() string {
+	if s.deps.MaskedAPIKey == nil {
+		return ""
+	}
+	return s.deps.MaskedAPIKey()
+}
+
 // handleGetSettings returns the editable fields and the secret flags.
 //
 // The response never carries a secret value or the path of a secret file.
@@ -269,8 +280,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 			Model:     cfg.LLM.Model,
 			MaxTokens: cfg.LLM.MaxTokens,
 		},
-		PasswordSet: passwordSet,
-		APIKeySet:   apiKeySet,
+		PasswordSet:  passwordSet,
+		APIKeySet:    apiKeySet,
+		APIKeyMasked: s.maskedAPIKey(),
 	}, http.StatusOK)
 }
 
@@ -323,7 +335,13 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if s.deps.RunAsync != nil {
 		_ = s.deps.RunAsync(false)
 	}
-	writeJSON(w, map[string]string{"status": "ok"}, http.StatusOK)
+	passwordSet, apiKeySet := s.secretStatus()
+	writeJSON(w, map[string]any{
+		"status":         "ok",
+		"password_set":   passwordSet,
+		"api_key_set":    apiKeySet,
+		"api_key_masked": s.maskedAPIKey(),
+	}, http.StatusOK)
 }
 
 // handleModels lists the models the configured provider advertises.
@@ -715,8 +733,8 @@ func renderDigest(d domain.Digest) string {
 	return web.RenderDigest(d, nil)
 }
 
-func renderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool) string {
-	return web.RenderSettings(cfg, instructions, contract, passwordSet, apiKeySet)
+func renderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked string) string {
+	return web.RenderSettings(cfg, instructions, contract, passwordSet, apiKeySet, apiKeyMasked)
 }
 
 func renderCheck() string {

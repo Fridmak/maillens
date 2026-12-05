@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Fridmak/maillens/internal/config"
@@ -72,5 +73,29 @@ func TestPasswordAndAPIKeyReadConfig(t *testing.T) {
 	key, err := APIKey(cfg)
 	if err != nil || key != "key" {
 		t.Fatalf("key=%q err=%v", key, err)
+	}
+}
+
+func TestMask(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{name: "empty", value: "", want: ""},
+		{name: "short", value: "short", want: "*****"},
+		{name: "medium", value: "abcdefghijkl", want: "ab...kl"},
+		{name: "long", value: "sk-1234567890abcdefghij", want: "sk-1...ghij"},
+		{name: "spaces", value: "  sk-1234567890abcdefghij  ", want: "sk-1...ghij"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := Mask(testCase.value); got != testCase.want {
+				t.Fatalf("Mask(%q)=%q, want %q", testCase.value, got, testCase.want)
+			}
+		})
+	}
+	if masked := Mask("sk-1234567890abcdefghij"); strings.Contains(masked, "1234567890") {
+		t.Fatalf("mask reveals the secret body: %q", masked)
 	}
 }

@@ -259,7 +259,7 @@ func TestRenderSettings(t *testing.T) {
 	cfg.LLM.Model = "test-model"
 	cfg.MaxEmails = 7
 	cfg.CutoffDate = "2026-12-01"
-	page := RenderSettings(cfg, `<script>alert("prompt")</script>`, `{"format": "<json>"}`, false, false)
+	page := RenderSettings(cfg, `<script>alert("prompt")</script>`, `{"format": "<json>"}`, false, false, "")
 	markers := []string{
 		"Настройки",
 		"Подключение",
@@ -298,7 +298,7 @@ func TestRenderSettings(t *testing.T) {
 }
 
 func TestRenderSettingsDefaults(t *testing.T) {
-	page := RenderSettings(config.Config{}, "", "", false, false)
+	page := RenderSettings(config.Config{}, "", "", false, false, "")
 	if !strings.Contains(page, `value="deepseek-v4.1-flash"`) {
 		t.Error("empty config does not fall back to the default model")
 	}
@@ -333,7 +333,7 @@ func TestRenderSettingsConnectionPanel(t *testing.T) {
 	cfg.PasswordFile = `C:\private\gmail.password`
 	cfg.LLM.APIKeyFile = `C:\private\api.key`
 	cfg.LLM.APIKeyEnv = "MAILLENS_SECRET_ENV"
-	page := RenderSettings(cfg, "", "", true, false)
+	page := RenderSettings(cfg, "", "", true, false, "")
 	markers := []string{
 		`id="email" type="email" required`,
 		`value="user@example.com"`,
@@ -368,10 +368,28 @@ func TestRenderSettingsConnectionPanel(t *testing.T) {
 	}
 }
 
+func TestRenderSettingsMaskedKey(t *testing.T) {
+	cfg := config.Default()
+	page := RenderSettings(cfg, "", "", true, true, "sk-1...ghij")
+	if !strings.Contains(page, `id="api-key-masked">sk-1...ghij</code>`) {
+		t.Fatal("settings page does not show the masked key")
+	}
+	if !strings.Contains(page, `id="api-key-state">задан</span>`) {
+		t.Fatal("settings page does not mark the key as set")
+	}
+	if strings.Contains(page, "sk-1234567890") {
+		t.Fatal("settings page contains a full key")
+	}
+	empty := RenderSettings(cfg, "", "", true, true, "")
+	if !strings.Contains(empty, `id="api-key-current" hidden`) {
+		t.Fatal("empty mask must hide the current key line")
+	}
+}
+
 func TestRenderSettingsModelList(t *testing.T) {
 	cfg := config.Default()
 	cfg.LLM.Model = "current-model"
-	page := RenderSettings(cfg, "", "", false, false)
+	page := RenderSettings(cfg, "", "", false, false, "")
 	markers := []string{
 		`<datalist id="model-options"></datalist>`,
 		`id="models-refresh" type="button"`,
@@ -399,7 +417,7 @@ func TestRenderSettingsModelList(t *testing.T) {
 func TestRenderSettingsEscapesEmail(t *testing.T) {
 	cfg := config.Default()
 	cfg.Email = `"><script>alert("email")</script>`
-	page := RenderSettings(cfg, "", "", false, false)
+	page := RenderSettings(cfg, "", "", false, false, "")
 	if strings.Contains(page, `<script>alert("email")</script>`) {
 		t.Error("email is not escaped")
 	}

@@ -45,3 +45,25 @@ func Password(cfg config.Config) (string, error) {
 func APIKey(cfg config.Config) (string, error) {
 	return Value(cfg.LLM.APIKeyEnv, cfg.LLM.APIKeyFile)
 }
+
+// Mask returns a display-safe form of a secret.
+//
+// Long values keep four leading and four trailing characters, medium values
+// keep two and two, and short values are replaced by asterisks. The result is
+// never the full secret, so it is safe to render in the local settings page.
+// An empty value returns an empty string.
+func Mask(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
+	runes := []rune(value)
+	switch {
+	case len(runes) >= 20:
+		return string(runes[:4]) + "..." + string(runes[len(runes)-4:])
+	case len(runes) >= 12:
+		return string(runes[:2]) + "..." + string(runes[len(runes)-2:])
+	default:
+		return strings.Repeat("*", len(runes))
+	}
+}
