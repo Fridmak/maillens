@@ -186,6 +186,7 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	if pending < 0 {
 		pending = 0
 	}
+	previousVisible := filterByCutoff(previous.Items, opts.Cutoff)
 	if opts.BodyChars > 0 {
 		for i := range messages {
 			messages[i].Body = truncateRunes(messages[i].Body, opts.BodyChars)
@@ -279,11 +280,12 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		}
 		result.Pages++
 		result.Scanned += len(page)
-		history, err := s.history(ctx, journalStore, all)
+		merged := mergeItems(all, previousVisible)
+		history, err := s.history(ctx, journalStore, merged)
 		if err != nil {
 			return Result{}, err
 		}
-		view := filterByCutoff(all, opts.Cutoff)
+		view := filterByCutoff(merged, opts.Cutoff)
 		mode := s.modeLabel(source, opts, localOnly)
 		d := domain.Digest{
 			Generated:   generated.Format(time.RFC3339),
@@ -292,13 +294,13 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 			Scanned:     result.Scanned,
 			Target:      len(messages),
 			Pending:     pending,
-			Total:       len(all),
+			Total:       len(merged),
 			Mode:        mode,
 			Source:      source,
 			Cutoff:      opts.Cutoff,
 			History:     history,
 			UIDValidity: uidValidity,
-			Items:       all,
+			Items:       merged,
 		}
 		if err := s.write(ctx, d, view, history, opts, opts.DryRun); err != nil {
 			return Result{}, err
@@ -312,6 +314,8 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		}
 	}
 
+	fresh := all
+	all = mergeItems(all, previousVisible)
 	history, err := s.history(ctx, journalStore, all)
 	if err != nil {
 		return Result{}, err
@@ -348,13 +352,13 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	if err := s.recordUsage(opts.Paths, len(messages), result.Source, opts.ModelLabel, totalTokens, totalCost); err != nil {
 		return Result{}, err
 	}
-	if len(all) > 0 {
+	if len(fresh) > 0 {
 		message := "Открыть " + opts.DigestURL
 		if len(pages) > 1 && len(messages) > opts.PageSize {
 			message = "Все письма загружены."
 		}
 		_ = s.deps.Notifier.Notify(
-			fmt.Sprintf("Почта: %d новых, важных %d", len(all), countHigh(all)),
+			fmt.Sprintf("Почта: %d новых, важных %d", len(fresh), countHigh(fresh)),
 			message,
 			opts.DigestURL,
 		)
@@ -740,6 +744,38 @@ func filterByCutoff(items []domain.Item, cutoff string) []domain.Item {
 		}
 	}
 	return visible
+}
+
+// mergeItems keeps the fresh cards first and appends older cards that are
+// still visible in the previous digest. It deduplicates by UID and Message-ID,
+// so a re-fetched message does not create a second card.
+func mergeItems(fresh, previous []domain.Item) []domain.Item {
+	merged := make([]domain.Item, 0, len(fresh)+len(previous))
+	seenUID := make(map[string]bool, len(fresh)+len(previous))
+	seenID := make(map[string]bool, len(fresh)+len(previous))
+	add := func(item domain.Item) {
+		if item.UID != "" && seenUID[item.UID] {
+			return
+		}
+		if item.MessageID != "" && seenID[item.MessageID] {
+			return
+		}
+		if item.UID != "" {
+			seenUID[item.UID] = true
+		}
+		if item.MessageID != "" {
+			seenID[item.MessageID] = true
+		}
+		item.Index = len(merged) + 1
+		merged = append(merged, item)
+	}
+	for _, item := range fresh {
+		add(item)
+	}
+	for _, item := range previous {
+		add(item)
+	}
+	return merged
 }
 
 func attach(items []domain.Item, messages []domain.Message, start int) {

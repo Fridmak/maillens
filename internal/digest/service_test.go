@@ -661,6 +661,52 @@ func TestMarkAllReadMovesEveryCard(t *testing.T) {
 	}
 }
 
+func TestRunMergesPreviousDigestItems(t *testing.T) {
+	paths := newPaths(t)
+	previous := domain.Digest{
+		Generated: "2026-12-05T18:00:00Z",
+		Revision:  1,
+		Complete:  true,
+		Total:     1,
+		Items: []domain.Item{{
+			Index: 1, UID: "uid-old", MessageID: "<old@example.com>",
+			Importance: domain.ImportanceHigh, Category: domain.CategoryImportant,
+			Subject: "Старое письмо", Date: "Thu, 04 Dec 2026 10:00:00 +0500",
+			Link: "https://mail.google.com/old",
+		}},
+	}
+	payload, _ := json.Marshal(previous)
+	if err := os.WriteFile(paths.DigestJSON, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	message := testMessage(1, time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC))
+	mailbox := &fakeMailbox{
+		uidv: "1", uids: []string{message.UID},
+		messages: map[string]domain.Message{message.UID: message},
+	}
+	notifier := &recordingNotifier{}
+	service := newService(mailbox, &fakeModel{}, notifier, &fakeJournal{})
+
+	result, err := service.Run(context.Background(), RunOptions{
+		Paths: paths, Since: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		Limit: 10, DailyLimit: 120, ModelLabel: "test-model",
+		DigestURL: "http://127.0.0.1:47821/",
+	})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(result.Items) != 2 {
+		t.Fatalf("items=%d, want old and new", len(result.Items))
+	}
+	saved := readDigestFile(t, paths.DigestJSON)
+	if len(saved.Items) != 2 {
+		t.Fatalf("saved items=%d", len(saved.Items))
+	}
+	if len(notifier.titles) == 0 || !strings.Contains(notifier.titles[0], "1 новых") {
+		t.Fatalf("notification=%v, want only the fresh message", notifier.titles)
+	}
+}
+
 func TestRunReportsPendingBeyondLimit(t *testing.T) {
 	paths := newPaths(t)
 	mailbox := &fakeMailbox{uidv: "1", messages: map[string]domain.Message{}}
