@@ -50,8 +50,9 @@ public final class MainActivity extends Activity {
     private void startServer() {
         new Thread(() -> {
             try {
-                App started = Mobile.startIn(getFilesDir().getAbsolutePath(),
-                        TimeZone.getDefault().getID());
+                App started = Mobile.startAt(getFilesDir().getAbsolutePath(),
+                        TimeZone.getDefault().getID(),
+                        TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000);
                 runOnUiThread(() -> attach(started));
             } catch (Exception error) {
                 runOnUiThread(() -> showFailure(error));

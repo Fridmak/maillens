@@ -125,21 +125,25 @@ func TestStartRejectsEmptyDir(t *testing.T) {
 }
 
 func TestLoadLocation(t *testing.T) {
-	yekaterinburg := loadLocation("Asia/Yekaterinburg")
+	yekaterinburg := loadLocation("Asia/Yekaterinburg", 0)
 	if yekaterinburg.String() != "Asia/Yekaterinburg" {
 		t.Fatalf("zone=%q", yekaterinburg.String())
 	}
 	if _, offset := time.Date(2026, 7, 1, 12, 0, 0, 0, yekaterinburg).Zone(); offset != 5*3600 {
 		t.Fatalf("offset=%d", offset)
 	}
-	fixed := loadLocation("GMT+05:00")
+	fixed := loadLocation("GMT+05:00", 0)
 	if _, offset := time.Date(2026, 7, 1, 12, 0, 0, 0, fixed).Zone(); offset != 5*3600 {
 		t.Fatalf("fixed offset=%d", offset)
 	}
-	if loadLocation("Not/AZone") != time.UTC {
+	if loadLocation("Not/AZone", 0) != time.UTC {
 		t.Fatal("unknown zone must fall back to UTC")
 	}
-	if loadLocation("  ") != time.UTC {
+	fallback := loadLocation("Not/AZone", 330)
+	if _, offset := time.Date(2026, 7, 1, 12, 0, 0, 0, fallback).Zone(); offset != 330*60 {
+		t.Fatalf("fallback offset=%d", offset)
+	}
+	if loadLocation("  ", 0) != time.UTC {
 		t.Fatal("empty zone must fall back to UTC")
 	}
 }

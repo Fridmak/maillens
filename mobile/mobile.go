@@ -46,7 +46,7 @@ type App struct {
 // Context.getFilesDir(). The returned App must be stopped to release the
 // journal and the listener.
 func Start(dataDir string) (*App, error) {
-	return StartIn(dataDir, "")
+	return StartAt(dataDir, "", 0)
 }
 
 // StartIn boots MailLens with the given IANA time zone.
@@ -55,6 +55,16 @@ func Start(dataDir string) (*App, error) {
 // phone's zone; otherwise "today" and "yesterday" labels shift by the device
 // offset. An empty or unknown zone falls back to UTC.
 func StartIn(dataDir, timeZone string) (*App, error) {
+	return StartAt(dataDir, timeZone, 0)
+}
+
+// StartAt boots MailLens with a time zone and a fallback UTC offset in
+// minutes.
+//
+// Android may hide its packed tzdata from the Go runtime, so the Java side
+// passes the current offset as a fallback. The IANA zone still wins when it
+// loads, because it carries daylight saving rules.
+func StartAt(dataDir, timeZone string, offsetMinutes int) (*App, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("mobile: data dir is empty")
 	}
@@ -78,7 +88,7 @@ func StartIn(dataDir, timeZone string) (*App, error) {
 	// private data dir, so a leftover lock is always from a dead process.
 	_ = os.Remove(filepath.Join(absolute, "run.lock"))
 
-	location := loadLocation(timeZone)
+	location := loadLocation(timeZone, offsetMinutes)
 	clock := func() time.Time { return time.Now().In(location) }
 	application, err := app.Build(
 		cfgPath,
@@ -172,8 +182,8 @@ func newToken() (string, error) {
 }
 
 // loadLocation resolves an IANA zone or a fixed GMT offset reported by
-// Android. Unknown values fall back to UTC.
-func loadLocation(name string) *time.Location {
+// Android. Unknown values fall back to the Java offset, then to UTC.
+func loadLocation(name string, offsetMinutes int) *time.Location {
 	name = strings.TrimSpace(name)
 	if name == "" || strings.EqualFold(name, "local") {
 		return time.UTC
@@ -190,6 +200,9 @@ func loadLocation(name string) *time.Location {
 			_, seconds := parsed.Zone()
 			return time.FixedZone(name, seconds)
 		}
+	}
+	if offsetMinutes != 0 {
+		return time.FixedZone(name, offsetMinutes*60)
 	}
 	return time.UTC
 }
