@@ -94,6 +94,7 @@ type settingsPage struct {
 	Cutoff           string
 	PasswordSet      bool
 	APIKeySet        bool
+	APIKeyMasked     string
 	Instructions     string
 	Contract         string
 	Status           string
@@ -140,6 +141,11 @@ const settingsCSS = `
   }
   .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
   .status { margin: 14px 0 0; color: var(--text-2); font-size: 13px; min-height: 18px; }
+  .masked-key {
+    padding: 1px 6px; border-radius: 6px;
+    background: var(--surface-2); border: 1px solid var(--border);
+    font-family: var(--mono); font-size: 12.5px;
+  }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   @media (max-width: 640px) {
     .two { grid-template-columns: 1fr; }
@@ -200,6 +206,8 @@ const settingsScript = `
   const apiKeyInput = document.getElementById('api-key');
   const passwordState = document.getElementById('password-state');
   const apiKeyState = document.getElementById('api-key-state');
+  const apiKeyMask = document.getElementById('api-key-masked');
+  const apiKeyCurrent = document.getElementById('api-key-current');
   const modelBox = document.getElementById('model');
   const modelOptions = document.getElementById('model-options');
   const modelHint = document.getElementById('model-hint');
@@ -287,13 +295,21 @@ const settingsScript = `
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(connectionBody())
       });
+      const data = await response.json().catch(function () { return {}; });
       if (!response.ok) {
-        const data = await readError(response);
         connectionStatus.textContent = data.detail || 'Не удалось сохранить. Проверь значения полей.';
         return;
       }
-      if (passwordInput.value.trim()) passwordState.textContent = 'задан';
-      if (apiKeyInput.value.trim()) apiKeyState.textContent = 'задан';
+      if (typeof data.password_set === 'boolean') {
+        passwordState.textContent = data.password_set ? 'задан' : 'не задан';
+      }
+      if (typeof data.api_key_set === 'boolean') {
+        apiKeyState.textContent = data.api_key_set ? 'задан' : 'не задан';
+      }
+      if (data.api_key_masked && apiKeyMask && apiKeyCurrent) {
+        apiKeyMask.textContent = data.api_key_masked;
+        apiKeyCurrent.hidden = false;
+      }
       passwordInput.value = '';
       apiKeyInput.value = '';
       connectionStatus.textContent = 'Сохранено. Дайджест обновится после сбора.';
@@ -654,7 +670,7 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
 
       <label class="field" for="api-key">Ключ API</label>
       <input class="input" id="api-key" type="password" autocomplete="new-password" placeholder="оставьте пустым, чтобы не менять">
-      <p class="hint">Статус: <span id="api-key-state">{{if .APIKeySet}}задан{{else}}не задан{{end}}</span>. Пустое поле сохраняет текущий ключ.</p>
+      <p class="hint">Статус: <span id="api-key-state">{{if .APIKeySet}}задан{{else}}не задан{{end}}</span>.<span id="api-key-current"{{if not .APIKeyMasked}} hidden{{end}}> Текущий ключ: <code class="masked-key" id="api-key-masked">{{.APIKeyMasked}}</code>.</span> Пустое поле сохраняет текущий ключ.</p>
 
       <div class="two">
         <div>

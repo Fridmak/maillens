@@ -622,6 +622,22 @@ func TestBuildWithLenientConfig(t *testing.T) {
 	}
 }
 
+func TestMaskedAPIKey(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.app.Config()
+	cfg.LLM.APIKeyEnv = "MAILLENS_MISSING_KEY"
+	if err := f.app.SaveSetup(cfg, "", "sk-1234567890abcdefghij"); err != nil {
+		t.Fatalf("save setup: %v", err)
+	}
+	masked := f.app.MaskedAPIKey()
+	if masked != "sk-1...ghij" {
+		t.Fatalf("masked=%q", masked)
+	}
+	if strings.Contains(masked, "1234567890") {
+		t.Fatalf("mask reveals the secret body: %q", masked)
+	}
+}
+
 func TestServerFromApp(t *testing.T) {
 	f := newFixture(t)
 	if _, err := f.app.RunOnce(context.Background(), false, true); err != nil {

@@ -27,6 +27,7 @@ type depsFixture struct {
 	configSaves     int
 	passwordSet     bool
 	apiKeySet       bool
+	apiKeyMasked    string
 	loadConfigErr   error
 	instructionsErr error
 	models          []string
@@ -89,6 +90,9 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 		},
 		SecretStatus: func() (passwordSet, apiKeySet bool) {
 			return fixture.passwordSet, fixture.apiKeySet
+		},
+		MaskedAPIKey: func() string {
+			return fixture.apiKeyMasked
 		},
 		Models: func(context.Context) ([]string, error) {
 			fixture.modelsCalls++
@@ -753,6 +757,38 @@ func TestTokenGuard(t *testing.T) {
 		tokenHeader: "wrong",
 	}); response.Code != http.StatusForbidden {
 		t.Fatalf("wrong token: %d", response.Code)
+	}
+}
+
+func TestSettingsShowsMaskedAPIKey(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.passwordSet = true
+	fixture.apiKeySet = true
+	fixture.apiKeyMasked = "sk-1...ghij"
+
+	payload := do(t, server, http.MethodGet, "/api/settings", "", nil)
+	if payload.Code != http.StatusOK {
+		t.Fatalf("status=%d", payload.Code)
+	}
+	if !strings.Contains(payload.Body.String(), `"api_key_masked":"sk-1...ghij"`) {
+		t.Fatalf("masked key missing: %s", payload.Body.String())
+	}
+	if strings.Contains(payload.Body.String(), "sk-1234567890") {
+		t.Fatal("full key leaked in JSON")
+	}
+	page := do(t, server, http.MethodGet, "/settings", "", nil)
+	if !strings.Contains(page.Body.String(), "sk-1...ghij") {
+		t.Fatal("masked key missing on the page")
+	}
+	saved := do(t, server, http.MethodPost, "/api/settings", `{"api_key":"sk-1234567890abcdefghij"}`, nil)
+	if saved.Code != http.StatusOK {
+		t.Fatalf("save: %d %s", saved.Code, saved.Body.String())
+	}
+	if !strings.Contains(saved.Body.String(), `"api_key_masked":"sk-1...ghij"`) {
+		t.Fatalf("masked key missing in save response: %s", saved.Body.String())
+	}
+	if strings.Contains(saved.Body.String(), "sk-1234567890") {
+		t.Fatal("save response leaks the full key")
 	}
 }
 

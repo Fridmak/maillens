@@ -105,14 +105,16 @@ func (s *Server) Serve(listener net.Listener) error
 func Build(cfgPath string, opts ...Option) (*App, error)
 func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error // сначала валидация, потом секреты и config.json
 func (a *App) SecretStatus() (passwordSet, apiKeySet bool) // только флаги, без значений
+func (a *App) MaskedAPIKey() string // частично скрытый ключ для страницы настроек
 func (a *App) Models(ctx context.Context) ([]string, error) // текущий снимок конфига и ключ из secrets.APIKey
 ```
 
 ## Настройки
 
-- `GET /api/settings` отдаёт `email`, `imap_host`, `days_back`, `cutoff_date`, `max_emails`, `body_chars`, `min_interval_minutes`, `daily_email_limit`, `llm` и флаги `password_set`, `api_key_set`. Полей с путями и значениями секретов в ответе нет.
+- `GET /api/settings` отдаёт `email`, `imap_host`, `days_back`, `cutoff_date`, `max_emails`, `body_chars`, `min_interval_minutes`, `daily_email_limit`, `llm`, флаги `password_set`, `api_key_set` и `api_key_masked`. Полных значений секретов и путей к их файлам в ответе нет.
 - `POST /api/settings` принимает частичный набор: `nil` сохраняет текущее значение, пустые `password` и `api_key` оставляют прежние файлы. Обработчик валидирует конфиг до `SaveSetup`, поэтому отклонённая форма не трогает ни конфиг, ни секреты.
 - `SaveSetup` пишет `credentials/gmail.password` и `credentials/api.key` с правами 0600 и кладёт в `config.json` только пути.
+- `MaskedAPIKey` оставляет первые и последние символы, середину заменяет на `...`; короткие значения скрываются полностью. Страница и JSON получают только эту маску.
 - `GET /api/models` идёт через `Deps.Models`: 200 с `{"models":[...]}`, 400 без ключа, 502 при ошибке провайдера с `{"detail":"..."}`. Ключ не попадает ни в ответ, ни в текст ошибки.
 - `POST /api/prompt` сначала сохраняет инструкцию и вызывает `SaveConfig` только для legacy-полей `model`, `cutoff`, `max_emails`: промпт можно сохранить до заполнения аккаунта.
 - Список моделей на странице только заполняет `datalist`: ручной ввод остаётся рабочим, при ошибке модели остаётся текущее значение.

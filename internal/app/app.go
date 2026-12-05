@@ -448,6 +448,19 @@ func (a *App) SecretStatus() (passwordSet, apiKeySet bool) {
 	return passwordErr == nil && password != "", apiKeyErr == nil && apiKey != ""
 }
 
+// MaskedAPIKey returns the configured LLM key with its middle hidden.
+//
+// The settings page shows this value so the user can recognize the active key
+// without exposing it. A missing key returns an empty string; the full value
+// never leaves the process.
+func (a *App) MaskedAPIKey() string {
+	key, err := secrets.APIKey(a.configSnapshot())
+	if err != nil {
+		return ""
+	}
+	return secrets.Mask(key)
+}
+
 // Models returns the model identifiers the configured provider advertises.
 //
 // The current configuration snapshot is read on every call, so a base URL,
@@ -680,6 +693,7 @@ func (a *App) NewServer() *httpapi.Server {
 		SaveConfig:       a.SaveConfig,
 		SaveSetup:        a.SaveSetup,
 		SecretStatus:     a.SecretStatus,
+		MaskedAPIKey:     a.MaskedAPIKey,
 		Models:           a.Models,
 		Instructions:     a.Instructions,
 		SaveInstructions: a.SaveInstructions,

@@ -92,12 +92,12 @@ func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
 //
 // Zero config values fall back to the config defaults, so the connection form
 // stays usable on first launch when the mailbox is not filled in yet.
-// passwordSet and apiKeySet only drive the "задан" and "не задан" labels: the
-// page never receives a secret value. Empty instructions still render an
-// empty textarea; the caller decides whether that is an error. The contract
-// block is read-only and always comes from the prompt package, never from the
-// textarea.
-func RenderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool) string {
+// passwordSet and apiKeySet drive the "задан" and "не задан" labels, and
+// apiKeyMasked is the display-safe form of the key. The page never receives a
+// full secret value. Empty instructions still render an empty textarea; the
+// caller decides whether that is an error. The contract block is read-only and
+// always comes from the prompt package, never from the textarea.
+func RenderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked string) string {
 	defaults := config.Default()
 	imapHost := strings.TrimSpace(cfg.IMAPHost)
 	if imapHost == "" {
@@ -140,6 +140,7 @@ func RenderSettings(cfg config.Config, instructions, contract string, passwordSe
 		Cutoff:           cutoff,
 		PasswordSet:      passwordSet,
 		APIKeySet:        apiKeySet,
+		APIKeyMasked:     apiKeyMasked,
 		Instructions:     instructions,
 		Contract:         contract,
 		Status:           "",
