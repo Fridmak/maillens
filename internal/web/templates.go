@@ -84,13 +84,21 @@ type digestPage struct {
 // settingsPage is the data of the settings page.
 type settingsPage struct {
 	pageHead
-	Model        string
-	MaxEmails    int
-	Cutoff       string
-	Instructions string
-	Contract     string
-	Status       string
-	JS           template.JS
+	Email            string
+	IMAPHost         string
+	BaseURL          string
+	Model            string
+	DaysBack         int
+	MaxEmails        int
+	BodyChars        int
+	Cutoff           string
+	PasswordSet      bool
+	APIKeySet        bool
+	Instructions     string
+	Contract         string
+	Status           string
+	ConnectionStatus string
+	JS               template.JS
 }
 
 // checkPage is the data of the self-check page.
@@ -163,99 +171,180 @@ const checkCSS = `
   .summary { margin: 16px 0 12px; font-weight: 600; }
 `
 
-// settingsScript is the page script for the settings form.
+// settingsScript is the page script for the settings page.
 //
-// It talks to the same /api/prompt and /api/refresh routes as the Python
-// version: a GET returns the current values, a POST saves prompt, model, limit
-// and cutoff. The script is static and contains no user data.
+// The connection form posts every editable field to /api/settings: the server
+// validates them and stores non-empty secrets in separate files. The prompt
+// form posts only the textarea to /api/prompt. The model list comes from
+// /api/models and only fills a datalist: a provider failure leaves the current
+// model in place and says that manual input still works. The script is static
+// and contains no user data.
 const settingsScript = `
-  const promptBox = document.getElementById('prompt');
+  const connectionForm = document.getElementById('connection-form');
+  const connectionStatus = document.getElementById('connection-status');
+  const passwordInput = document.getElementById('password');
+  const apiKeyInput = document.getElementById('api-key');
+  const passwordState = document.getElementById('password-state');
+  const apiKeyState = document.getElementById('api-key-state');
   const modelBox = document.getElementById('model');
+  const modelOptions = document.getElementById('model-options');
+  const modelHint = document.getElementById('model-hint');
+  const modelsButton = document.getElementById('models-refresh');
+  const promptBox = document.getElementById('prompt');
   const cutoffBox = document.getElementById('cutoff');
-  const countBox = document.getElementById('count');
   const status = document.getElementById('status');
+  const modelHintFailed = 'Список моделей недоступен, можно вписать вручную.';
+  const modelHintEmpty = 'Провайдер не вернул моделей, можно вписать вручную.';
+
+  function field(id) {
+    return document.getElementById(id);
+  }
 
   async function load() {
     try {
       const response = await fetch('/api/prompt');
       const data = await response.json();
       promptBox.value = data.prompt || '';
-      modelBox.value = data.model || 'deepseek-v4.1-flash';
-      cutoffBox.value = data.cutoff || '';
-      countBox.value = data.max_emails || 10;
       const contractBox = document.getElementById('contract');
       if (contractBox) contractBox.textContent = data.contract || '';
-      describe();
     } catch (error) {
-      status.textContent = 'Не удалось загрузить настройки. Проверь, что сервер запущен.';
+      status.textContent = 'Не удалось загрузить промпт. Проверь, что сервер запущен.';
     }
   }
 
-  function describe() {
-    const value = cutoffBox.value;
-    status.textContent = value
-      ? 'Точка отсчёта: всё раньше ' + value + ' не попадает в дайджест.'
-      : 'Ограничения по дате нет.';
+  async function readError(response) {
+    try {
+      return await response.json();
+    } catch (error) {
+      return {};
+    }
   }
 
-  async function save(promptToo) {
-    const body = { cutoff: cutoffBox.value };
-    if (promptToo) {
-      body.prompt = promptBox.value;
-      body.model = modelBox.value;
-      body.max_emails = Number(countBox.value);
+  function fillModels(models) {
+    modelOptions.textContent = '';
+    models.forEach(function (id) {
+      const option = document.createElement('option');
+      option.value = id;
+      modelOptions.appendChild(option);
+    });
+  }
+
+  async function refreshModels(showProgress) {
+    if (showProgress) modelHint.textContent = 'Загружаю список моделей...';
+    try {
+      const response = await fetch('/api/models');
+      if (!response.ok) {
+        modelHint.textContent = modelHintFailed;
+        return;
+      }
+      const data = await response.json();
+      const models = Array.isArray(data.models) ? data.models : [];
+      fillModels(models);
+      modelHint.textContent = models.length
+        ? 'Моделей в списке: ' + models.length + '. Начни вводить, браузер подскажет.'
+        : modelHintEmpty;
+    } catch (error) {
+      modelHint.textContent = modelHintFailed;
     }
+  }
+
+  function connectionBody() {
+    return {
+      email: field('email').value.trim(),
+      imap_host: field('imap-host').value.trim(),
+      days_back: Number(field('days-back').value),
+      max_emails: Number(field('count').value),
+      body_chars: Number(field('body-chars').value),
+      cutoff_date: field('cutoff').value,
+      llm: {
+        base_url: field('base-url').value.trim(),
+        model: modelBox.value.trim()
+      },
+      password: passwordInput.value,
+      api_key: apiKeyInput.value
+    };
+  }
+
+  async function saveConnection() {
+    connectionStatus.textContent = 'Сохраняю...';
+    try {
+      const response = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(connectionBody())
+      });
+      if (!response.ok) {
+        const data = await readError(response);
+        connectionStatus.textContent = data.detail || 'Не удалось сохранить. Проверь значения полей.';
+        return;
+      }
+      if (passwordInput.value.trim()) passwordState.textContent = 'задан';
+      if (apiKeyInput.value.trim()) apiKeyState.textContent = 'задан';
+      passwordInput.value = '';
+      apiKeyInput.value = '';
+      connectionStatus.textContent = 'Сохранено. Дайджест обновится после сбора.';
+      refreshModels(false);
+    } catch (error) {
+      connectionStatus.textContent = 'Сервер не ответил. Настройки не сохранены.';
+    }
+  }
+
+  async function savePrompt() {
     status.textContent = 'Сохраняю...';
     try {
       const response = await fetch('/api/prompt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
+        body: JSON.stringify({ prompt: promptBox.value })
       });
       if (!response.ok) {
-        status.textContent = 'Ошибка сохранения. Проверь значения полей.';
+        const data = await readError(response);
+        status.textContent = data.detail || 'Не удалось сохранить промпт. Проверь текст инструкции.';
         return;
       }
+      status.textContent = 'Промпт сохранён.';
     } catch (error) {
-      status.textContent = 'Сервер не ответил. Настройки не сохранены.';
-      return;
+      status.textContent = 'Сервер не ответил. Промпт не сохранён.';
     }
-    status.textContent = promptToo
-      ? 'Сохранено.'
-      : 'Точка отсчёта сохранена: ' + (cutoffBox.value || 'без ограничения') +
-        '. Нажми «Пересобрать дайджест», чтобы применить.';
   }
 
-  document.getElementById('save').addEventListener('click', () => save(true));
-  document.getElementById('today').addEventListener('click', () => {
+  connectionForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    saveConnection();
+  });
+  modelsButton.addEventListener('click', function () {
+    refreshModels(true);
+  });
+  document.getElementById('save').addEventListener('click', savePrompt);
+  document.getElementById('today').addEventListener('click', function () {
     const now = new Date();
-    const iso = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-    cutoffBox.value = iso;
-    save(false);
+    cutoffBox.value = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+    saveConnection();
   });
-  document.getElementById('clear').addEventListener('click', () => {
+  document.getElementById('clear').addEventListener('click', function () {
     cutoffBox.value = '';
-    save(false);
+    saveConnection();
   });
-  document.getElementById('rebuild').addEventListener('click', async () => {
-    status.textContent = 'Запускаю сбор...';
+  document.getElementById('rebuild').addEventListener('click', async function () {
+    connectionStatus.textContent = 'Запускаю сбор...';
     try {
       const response = await fetch('/api/refresh', { method: 'POST' });
       if (response.status === 409) {
-        status.textContent = 'Сбор уже идёт. Дождись окончания.';
+        connectionStatus.textContent = 'Сбор уже идёт. Дождись окончания.';
         return;
       }
       if (response.status === 429) {
-        status.textContent = 'Слишком часто. Подожди минуту.';
+        connectionStatus.textContent = 'Слишком часто. Подожди минуту.';
         return;
       }
-      status.textContent = 'Сбор запущен. Дайджест обновится через минуту.';
+      connectionStatus.textContent = 'Сбор запущен. Дайджест обновится через минуту.';
     } catch (error) {
-      status.textContent = 'Сервер не ответил на запуск сбора.';
+      connectionStatus.textContent = 'Сервер не ответил на запуск сбора.';
     }
   });
 
   load();
+  refreshModels(false);
 `
 
 // checkScript is the page script for the self-check page.
@@ -494,8 +583,8 @@ const digestTemplate = `{{define "card"}}<details class="card {{.Level}}" data-u
 </html>{{end}}
 `
 
-// settingsTemplate is the settings page: model, limit, cutoff, prompt,
-// read-only contract, status and action buttons.
+// settingsTemplate is the settings page: connection and account fields,
+// prompt, read-only contract, statuses and action buttons.
 const settingsTemplate = `{{define "settings"}}<!doctype html>
 <html lang="ru">
 <head>
@@ -506,34 +595,84 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
 <main class="page">
   <section class="hero">
     <h1>Настройки</h1>
-    <p class="hero-sub">Промпт, модель, лимит писем и точка отсчёта.</p>
+    <p class="hero-sub">Подключение к почте, модель, лимиты и промпт.</p>
   </section>
 
   <section class="panel">
-    <h2>Модель и лимит</h2>
-    <div class="two">
-      <div>
-        <label class="field" for="model">Модель</label>
-        <input class="input" id="model" value="{{.Model}}">
-        <p class="hint">Идентификатор модели передаётся в каждом запросе к API.</p>
+    <h2>Подключение</h2>
+    <p class="hint">Почта, пароль приложения и доступ к API. Секреты хранятся в отдельных файлах и не показываются на странице.</p>
+    <form id="connection-form" autocomplete="off">
+      <div class="two">
+        <div>
+          <label class="field" for="email">Почта</label>
+          <input class="input" id="email" type="email" required placeholder="you@gmail.com" value="{{.Email}}">
+          <p class="hint">Адрес, с которого MailLens читает письма.</p>
+        </div>
+        <div>
+          <label class="field" for="imap-host">Сервер IMAP</label>
+          <input class="input" id="imap-host" type="text" placeholder="imap.gmail.com" value="{{.IMAPHost}}" autocapitalize="off" autocorrect="off" spellcheck="false">
+          <p class="hint">Имя хоста без схемы и порта. Для Gmail: imap.gmail.com.</p>
+        </div>
       </div>
-      <div>
-        <label class="field" for="count">Писем за запуск</label>
-        <input class="input" id="count" type="number" min="1" max="100" step="1" value="{{.MaxEmails}}">
-        <p class="hint">От 1 до 100 — сколько писем разбирать за один запуск.</p>
-      </div>
-    </div>
-  </section>
 
-  <section class="panel">
-    <h2>Точка отсчёта</h2>
-    <label class="field" for="cutoff">Неактуально всё, что раньше</label>
-    <input class="input" id="cutoff" type="date" value="{{.Cutoff}}">
-    <p class="hint">Письма раньше этой даты не попадают в дайджест. Пусто — без ограничения. Письма самой даты остаются.</p>
-    <div class="row">
-      <button class="btn btn-ghost" id="today" type="button">Считать прочитанное до сегодня неактуальным</button>
-      <button class="btn btn-ghost" id="clear" type="button">Убрать ограничение</button>
-    </div>
+      <label class="field" for="password">Пароль приложения</label>
+      <input class="input" id="password" type="password" autocomplete="new-password" placeholder="оставьте пустым, чтобы не менять">
+      <p class="hint">Статус: <span id="password-state">{{if .PasswordSet}}задан{{else}}не задан{{end}}</span>. Для Gmail нужен пароль приложения, а не пароль аккаунта.</p>
+
+      <div class="two">
+        <div>
+          <label class="field" for="base-url">Адрес API</label>
+          <input class="input" id="base-url" type="url" placeholder="https://opencode.ai/inference/go/v1" value="{{.BaseURL}}" autocapitalize="off" autocorrect="off" spellcheck="false">
+          <p class="hint">Корень OpenAI-совместимого API без завершающего слэша.</p>
+        </div>
+        <div>
+          <label class="field" for="model">Модель</label>
+          <input class="input" id="model" type="text" list="model-options" value="{{.Model}}" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="model-hint">
+          <datalist id="model-options"></datalist>
+          <div class="row">
+            <button class="btn btn-ghost" id="models-refresh" type="button" aria-label="Обновить список моделей">Обновить список</button>
+          </div>
+          <p class="hint" id="model-hint" role="status">Модель передаётся в каждом запросе к API. Список моделей подгружается с сервера, можно вписать вручную.</p>
+        </div>
+      </div>
+
+      <label class="field" for="api-key">Ключ API</label>
+      <input class="input" id="api-key" type="password" autocomplete="new-password" placeholder="оставьте пустым, чтобы не менять">
+      <p class="hint">Статус: <span id="api-key-state">{{if .APIKeySet}}задан{{else}}не задан{{end}}</span>. Пустое поле сохраняет текущий ключ.</p>
+
+      <div class="two">
+        <div>
+          <label class="field" for="days-back">Дней назад</label>
+          <input class="input" id="days-back" type="number" min="1" step="1" value="{{.DaysBack}}">
+          <p class="hint">Сколько дней назад смотреть, если точка отсчёта пуста.</p>
+        </div>
+        <div>
+          <label class="field" for="count">Писем за запуск</label>
+          <input class="input" id="count" type="number" min="1" max="100" step="1" value="{{.MaxEmails}}">
+          <p class="hint">От 1 до 100 - сколько писем разбирать за один запуск.</p>
+        </div>
+      </div>
+
+      <div class="two">
+        <div>
+          <label class="field" for="body-chars">Символов письма для модели</label>
+          <input class="input" id="body-chars" type="number" min="200" step="1" value="{{.BodyChars}}">
+          <p class="hint">Минимум 200 символов. Длинные письма обрезаются.</p>
+        </div>
+        <div>
+          <label class="field" for="cutoff">Неактуально всё, что раньше</label>
+          <input class="input" id="cutoff" type="date" value="{{.Cutoff}}">
+          <p class="hint">Письма раньше этой даты не попадают в дайджест. Пусто - без ограничения.</p>
+        </div>
+      </div>
+
+      <div class="row">
+        <button class="btn btn-primary" id="save-connection" type="submit">Сохранить подключение</button>
+        <button class="btn btn-ghost" id="today" type="button">Считать прочитанное до сегодня неактуальным</button>
+        <button class="btn btn-ghost" id="clear" type="button">Убрать ограничение</button>
+      </div>
+      <p class="status" id="connection-status" role="status">{{.ConnectionStatus}}</p>
+    </form>
   </section>
 
   <section class="panel">
@@ -541,16 +680,18 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
     <label class="field" for="prompt">Инструкция для модели</label>
     <textarea class="input code" id="prompt" spellcheck="false">{{.Instructions}}</textarea>
     <p class="hint">Плейсхолдер {messages} подставляется автоматически, добавлять его не нужно.</p>
-    <label class="field">Формат ответа — только чтение</label>
+    <label class="field">Формат ответа - только чтение</label>
     <pre class="contract" id="contract">{{.Contract}}</pre>
     <p class="hint">Схема JSON и список категорий закреплены в коде. Правка инструкции не может их сломать.</p>
+    <div class="row">
+      <button class="btn btn-primary" id="save" type="button">Сохранить промпт</button>
+    </div>
+    <p class="status" id="status" role="status">{{.Status}}</p>
   </section>
 
   <div class="row">
-    <button class="btn btn-primary" id="save" type="button">Сохранить</button>
     <button class="btn btn-ghost" id="rebuild" type="button">Пересобрать дайджест</button>
   </div>
-  <p class="status" id="status" role="status">{{.Status}}</p>
 </main>
 <script>
 {{.JS}}

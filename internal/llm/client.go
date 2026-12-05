@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -27,11 +28,18 @@ const (
 	errorBodyLimit = 300
 	// maxResponseBytes bounds a successful response body.
 	maxResponseBytes = 8 << 20
+	// modelsTimeout bounds one model list request.
+	modelsTimeout = 20 * time.Second
+	// modelsBodyLimit bounds a successful model list response body.
+	modelsBodyLimit = 1 << 20
 	// userAgent identifies MailLens to the API.
 	userAgent = "MailLens-Go/1.0"
 	// sessionHeader groups all requests made by this application.
 	sessionHeader = "maillens"
 )
+
+// ErrMissingAPIKey means the client has no key to authenticate with.
+var ErrMissingAPIKey = errors.New("llm: api key is not configured")
 
 // Options configures a Client.
 type Options struct {
@@ -237,6 +245,108 @@ func (c *Client) completeOnce(ctx context.Context, prompt string, maxTokens int)
 	retry := strings.EqualFold(choice.FinishReason, "length") ||
 		strings.TrimSpace(result.Content) == ""
 	return result, retry, nil
+}
+
+// Models returns the model identifiers the provider advertises.
+//
+// It calls GET <base_url>/models with the configured bearer token and accepts
+// the OpenAI shape {"data":[{"id":"..."}]} as well as {"models":["..."]} and
+// {"models":[{"id":"..."}]}. Empty identifiers are dropped, the rest is sorted
+// and de-duplicated. One request is bounded to 20 seconds and to a 1 MiB
+// response. A non-2xx status returns an error that names the status only, so
+// neither the API key nor the provider body reaches the caller.
+func (c *Client) Models(ctx context.Context) ([]string, error) {
+	if c.apiKey == "" {
+		return nil, ErrMissingAPIKey
+	}
+	if c.baseURL == "" {
+		return nil, errors.New("llm: base url is empty")
+	}
+	ctx, cancel := context.WithTimeout(ctx, modelsTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/models", nil)
+	if err != nil {
+		return nil, fmt.Errorf("llm: create models request: %w", err)
+	}
+	request.Header.Set("Authorization", "Bearer "+c.apiKey)
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("User-Agent", userAgent)
+	request.Header.Set("x-opencode-session", sessionHeader)
+
+	response, err := c.http.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("llm: list models: %w", err)
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("llm: models http %s", response.Status)
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, modelsBodyLimit+1))
+	if err != nil {
+		return nil, fmt.Errorf("llm: read models: %w", err)
+	}
+	if len(data) > modelsBodyLimit {
+		return nil, fmt.Errorf("llm: models response exceeds %d bytes", modelsBodyLimit)
+	}
+	models, err := decodeModels(data)
+	if err != nil {
+		return nil, err
+	}
+	return models, nil
+}
+
+// modelsResponse is the subset of the model list response used by the client.
+type modelsResponse struct {
+	Data   []modelEntry      `json:"data"`
+	Models []json.RawMessage `json:"models"`
+}
+
+// modelEntry is one object-shaped entry of a model list.
+type modelEntry struct {
+	ID string `json:"id"`
+}
+
+// decodeModels extracts sorted, unique, non-empty model identifiers.
+//
+// Both response shapes are accepted: entries under "data" are objects, while
+// "models" may hold plain strings or objects. Any other entry shape is an
+// error, so a changed provider contract does not silently produce an empty
+// suggestion list.
+func decodeModels(data []byte) ([]string, error) {
+	var body modelsResponse
+	if err := json.Unmarshal(data, &body); err != nil {
+		return nil, fmt.Errorf("llm: decode models: %w", err)
+	}
+	seen := make(map[string]struct{}, len(body.Data)+len(body.Models))
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
+		}
+		seen[id] = struct{}{}
+	}
+	for _, entry := range body.Data {
+		add(entry.ID)
+	}
+	for _, raw := range body.Models {
+		var id string
+		if err := json.Unmarshal(raw, &id); err == nil {
+			add(id)
+			continue
+		}
+		var entry modelEntry
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			return nil, fmt.Errorf("llm: unexpected models entry %s", raw)
+		}
+		add(entry.ID)
+	}
+	models := make([]string, 0, len(seen))
+	for id := range seen {
+		models = append(models, id)
+	}
+	sort.Strings(models)
+	return models, nil
 }
 
 // readErrorBody returns a printable prefix of an HTTP error body.

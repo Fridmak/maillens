@@ -19,6 +19,7 @@ import (
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/digest"
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/llm"
 	"github.com/Fridmak/maillens/internal/web"
 )
 
@@ -39,6 +40,9 @@ type Deps struct {
 	DigestURL        string
 	LoadConfig       func() (config.Config, error)
 	SaveConfig       func(config.Config) error
+	SaveSetup        func(config.Config, string, string) error
+	SecretStatus     func() (passwordSet, apiKeySet bool)
+	Models           func(ctx context.Context) ([]string, error)
 	Instructions     func() (string, error)
 	SaveInstructions func(text string) error
 	Contract         string
@@ -102,6 +106,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /settings", s.handleSettings)
 	mux.HandleFunc("GET /check", s.handleCheck)
 	mux.HandleFunc("GET /api/digest", s.handleDigest)
+	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
+	mux.HandleFunc("POST /api/settings", s.handleSaveSettings)
+	mux.HandleFunc("GET /api/models", s.handleModels)
 	mux.HandleFunc("GET /api/prompt", s.handleGetPrompt)
 	mux.HandleFunc("POST /api/prompt", s.handleSavePrompt)
 	mux.HandleFunc("POST /api/mark", s.handleMark)
@@ -162,7 +169,8 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "prompt is not available", http.StatusInternalServerError)
 		return
 	}
-	writeHTML(w, renderSettings(cfg, instructions, s.deps.Contract))
+	passwordSet, apiKeySet := s.secretStatus()
+	writeHTML(w, renderSettings(cfg, instructions, s.deps.Contract, passwordSet, apiKeySet))
 }
 
 func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
@@ -176,6 +184,215 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, d, http.StatusOK)
+}
+
+// settingsLLM is the nested model section of the settings API.
+type settingsLLM struct {
+	BaseURL   string `json:"base_url"`
+	Model     string `json:"model"`
+	MaxTokens int    `json:"max_tokens"`
+}
+
+// settingsResponse is the JSON view of the editable settings.
+//
+// It has no fields for PasswordFile, APIKeyFile, APIKeyEnv or any secret
+// value: the client only learns whether a secret is available.
+type settingsResponse struct {
+	Email              string      `json:"email"`
+	IMAPHost           string      `json:"imap_host"`
+	DaysBack           int         `json:"days_back"`
+	CutoffDate         string      `json:"cutoff_date"`
+	MaxEmails          int         `json:"max_emails"`
+	BodyChars          int         `json:"body_chars"`
+	MinIntervalMinutes int         `json:"min_interval_minutes"`
+	DailyEmailLimit    int         `json:"daily_email_limit"`
+	LLM                settingsLLM `json:"llm"`
+	PasswordSet        bool        `json:"password_set"`
+	APIKeySet          bool        `json:"api_key_set"`
+}
+
+// settingsLLMPayload is the partial model section of a save request.
+type settingsLLMPayload struct {
+	BaseURL   *string `json:"base_url"`
+	Model     *string `json:"model"`
+	MaxTokens *int    `json:"max_tokens"`
+}
+
+// settingsPayload is the partial update sent by the settings page.
+//
+// Missing fields keep their current values. An empty or omitted Password or
+// APIKey keeps the existing secret file.
+type settingsPayload struct {
+	Email              *string             `json:"email"`
+	IMAPHost           *string             `json:"imap_host"`
+	DaysBack           *int                `json:"days_back"`
+	CutoffDate         *string             `json:"cutoff_date"`
+	MaxEmails          *int                `json:"max_emails"`
+	BodyChars          *int                `json:"body_chars"`
+	MinIntervalMinutes *int                `json:"min_interval_minutes"`
+	DailyEmailLimit    *int                `json:"daily_email_limit"`
+	LLM                *settingsLLMPayload `json:"llm"`
+	Password           *string             `json:"password"`
+	APIKey             *string             `json:"api_key"`
+}
+
+// secretStatus returns the configured secret flags, treating a missing
+// callback as "not set" so a partial test server still renders.
+func (s *Server) secretStatus() (passwordSet, apiKeySet bool) {
+	if s.deps.SecretStatus == nil {
+		return false, false
+	}
+	return s.deps.SecretStatus()
+}
+
+// handleGetSettings returns the editable fields and the secret flags.
+//
+// The response never carries a secret value or the path of a secret file.
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.deps.LoadConfig()
+	if err != nil {
+		writeJSON(w, map[string]string{"status": "config is not available"}, http.StatusInternalServerError)
+		return
+	}
+	passwordSet, apiKeySet := s.secretStatus()
+	writeJSON(w, settingsResponse{
+		Email:              cfg.Email,
+		IMAPHost:           cfg.IMAPHost,
+		DaysBack:           cfg.DaysBack,
+		CutoffDate:         cfg.CutoffDate,
+		MaxEmails:          cfg.MaxEmails,
+		BodyChars:          cfg.BodyChars,
+		MinIntervalMinutes: cfg.MinIntervalMinutes,
+		DailyEmailLimit:    cfg.DailyEmailLimit,
+		LLM: settingsLLM{
+			BaseURL:   cfg.LLM.BaseURL,
+			Model:     cfg.LLM.Model,
+			MaxTokens: cfg.LLM.MaxTokens,
+		},
+		PasswordSet: passwordSet,
+		APIKeySet:   apiKeySet,
+	}, http.StatusOK)
+}
+
+// handleSaveSettings applies the connection form to the current config and
+// stores the optional secrets through SaveSetup.
+//
+// The config is validated before anything is written, so a rejected form
+// leaves the old configuration and the old credentials intact. The request
+// body is never logged.
+func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
+		return
+	}
+	payload, err := decodeJSON[settingsPayload](w, r)
+	if err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	cfg, err := s.deps.LoadConfig()
+	if err != nil {
+		writeJSON(w, map[string]string{"status": "config is not available"}, http.StatusInternalServerError)
+		return
+	}
+	applySettings(&cfg, payload)
+	if err := cfg.Validate(); err != nil {
+		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
+		return
+	}
+	if s.deps.SaveSetup == nil {
+		writeJSON(w, map[string]string{"status": "error", "detail": "Сохранение не настроено."}, http.StatusInternalServerError)
+		return
+	}
+	password, apiKey := "", ""
+	if payload.Password != nil {
+		password = *payload.Password
+	}
+	if payload.APIKey != nil {
+		apiKey = *payload.APIKey
+	}
+	if err := s.deps.SaveSetup(cfg, password, apiKey); err != nil {
+		if s.deps.Logger != nil {
+			s.deps.Logger("settings save failed: " + err.Error())
+		}
+		writeJSON(w, map[string]string{"status": "error", "detail": "Не удалось сохранить настройки: " + err.Error()}, http.StatusInternalServerError)
+		return
+	}
+	// A run may already be active or too recent. The settings are saved
+	// either way, so a refused start must not turn the save into an error.
+	if s.deps.RunAsync != nil {
+		_ = s.deps.RunAsync(false)
+	}
+	writeJSON(w, map[string]string{"status": "ok"}, http.StatusOK)
+}
+
+// handleModels lists the models the configured provider advertises.
+//
+// A missing key is a user error with an actionable message; a provider
+// failure is a gateway error that carries the provider text. Neither answer
+// contains the key.
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Models == nil {
+		writeJSON(w, map[string]string{"detail": "Список моделей не настроен."}, http.StatusInternalServerError)
+		return
+	}
+	models, err := s.deps.Models(r.Context())
+	if err != nil {
+		if errors.Is(err, llm.ErrMissingAPIKey) {
+			writeJSON(w, map[string]string{"detail": "Ключ API не задан. Впишите его в настройках."}, http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, map[string]string{"detail": err.Error()}, http.StatusBadGateway)
+		return
+	}
+	if models == nil {
+		models = []string{}
+	}
+	writeJSON(w, map[string]any{"models": models}, http.StatusOK)
+}
+
+// applySettings copies the present payload fields onto cfg.
+//
+// A nil pointer keeps the current value; this keeps clients that send a
+// subset of the form working. Trimming happens here so validation sees the
+// same values that are stored.
+func applySettings(cfg *config.Config, payload settingsPayload) {
+	if payload.Email != nil {
+		cfg.Email = strings.TrimSpace(*payload.Email)
+	}
+	if payload.IMAPHost != nil {
+		cfg.IMAPHost = strings.TrimSpace(*payload.IMAPHost)
+	}
+	if payload.DaysBack != nil {
+		cfg.DaysBack = *payload.DaysBack
+	}
+	if payload.CutoffDate != nil {
+		cfg.CutoffDate = strings.TrimSpace(*payload.CutoffDate)
+	}
+	if payload.MaxEmails != nil {
+		cfg.MaxEmails = *payload.MaxEmails
+	}
+	if payload.BodyChars != nil {
+		cfg.BodyChars = *payload.BodyChars
+	}
+	if payload.MinIntervalMinutes != nil {
+		cfg.MinIntervalMinutes = *payload.MinIntervalMinutes
+	}
+	if payload.DailyEmailLimit != nil {
+		cfg.DailyEmailLimit = *payload.DailyEmailLimit
+	}
+	if payload.LLM == nil {
+		return
+	}
+	if payload.LLM.BaseURL != nil {
+		cfg.LLM.BaseURL = strings.TrimSpace(*payload.LLM.BaseURL)
+	}
+	if payload.LLM.Model != nil {
+		cfg.LLM.Model = strings.TrimSpace(*payload.LLM.Model)
+	}
+	if payload.LLM.MaxTokens != nil {
+		cfg.LLM.MaxTokens = *payload.LLM.MaxTokens
+	}
 }
 
 func (s *Server) handleGetPrompt(w http.ResponseWriter, r *http.Request) {
@@ -250,13 +467,18 @@ func (s *Server) handleSavePrompt(w http.ResponseWriter, r *http.Request) {
 		}
 		cfg.MaxEmails = *payload.MaxEmails
 	}
-	if err := s.deps.SaveConfig(cfg); err != nil {
-		writeJSON(w, map[string]string{"status": "save failed", "detail": err.Error()}, http.StatusInternalServerError)
-		return
-	}
 	if hasPrompt {
 		if err := s.deps.SaveInstructions(instructions); err != nil {
 			writeJSON(w, map[string]string{"status": "prompt save failed", "detail": err.Error()}, http.StatusInternalServerError)
+			return
+		}
+	}
+	// The prompt form sends only the textarea. Skipping SaveConfig keeps it
+	// usable before the account is filled in, when Validate would reject the
+	// config. Legacy clients that send model or cutoff still go through it.
+	if payload.Model != nil || payload.Cutoff != nil || payload.MaxEmails != nil {
+		if err := s.deps.SaveConfig(cfg); err != nil {
+			writeJSON(w, map[string]string{"status": "save failed", "detail": err.Error()}, http.StatusInternalServerError)
 			return
 		}
 	}
@@ -493,8 +715,8 @@ func renderDigest(d domain.Digest) string {
 	return web.RenderDigest(d, nil)
 }
 
-func renderSettings(cfg config.Config, instructions, contract string) string {
-	return web.RenderSettings(cfg, instructions, contract)
+func renderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool) string {
+	return web.RenderSettings(cfg, instructions, contract, passwordSet, apiKeySet)
 }
 
 func renderCheck() string {

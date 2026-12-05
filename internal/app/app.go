@@ -37,6 +37,7 @@ type App struct {
 	cfg          config.Config
 	cfgPath      string
 	baseDir      string
+	dataDir      string
 	promptPath   string
 	paths        digest.Paths
 	service      *digest.Service
@@ -44,6 +45,7 @@ type App struct {
 	journal      *sqlite.Store
 	dbPath       string
 	customModel  digest.Model
+	listModels   func(ctx context.Context, cfg config.Config) ([]string, error)
 	notifier     notify.Notifier
 	lockPath     string
 	digestURL    string
@@ -63,6 +65,7 @@ type options struct {
 	dialMailbox  func(ctx context.Context) (digest.Mailbox, error)
 	parseItems   digest.ParseItems
 	local        digest.LocalClassifier
+	listModels   func(ctx context.Context, cfg config.Config) ([]string, error)
 }
 
 // Option customises App construction, mostly for tests.
@@ -103,6 +106,15 @@ func WithLocalClassifier(local digest.LocalClassifier) Option {
 	return func(o *options) { o.local = local }
 }
 
+// WithModelLister replaces the provider model listing.
+//
+// The lister receives the current configuration snapshot on every call, so a
+// base URL or key saved on the settings page applies without a restart. Tests
+// use it to inspect the configuration without a network request.
+func WithModelLister(lister func(ctx context.Context, cfg config.Config) ([]string, error)) Option {
+	return func(o *options) { o.listModels = lister }
+}
+
 // Build loads the config and constructs the application.
 func Build(cfgPath string, opts ...Option) (*App, error) {
 	absolute, err := filepath.Abs(cfgPath)
@@ -133,6 +145,7 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		cfg:          cfg,
 		cfgPath:      absolute,
 		baseDir:      baseDir,
+		dataDir:      dataDir,
 		promptPath:   filepath.Join(baseDir, "prompt.txt"),
 		lockPath:     filepath.Join(dataDir, "run.lock"),
 		digestURL:    "http://127.0.0.1:47821/",
@@ -161,16 +174,18 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 
 	dial := optsDial(opts)
 	if dial == nil {
-		host := cfg.IMAPHost
 		dial = func(ctx context.Context) (digest.Mailbox, error) {
-			password, err := secrets.Password(cfg)
+			// Read the configuration on every dial: the settings page can
+			// change the account, host or password without a restart.
+			current := application.configSnapshot()
+			password, err := secrets.Password(current)
 			if err != nil {
 				return nil, fmt.Errorf("app: password: %w", err)
 			}
 			return imap.Dial(ctx, imap.Options{
-				Host:     host,
+				Host:     current.IMAPHost,
 				Port:     993,
-				Email:    cfg.Email,
+				Email:    current.Email,
 				Password: password,
 				Timeout:  30 * time.Second,
 			})
@@ -206,6 +221,7 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 	}
 
 	application.customModel = custom.model
+	application.listModels = custom.listModels
 	application.baseDeps = digest.Deps{
 		Mailboxes:    dial,
 		ParseItems:   parseItems,
@@ -328,6 +344,116 @@ func (a *App) SaveConfig(cfg config.Config) error {
 	a.cfg = cfg
 	a.cfgMu.Unlock()
 	return nil
+}
+
+// SaveSetup validates the configuration, stores non-empty secrets and then
+// persists the configuration atomically.
+//
+// The password and API key are written under the data directory with mode
+// 0600 and referenced from config.json. Empty values keep the current files.
+// Validation runs before any file is written, so an invalid form leaves both
+// the old configuration and the old secrets intact.
+func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if value := strings.TrimSpace(password); value != "" {
+		path, err := a.saveSecret("gmail.password", value)
+		if err != nil {
+			return err
+		}
+		cfg.PasswordFile = path
+	}
+	if value := strings.TrimSpace(apiKey); value != "" {
+		path, err := a.saveSecret("api.key", value)
+		if err != nil {
+			return err
+		}
+		cfg.LLM.APIKeyFile = path
+	}
+	if err := config.Save(a.cfgPath, cfg); err != nil {
+		return fmt.Errorf("app: save config: %w", err)
+	}
+	a.cfgMu.Lock()
+	a.cfg = cfg
+	a.cfgMu.Unlock()
+	return nil
+}
+
+// saveSecret writes one credential file under the data directory and returns
+// its absolute path. The directory and the file are private to the user.
+func (a *App) saveSecret(name, value string) (string, error) {
+	dir := filepath.Join(a.dataDir, "credentials")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("app: create credentials dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, name+".tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("app: create secret file: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		if tmpName != "" {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("app: secure secret file: %w", err)
+	}
+	if _, err := tmp.WriteString(value); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("app: write secret: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("app: sync secret: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("app: close secret: %w", err)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.Rename(tmpName, path); err != nil {
+		return "", fmt.Errorf("app: rename secret: %w", err)
+	}
+	tmpName = ""
+	if err := os.Chmod(path, 0o600); err != nil {
+		return "", fmt.Errorf("app: tighten secret: %w", err)
+	}
+	return path, nil
+}
+
+// SecretStatus reports whether the Gmail password and the LLM API key are
+// available from their configured source. It never returns the values.
+func (a *App) SecretStatus() (passwordSet, apiKeySet bool) {
+	cfg := a.configSnapshot()
+	password, passwordErr := secrets.Password(cfg)
+	apiKey, apiKeyErr := secrets.APIKey(cfg)
+	return passwordErr == nil && password != "", apiKeyErr == nil && apiKey != ""
+}
+
+// Models returns the model identifiers the configured provider advertises.
+//
+// The current configuration snapshot is read on every call, so a base URL,
+// model or key saved on the settings page applies without a restart. A missing
+// key returns an error that wraps llm.ErrMissingAPIKey; a provider failure is
+// returned as is and never contains the key.
+func (a *App) Models(ctx context.Context) ([]string, error) {
+	cfg := a.configSnapshot()
+	if a.listModels != nil {
+		return a.listModels(ctx, cfg)
+	}
+	key, err := secrets.APIKey(cfg)
+	if err != nil || strings.TrimSpace(key) == "" {
+		return nil, fmt.Errorf("app: API key is not configured: %w", llm.ErrMissingAPIKey)
+	}
+	client := llm.New(llm.Options{
+		BaseURL:   cfg.LLM.BaseURL,
+		APIKey:    key,
+		Model:     cfg.LLM.Model,
+		MaxTokens: cfg.LLM.MaxTokens,
+	})
+	return client.Models(ctx)
 }
 
 // Instructions returns the editable prompt instruction.
@@ -536,6 +662,9 @@ func (a *App) NewServer() *httpapi.Server {
 		DigestURL:        a.digestURL,
 		LoadConfig:       func() (config.Config, error) { return a.configSnapshot(), nil },
 		SaveConfig:       a.SaveConfig,
+		SaveSetup:        a.SaveSetup,
+		SecretStatus:     a.SecretStatus,
+		Models:           a.Models,
 		Instructions:     a.Instructions,
 		SaveInstructions: a.SaveInstructions,
 		Contract:         prompt.Contract,

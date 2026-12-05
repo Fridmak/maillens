@@ -55,6 +55,7 @@ type Options struct { BaseURL, APIKey, Model string; MaxTokens int; Timeout time
 type Result struct { Content string; Usage Usage; Cost float64 }
 func New(opts Options) *Client
 func (c *Client) Complete(ctx context.Context, prompt string) (Result, error) // повтор с удвоенным MaxTokens
+func (c *Client) Models(ctx context.Context) ([]string, error) // GET /models, 20 с, 1 MiB, сортировка и дедупликация
 func ParseItems(content string, messages []domain.Message) ([]domain.Item, error) // строгая валидация
 
 // prompt
@@ -98,10 +99,26 @@ func New(deps Deps) *Server
 func (s *Server) Handler() http.Handler // все маршруты под Host/Origin guard и security headers
 func (s *Server) Listen(port int) (net.Listener, error)
 func (s *Server) Serve(listener net.Listener) error
+
+// app
+func Build(cfgPath string, opts ...Option) (*App, error)
+func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error // сначала валидация, потом секреты и config.json
+func (a *App) SecretStatus() (passwordSet, apiKeySet bool) // только флаги, без значений
+func (a *App) Models(ctx context.Context) ([]string, error) // текущий снимок конфига и ключ из secrets.APIKey
 ```
+
+## Настройки
+
+- `GET /api/settings` отдаёт `email`, `imap_host`, `days_back`, `cutoff_date`, `max_emails`, `body_chars`, `min_interval_minutes`, `daily_email_limit`, `llm` и флаги `password_set`, `api_key_set`. Полей с путями и значениями секретов в ответе нет.
+- `POST /api/settings` принимает частичный набор: `nil` сохраняет текущее значение, пустые `password` и `api_key` оставляют прежние файлы. Обработчик валидирует конфиг до `SaveSetup`, поэтому отклонённая форма не трогает ни конфиг, ни секреты.
+- `SaveSetup` пишет `credentials/gmail.password` и `credentials/api.key` с правами 0600 и кладёт в `config.json` только пути.
+- `GET /api/models` идёт через `Deps.Models`: 200 с `{"models":[...]}`, 400 без ключа, 502 при ошибке провайдера с `{"detail":"..."}`. Ключ не попадает ни в ответ, ни в текст ошибки.
+- `POST /api/prompt` сначала сохраняет инструкцию и вызывает `SaveConfig` только для legacy-полей `model`, `cutoff`, `max_emails`: промпт можно сохранить до заполнения аккаунта.
+- Список моделей на странице только заполняет `datalist`: ручной ввод остаётся рабочим, при ошибке модели остаётся текущее значение.
 
 ## Секреты
 
 - `config.json`, `state.json`, `usage.json`, `usage.log`, `dashboard.log`, `output/`, `run.lock`, `*.exe`, `.env` — только локально.
 - Пароль и ключ хранятся в отдельных файлах вне репозитория (`%USERPROFILE%\.gmail_app_password`, `%USERPROFILE%\.opencode-go.key`) или в переменных `GMAIL_APP_PASSWORD`, `OPENCODE_API_KEY`.
+- Настройки могут записать пароль и ключ в `credentials/` рядом с данными (0600); `config.json` хранит только пути.
 - В тестах и примерах только `example.com` и фиктивные ключи.

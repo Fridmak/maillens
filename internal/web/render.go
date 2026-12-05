@@ -90,13 +90,23 @@ func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
 
 // RenderSettings returns the settings page.
 //
-// The model and the per-run limit are taken from cfg.LLM.Model and
-// cfg.MaxEmails; zero values fall back to the config defaults. Empty
-// instructions still render an empty textarea: the caller decides whether that
-// is an error. The contract block is read-only and always comes from the
-// prompt package, never from the textarea.
-func RenderSettings(cfg config.Config, instructions, contract string) string {
+// Zero config values fall back to the config defaults, so the connection form
+// stays usable on first launch when the mailbox is not filled in yet.
+// passwordSet and apiKeySet only drive the "задан" and "не задан" labels: the
+// page never receives a secret value. Empty instructions still render an
+// empty textarea; the caller decides whether that is an error. The contract
+// block is read-only and always comes from the prompt package, never from the
+// textarea.
+func RenderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool) string {
 	defaults := config.Default()
+	imapHost := strings.TrimSpace(cfg.IMAPHost)
+	if imapHost == "" {
+		imapHost = defaults.IMAPHost
+	}
+	baseURL := strings.TrimSpace(cfg.LLM.BaseURL)
+	if baseURL == "" {
+		baseURL = defaults.LLM.BaseURL
+	}
 	model := strings.TrimSpace(cfg.LLM.Model)
 	if model == "" {
 		model = defaults.LLM.Model
@@ -105,20 +115,36 @@ func RenderSettings(cfg config.Config, instructions, contract string) string {
 	if cfg.MaxEmails > 0 {
 		limit = cfg.EffectiveMaxEmails()
 	}
+	daysBack := cfg.DaysBack
+	if daysBack <= 0 {
+		daysBack = defaults.DaysBack
+	}
+	bodyChars := cfg.BodyChars
+	if bodyChars <= 0 {
+		bodyChars = defaults.BodyChars
+	}
 	cutoff := strings.TrimSpace(cfg.CutoffDate)
 	status := "Ограничения по дате нет."
 	if cutoff != "" {
 		status = "Точка отсчёта: всё раньше " + cutoff + " не попадает в дайджест."
 	}
 	page := settingsPage{
-		pageHead:     newHead("Настройки — MailLens", settingsNav(), settingsCSS),
-		Model:        model,
-		MaxEmails:    limit,
-		Cutoff:       cutoff,
-		Instructions: instructions,
-		Contract:     contract,
-		Status:       status,
-		JS:           template.JS(settingsScript),
+		pageHead:         newHead("Настройки - MailLens", settingsNav(), settingsCSS),
+		Email:            strings.TrimSpace(cfg.Email),
+		IMAPHost:         imapHost,
+		BaseURL:          baseURL,
+		Model:            model,
+		DaysBack:         daysBack,
+		MaxEmails:        limit,
+		BodyChars:        bodyChars,
+		Cutoff:           cutoff,
+		PasswordSet:      passwordSet,
+		APIKeySet:        apiKeySet,
+		Instructions:     instructions,
+		Contract:         contract,
+		Status:           "",
+		ConnectionStatus: status,
+		JS:               template.JS(settingsScript),
 	}
 	return executePage("settings", page)
 }

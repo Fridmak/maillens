@@ -259,10 +259,11 @@ func TestRenderSettings(t *testing.T) {
 	cfg.LLM.Model = "test-model"
 	cfg.MaxEmails = 7
 	cfg.CutoffDate = "2026-12-01"
-	page := RenderSettings(cfg, `<script>alert("prompt")</script>`, `{"format": "<json>"}`)
+	page := RenderSettings(cfg, `<script>alert("prompt")</script>`, `{"format": "<json>"}`, false, false)
 	markers := []string{
 		"Настройки",
-		`id="model" value="test-model"`,
+		"Подключение",
+		`id="model" type="text" list="model-options" value="test-model"`,
 		`id="count" type="number" min="1" max="100" step="1" value="7"`,
 		`id="cutoff" type="date" value="2026-12-01"`,
 		`id="today"`,
@@ -270,10 +271,13 @@ func TestRenderSettings(t *testing.T) {
 		`id="prompt"`,
 		`id="contract"`,
 		`id="save"`,
+		`id="save-connection"`,
 		`id="rebuild"`,
 		`id="status"`,
-		"Формат ответа — только чтение",
+		`id="connection-status"`,
+		"Формат ответа - только чтение",
 		"Точка отсчёта: всё раньше 2026-12-01",
+		"/api/settings",
 		"/api/prompt",
 		"/api/refresh",
 	}
@@ -294,7 +298,7 @@ func TestRenderSettings(t *testing.T) {
 }
 
 func TestRenderSettingsDefaults(t *testing.T) {
-	page := RenderSettings(config.Config{}, "", "")
+	page := RenderSettings(config.Config{}, "", "", false, false)
 	if !strings.Contains(page, `value="deepseek-v4.1-flash"`) {
 		t.Error("empty config does not fall back to the default model")
 	}
@@ -304,8 +308,103 @@ func TestRenderSettingsDefaults(t *testing.T) {
 	if !strings.Contains(page, "Ограничения по дате нет.") {
 		t.Error("empty cutoff status is missing")
 	}
-	if !strings.Contains(page, `id="model" value="deepseek-v4.1-flash"`) {
+	if !strings.Contains(page, `id="model" type="text" list="model-options" value="deepseek-v4.1-flash"`) {
 		t.Error("model input is not rendered")
+	}
+	if !strings.Contains(page, `value="imap.gmail.com"`) {
+		t.Error("empty config does not fall back to the default IMAP host")
+	}
+	if !strings.Contains(page, `id="email" type="email" required placeholder="you@gmail.com" value=""`) {
+		t.Error("empty email is not rendered as an empty required field")
+	}
+	if !strings.Contains(page, `value="https://opencode.ai/inference/go/v1"`) {
+		t.Error("empty config does not fall back to the default API address")
+	}
+}
+
+func TestRenderSettingsConnectionPanel(t *testing.T) {
+	cfg := config.Default()
+	cfg.Email = "user@example.com"
+	cfg.IMAPHost = "imap.example.com"
+	cfg.DaysBack = 14
+	cfg.BodyChars = 2000
+	cfg.LLM.BaseURL = "https://api.example.com/v1"
+	cfg.LLM.Model = "test-model"
+	cfg.PasswordFile = `C:\private\gmail.password`
+	cfg.LLM.APIKeyFile = `C:\private\api.key`
+	cfg.LLM.APIKeyEnv = "MAILLENS_SECRET_ENV"
+	page := RenderSettings(cfg, "", "", true, false)
+	markers := []string{
+		`id="email" type="email" required`,
+		`value="user@example.com"`,
+		`id="imap-host" type="text" placeholder="imap.gmail.com" value="imap.example.com"`,
+		`id="password" type="password" autocomplete="new-password" placeholder="оставьте пустым, чтобы не менять"`,
+		`id="base-url" type="url"`,
+		`value="https://api.example.com/v1"`,
+		`id="api-key" type="password" autocomplete="new-password" placeholder="оставьте пустым, чтобы не менять"`,
+		`id="password-state">задан</span>`,
+		`id="api-key-state">не задан</span>`,
+		`id="days-back" type="number" min="1" step="1" value="14"`,
+		`id="body-chars" type="number" min="200" step="1" value="2000"`,
+	}
+	for _, marker := range markers {
+		if !strings.Contains(page, marker) {
+			t.Errorf("settings page is missing marker %q", marker)
+		}
+	}
+	if got := strings.Count(page, `type="password"`); got != 2 {
+		t.Errorf("settings page has %d password inputs, want 2", got)
+	}
+	for _, secret := range []string{cfg.PasswordFile, cfg.LLM.APIKeyFile, cfg.LLM.APIKeyEnv, "gmail.password", "api.key"} {
+		if strings.Contains(page, secret) {
+			t.Errorf("settings page leaks secret reference %q", secret)
+		}
+	}
+	for _, id := range []string{"password", "api-key"} {
+		tag := tagWithID(t, page, id)
+		if strings.Contains(tag, "value=") {
+			t.Errorf("secret input %q carries a value attribute: %s", id, tag)
+		}
+	}
+}
+
+func TestRenderSettingsModelList(t *testing.T) {
+	cfg := config.Default()
+	cfg.LLM.Model = "current-model"
+	page := RenderSettings(cfg, "", "", false, false)
+	markers := []string{
+		`<datalist id="model-options"></datalist>`,
+		`id="models-refresh" type="button"`,
+		`aria-describedby="model-hint"`,
+		`aria-label="Обновить список моделей"`,
+		`id="model-hint" role="status"`,
+		`value="current-model"`,
+		"/api/models",
+	}
+	for _, marker := range markers {
+		if !strings.Contains(page, marker) {
+			t.Errorf("settings page is missing marker %q", marker)
+		}
+	}
+	// The input keeps the manual value: the datalist only suggests options.
+	modelTag := tagWithID(t, page, "model")
+	if !strings.Contains(modelTag, `list="model-options"`) || !strings.Contains(modelTag, `value="current-model"`) {
+		t.Errorf("model input does not keep the current value and the datalist link: %s", modelTag)
+	}
+	if strings.Contains(modelTag, "<select") {
+		t.Error("model input became a strict select")
+	}
+}
+
+func TestRenderSettingsEscapesEmail(t *testing.T) {
+	cfg := config.Default()
+	cfg.Email = `"><script>alert("email")</script>`
+	page := RenderSettings(cfg, "", "", false, false)
+	if strings.Contains(page, `<script>alert("email")</script>`) {
+		t.Error("email is not escaped")
+	}
+	if !strings.Contains(page, `&lt;script&gt;alert(&#34;email&#34;)&lt;/script&gt;`) {
+		t.Error("escaped email is absent")
 	}
 }
 

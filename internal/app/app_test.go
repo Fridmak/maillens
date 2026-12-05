@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +17,7 @@ import (
 	"github.com/Fridmak/maillens/internal/digest"
 	"github.com/Fridmak/maillens/internal/domain"
 	"github.com/Fridmak/maillens/internal/httpapi"
+	"github.com/Fridmak/maillens/internal/llm"
 )
 
 type fakeMailbox struct {
@@ -325,6 +329,254 @@ func TestSaveConfigValidation(t *testing.T) {
 	cfg.Email = ""
 	if err := f.app.SaveConfig(cfg); err == nil {
 		t.Fatal("expected validation error")
+	}
+}
+
+func TestSaveSetupWritesCredentials(t *testing.T) {
+	t.Setenv("GMAIL_APP_PASSWORD", "")
+	t.Setenv("OPENCODE_API_KEY", "")
+	f := newFixture(t)
+	cfg := f.app.Config()
+	cfg.PasswordFile = ""
+	cfg.LLM.APIKeyFile = ""
+	cfg.LLM.APIKeyEnv = "MAILDIGEST_TEST_MISSING"
+	if err := f.app.SaveConfig(cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	if passwordSet, apiKeySet := f.app.SecretStatus(); passwordSet || apiKeySet {
+		t.Fatalf("status before save: password=%v api_key=%v", passwordSet, apiKeySet)
+	}
+
+	if err := f.app.SaveSetup(cfg, "app-password", "api-key"); err != nil {
+		t.Fatalf("save setup: %v", err)
+	}
+	passwordPath := filepath.Join(f.app.dataDir, "credentials", "gmail.password")
+	apiKeyPath := filepath.Join(f.app.dataDir, "credentials", "api.key")
+	password, err := os.ReadFile(passwordPath)
+	if err != nil || string(password) != "app-password" {
+		t.Fatalf("password file=%q err=%v", password, err)
+	}
+	apiKey, err := os.ReadFile(apiKeyPath)
+	if err != nil || string(apiKey) != "api-key" {
+		t.Fatalf("api key file=%q err=%v", apiKey, err)
+	}
+	// Windows reports a synthesized file mode, so the permission bits are
+	// only meaningful on Unix-like systems.
+	if runtime.GOOS != "windows" {
+		for _, path := range []string{passwordPath, apiKeyPath} {
+			info, statErr := os.Stat(path)
+			if statErr != nil {
+				t.Fatalf("stat %s: %v", path, statErr)
+			}
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Errorf("%s mode=%o, want 600", path, perm)
+			}
+		}
+	}
+
+	saved := f.app.Config()
+	if saved.PasswordFile != passwordPath || saved.LLM.APIKeyFile != apiKeyPath {
+		t.Fatalf("config paths: %q %q", saved.PasswordFile, saved.LLM.APIKeyFile)
+	}
+	loaded, err := config.Load(f.cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if loaded.PasswordFile != passwordPath || loaded.LLM.APIKeyFile != apiKeyPath {
+		t.Fatalf("stored config paths: %q %q", loaded.PasswordFile, loaded.LLM.APIKeyFile)
+	}
+	passwordSet, apiKeySet := f.app.SecretStatus()
+	if !passwordSet || !apiKeySet {
+		t.Fatalf("status after save: password=%v api_key=%v", passwordSet, apiKeySet)
+	}
+
+	if err := f.app.SaveSetup(saved, "", ""); err != nil {
+		t.Fatalf("save setup without secrets: %v", err)
+	}
+	password, err = os.ReadFile(passwordPath)
+	if err != nil || string(password) != "app-password" {
+		t.Fatalf("password file changed to %q: %v", password, err)
+	}
+	if after := f.app.Config(); after.PasswordFile != passwordPath || after.LLM.APIKeyFile != apiKeyPath {
+		t.Fatalf("empty secrets dropped the paths: %+v", after)
+	}
+}
+
+func TestSaveSetupRejectsInvalidConfig(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.app.Config()
+	cfg.Email = ""
+	cfg.PasswordFile = ""
+	cfg.LLM.APIKeyFile = ""
+	if err := f.app.SaveSetup(cfg, "app-password", "api-key"); err == nil {
+		t.Fatal("expected validation error")
+	}
+	if _, err := os.Stat(filepath.Join(f.app.dataDir, "credentials")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid config wrote credential files: %v", err)
+	}
+	loaded, err := config.Load(f.cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if loaded.Email != "user@example.com" {
+		t.Fatalf("config was changed after a rejected save: %+v", loaded)
+	}
+}
+
+func TestSettingsAndModelsThroughServer(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Email = "user@example.com"
+	cfg.LLM.APIKeyFile = ""
+	cfg.LLM.APIKeyEnv = "MAILDIGEST_TEST_MISSING"
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	application, err := Build(cfgPath, WithModelLister(func(context.Context, config.Config) ([]string, error) {
+		return []string{"model-a", "model-b"}, nil
+	}))
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer application.Close()
+	// A recent run keeps the background start after a settings save on the
+	// interval check, so the test never dials IMAP.
+	usage := `{"last_run":"` + time.Now().UTC().Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(application.Paths().UsageJSON, []byte(usage), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := application.NewServer().Handler()
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
+		request.Host = "127.0.0.1:47821"
+		if body != "" {
+			request.Header.Set("Content-Type", "application/json")
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	save := call(http.MethodPost, "/api/settings", `{
+		"email": "user@example.com",
+		"password": "app-password",
+		"api_key": "api-key",
+		"llm": {"model": "model-2"}
+	}`)
+	if save.Code != http.StatusOK {
+		t.Fatalf("save settings: %d %s", save.Code, save.Body.String())
+	}
+	passwordPath := filepath.Join(application.dataDir, "credentials", "gmail.password")
+	apiKeyPath := filepath.Join(application.dataDir, "credentials", "api.key")
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if reloaded.PasswordFile != passwordPath || reloaded.LLM.APIKeyFile != apiKeyPath {
+		t.Fatalf("stored paths: %q %q", reloaded.PasswordFile, reloaded.LLM.APIKeyFile)
+	}
+	if reloaded.LLM.Model != "model-2" {
+		t.Fatalf("stored model=%q", reloaded.LLM.Model)
+	}
+	if passwordSet, apiKeySet := application.SecretStatus(); !passwordSet || !apiKeySet {
+		t.Fatalf("statuses: password=%v api_key=%v", passwordSet, apiKeySet)
+	}
+
+	settings := call(http.MethodGet, "/api/settings", "")
+	if settings.Code != http.StatusOK {
+		t.Fatalf("get settings: %d", settings.Code)
+	}
+	if !strings.Contains(settings.Body.String(), `"password_set":true`) ||
+		!strings.Contains(settings.Body.String(), `"api_key_set":true`) {
+		t.Fatalf("settings do not report the saved secrets: %s", settings.Body.String())
+	}
+	if !strings.Contains(settings.Body.String(), `"model":"model-2"`) {
+		t.Fatalf("settings do not report the saved model: %s", settings.Body.String())
+	}
+
+	models := call(http.MethodGet, "/api/models", "")
+	if models.Code != http.StatusOK || !strings.Contains(models.Body.String(), `"model-a"`) {
+		t.Fatalf("models: %d %s", models.Code, models.Body.String())
+	}
+	for _, response := range []*httptest.ResponseRecorder{save, settings, models} {
+		body := response.Body.String()
+		if strings.Contains(body, "app-password") || strings.Contains(body, "MAILDIGEST_TEST_MISSING") {
+			t.Fatalf("response leaks a secret: %s", body)
+		}
+		if strings.Contains(body, passwordPath) || strings.Contains(body, apiKeyPath) {
+			t.Fatalf("response leaks a secret path: %s", body)
+		}
+	}
+}
+
+func TestModelsUsesCurrentConfig(t *testing.T) {
+	var seen config.Config
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Email = "user@example.com"
+	cfg.LLM.Model = "model-before"
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	application, err := Build(cfgPath, WithModelLister(func(_ context.Context, current config.Config) ([]string, error) {
+		seen = current
+		return []string{"model-a", "model-before"}, nil
+	}))
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer application.Close()
+
+	models, err := application.Models(context.Background())
+	if err != nil {
+		t.Fatalf("models: %v", err)
+	}
+	if len(models) != 2 || models[1] != "model-before" {
+		t.Fatalf("models = %v", models)
+	}
+	if seen.LLM.Model != "model-before" {
+		t.Fatalf("lister saw model %q", seen.LLM.Model)
+	}
+
+	// A settings save must be visible to the next listing without a restart.
+	updated := application.Config()
+	updated.LLM.Model = "model-after"
+	if err := application.SaveConfig(updated); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	if _, err := application.Models(context.Background()); err != nil {
+		t.Fatalf("models after save: %v", err)
+	}
+	if seen.LLM.Model != "model-after" {
+		t.Fatalf("lister saw stale model %q", seen.LLM.Model)
+	}
+}
+
+func TestModelsRequiresAPIKey(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Email = "user@example.com"
+	cfg.LLM.APIKeyEnv = "MAILDIGEST_TEST_MISSING"
+	cfg.LLM.APIKeyFile = ""
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	application, err := Build(cfgPath)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer application.Close()
+
+	models, err := application.Models(context.Background())
+	if err == nil || !errors.Is(err, llm.ErrMissingAPIKey) {
+		t.Fatalf("models=%v error=%v, want ErrMissingAPIKey", models, err)
+	}
+	if strings.Contains(err.Error(), "MAILDIGEST_TEST_MISSING") {
+		t.Fatalf("error leaks the key source: %v", err)
 	}
 }
 
