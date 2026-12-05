@@ -32,7 +32,9 @@ android {
 
     packaging {
         jniLibs {
-            useLegacyPackaging = false
+            // Compress the Go runtime so the APK fits the 25 MB mail limit.
+            // Android extracts the library into the app directory at install.
+            useLegacyPackaging = true
         }
     }
 }
