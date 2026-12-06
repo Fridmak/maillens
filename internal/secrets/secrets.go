@@ -9,10 +9,19 @@ import (
 	"strings"
 
 	"github.com/Fridmak/maillens/internal/config"
+	"github.com/Fridmak/maillens/internal/llmprovider"
 )
 
 // ErrEmpty means neither the environment variable nor the file provided a value.
 var ErrEmpty = errors.New("secrets: value is empty")
+
+// KeyStore is the persistent per-provider key source.
+//
+// internal/keystore implements it. The interface keeps this package free of a
+// database dependency and lets tests pass a small fake.
+type KeyStore interface {
+	Get(providerID string) (string, error)
+}
 
 // Value returns the environment variable when set, otherwise the file content.
 // Both sources are trimmed; an empty result returns ErrEmpty.
@@ -56,9 +65,34 @@ func PasswordFor(account config.Account) (string, error) {
 	return Value("", account.PasswordFile)
 }
 
-// APIKey returns the LLM API key.
+// APIKeyFor returns the LLM key of one provider profile.
+//
+// The lookup order is the SQLite keystore, then the environment variable,
+// then the legacy key file. An empty result returns ErrEmpty. The value must
+// never be logged or returned through the HTTP API.
+func APIKeyFor(store KeyStore, provider llmprovider.Resolved) (string, error) {
+	if store != nil {
+		if value, err := store.Get(provider.ID); err == nil {
+			if text := strings.TrimSpace(value); text != "" {
+				return text, nil
+			}
+		}
+	}
+	return Value(provider.APIKeyEnv, provider.APIKeyFile)
+}
+
+// APIKey returns the legacy key of the active provider.
+//
+// Deprecated: new callers use APIKeyFor so the SQLite keystore has priority.
+// This wrapper stays for migration checks and tests that only exercise the
+// environment and file sources.
 func APIKey(cfg config.Config) (string, error) {
-	return Value(cfg.LLM.APIKeyEnv, cfg.LLM.APIKeyFile)
+	cfg = cfg.Normalized()
+	provider, err := llmprovider.Resolve(cfg.LLM.Active, cfg.LLM.Providers)
+	if err != nil {
+		return "", err
+	}
+	return Value(provider.APIKeyEnv, provider.APIKeyFile)
 }
 
 // Mask returns a display-safe form of a secret.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/llmprovider"
 	"github.com/Fridmak/maillens/internal/uimark"
 )
 
@@ -142,19 +143,113 @@ func RenderSettings(cfg config.Config, instructions, contract string, passwordSe
 func RenderSettingsVersion(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked, version string) string {
 	defaults := config.Default()
 	normalized := cfg.Normalized()
-	account, _ := normalized.Active()
+	account, hasAccount := normalized.Active()
 	imapHost := strings.TrimSpace(account.IMAPHost)
 	if imapHost == "" {
 		imapHost = config.DefaultIMAPHost
 	}
 	email := strings.TrimSpace(account.Email)
-	baseURL := strings.TrimSpace(cfg.LLM.BaseURL)
-	if baseURL == "" {
-		baseURL = defaults.LLM.BaseURL
+	providers := normalized.LLM.Providers
+	provider, providerErr := llmprovider.Resolve(normalized.LLM.Active, providers)
+	baseURL, model, providerName := "", "", ""
+	maxTokens, batchSize, minIntervalSeconds := 0, 0, 0
+	keyless, providerPublic := false, false
+	providerNote := ""
+	if providerErr == nil {
+		baseURL = provider.BaseURL
+		model = provider.Model
+		providerName = provider.Name
+		maxTokens = provider.MaxTokens
+		batchSize = provider.BatchSize
+		minIntervalSeconds = int(provider.MinInterval.Seconds())
+		keyless = provider.Keyless
+		providerPublic = provider.Public
+	} else if len(providers) > 0 {
+		// An invalid profile must still leave the page usable so the user can
+		// fix it; validation errors appear when the form is saved.
+		for _, profile := range providers {
+			if profile.ID == normalized.LLM.Active || len(providers) == 1 {
+				baseURL = profile.BaseURL
+				model = profile.Model
+				providerName = profile.Name
+				maxTokens = profile.MaxTokens
+				batchSize = profile.BatchSize
+				minIntervalSeconds = profile.MinIntervalSeconds
+				keyless = profile.Keyless
+				break
+			}
+		}
 	}
-	model := strings.TrimSpace(cfg.LLM.Model)
-	if model == "" {
-		model = defaults.LLM.Model
+	if providerPublic {
+		if preset, ok := llmprovider.MatchPreset(llmprovider.Profile{BaseURL: baseURL}); ok {
+			providerNote = preset.Note
+		} else {
+			providerNote = "Промпт уходит на сторонний сервер без ключа. Включите приватный режим, чтобы отправлять только тему и отправителя."
+		}
+	}
+	providerOptions := make([]settingsProviderOption, 0, len(providers))
+	for _, profile := range providers {
+		public, note := false, ""
+		models := ""
+		if resolved, resolveErr := llmprovider.Resolve(profile.ID, providers); resolveErr == nil {
+			public = resolved.Public
+		}
+		if preset, ok := llmprovider.MatchPreset(profile); ok {
+			note = preset.Note
+			models = strings.Join(preset.Models, ", ")
+		}
+		if public && note == "" {
+			note = "Промпт уходит на сторонний сервер без ключа. Включите приватный режим, чтобы отправлять только тему и отправителя."
+		}
+		option := settingsProviderOption{
+			ID:                 profile.ID,
+			Name:               profile.Name,
+			BaseURL:            profile.BaseURL,
+			Model:              profile.Model,
+			MaxTokens:          profile.MaxTokens,
+			Keyless:            profile.Keyless,
+			BatchSize:          profile.BatchSize,
+			MinIntervalSeconds: profile.MinIntervalSeconds,
+			Active:             profile.ID == normalized.LLM.Active,
+			Public:             public,
+			Note:               note,
+			Models:             models,
+		}
+		if option.Active {
+			option.KeySet = apiKeySet
+			option.KeyMasked = apiKeyMasked
+		}
+		providerOptions = append(providerOptions, option)
+	}
+	presetOptions := make([]settingsPresetOption, 0, len(llmprovider.Presets()))
+	for _, preset := range llmprovider.Presets() {
+		presetOptions = append(presetOptions, settingsPresetOption{
+			ID:                 preset.ID,
+			Name:               preset.Name,
+			BaseURL:            preset.BaseURL,
+			Model:              preset.Model,
+			Models:             strings.Join(preset.Models, ", "),
+			MaxTokens:          preset.MaxTokens,
+			Keyless:            preset.Keyless,
+			BatchSize:          preset.BatchSize,
+			MinIntervalSeconds: preset.MinIntervalSeconds,
+			Public:             preset.Public,
+			Note:               preset.Note,
+		})
+	}
+	privateDefault := providerErr == nil && provider.Public
+	privacyWarning := false
+	if privateDefault {
+		for _, item := range normalized.Accounts {
+			if !item.PrivateMode {
+				privacyWarning = true
+				break
+			}
+		}
+	}
+	privateMode := account.PrivateMode
+	if !hasAccount && privateDefault {
+		privateMode = true
 	}
 	limit := defaults.MaxEmails
 	if cfg.MaxEmails > 0 {
@@ -196,18 +291,30 @@ func RenderSettingsVersion(cfg config.Config, instructions, contract string, pas
 	page := settingsPage{
 		pageHead:           newHead(uimark.Title("Настройки"), settingsNav(), settingsCSS+accountSwitchCSS),
 		AccountID:          normalized.ActiveAccount,
+		Keyless:            keyless,
 		Accounts:           accountOptions,
 		Email:              email,
 		IMAPHost:           imapHost,
 		BaseURL:            baseURL,
 		Model:              model,
+		ProviderName:       providerName,
+		Providers:          providerOptions,
+		Presets:            presetOptions,
+		ActiveProvider:     normalized.LLM.Active,
+		MaxTokens:          maxTokens,
+		BatchSize:          batchSize,
+		MinIntervalSeconds: minIntervalSeconds,
+		ProviderPublic:     providerPublic,
+		ProviderNote:       providerNote,
+		PrivacyWarning:     privacyWarning,
+		PrivateDefault:     privateDefault,
 		DaysBack:           daysBack,
 		MaxEmails:          limit,
 		BodyChars:          bodyChars,
 		MinIntervalMinutes: minInterval,
 		DailyEmailLimit:    dailyLimit,
 		DailyTokenLimit:    dailyTokens,
-		PrivateMode:        account.PrivateMode,
+		PrivateMode:        privateMode,
 		Cutoff:             cutoff,
 		PasswordSet:        passwordSet,
 		APIKeySet:          apiKeySet,

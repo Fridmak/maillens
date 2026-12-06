@@ -94,6 +94,19 @@ func TestNewTrimsBaseURLAndKey(t *testing.T) {
 	}
 }
 
+func TestCompleteAllowsNoKey(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writeJSON(writer, `{"choices":[{"finish_reason":"stop","message":{"content":"answer"}}]}`)
+	}))
+	defer server.Close()
+
+	client := New(Options{BaseURL: server.URL, Keyless: true, Model: "free"})
+	result, err := client.Complete(context.Background(), "prompt")
+	if err != nil || result.Content != "answer" {
+		t.Fatalf("Complete = %q, %v", result.Content, err)
+	}
+}
+
 func TestCompleteSuccess(t *testing.T) {
 	rec := &recorder{}
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -279,6 +292,141 @@ func TestCompleteRetriesTruncatedAnswer(t *testing.T) {
 	}
 }
 
+func TestCompleteRetryStaysInsideCap(t *testing.T) {
+	var mu sync.Mutex
+	var budgets []int
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(request.Body).Decode(&payload)
+		mu.Lock()
+		budgets = append(budgets, payload.MaxTokens)
+		mu.Unlock()
+		writeJSON(writer, `{"choices": [{"finish_reason": "length", "message": {"content": "part"}}]}`)
+	}))
+	defer server.Close()
+
+	client := New(Options{
+		BaseURL: server.URL, Model: "free", MaxTokens: 1500, MaxTokensCap: 1500,
+		Timeout: 5 * time.Second,
+	})
+	if _, err := client.Complete(context.Background(), "prompt"); err == nil {
+		t.Fatal("expected the truncated answer to fail after the retry")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(budgets) != 2 || budgets[0] != 1500 || budgets[1] != 1500 {
+		t.Fatalf("budgets = %v, want [1500 1500]", budgets)
+	}
+}
+
+func TestCompleteRetryUsesTheCapNotDouble(t *testing.T) {
+	var mu sync.Mutex
+	var budgets []int
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		_ = json.NewDecoder(request.Body).Decode(&payload)
+		mu.Lock()
+		budgets = append(budgets, payload.MaxTokens)
+		mu.Unlock()
+		writeJSON(writer, `{"choices": [{"finish_reason": "length", "message": {"content": "part"}}]}`)
+	}))
+	defer server.Close()
+
+	client := New(Options{
+		BaseURL: server.URL, Model: "m", MaxTokens: 1500, MaxTokensCap: 2000,
+		Timeout: 5 * time.Second,
+	})
+	_, _ = client.Complete(context.Background(), "prompt")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(budgets) != 2 || budgets[0] != 1500 || budgets[1] != 2000 {
+		t.Fatalf("budgets = %v, want [1500 2000]", budgets)
+	}
+}
+
+func TestCompletePacesEveryAttempt(t *testing.T) {
+	var mu sync.Mutex
+	var times []time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		mu.Lock()
+		times = append(times, time.Now())
+		mu.Unlock()
+		writeJSON(writer, `{"choices": [{"finish_reason": "stop", "message": {"content": ""}}]}`)
+	}))
+	defer server.Close()
+
+	client := New(Options{
+		BaseURL: server.URL, Model: "m", Timeout: 5 * time.Second,
+		MinInterval: 100 * time.Millisecond,
+	})
+	if _, err := client.Complete(context.Background(), "prompt"); err == nil {
+		t.Fatal("expected an empty completion error")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(times) != 2 {
+		t.Fatalf("attempts = %d, want 2", len(times))
+	}
+	if gap := times[1].Sub(times[0]); gap < 90*time.Millisecond {
+		t.Fatalf("retry started after %s, want the configured pause", gap)
+	}
+}
+
+func TestCompleteRateLimited(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(writer, "slow down")
+	}))
+	defer server.Close()
+
+	client := New(Options{BaseURL: server.URL, Model: "m", Timeout: 5 * time.Second})
+	_, err := client.Complete(context.Background(), "prompt")
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("error = %v, want ErrRateLimited", err)
+	}
+	if !strings.Contains(err.Error(), "429") {
+		t.Fatalf("error = %v, want the status", err)
+	}
+}
+
+func TestCompletePaymentRequiredIsRateLimited(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.WriteHeader(http.StatusPaymentRequired)
+		_, _ = io.WriteString(writer, `{"code":"FREE_LIMIT"}`)
+	}))
+	defer server.Close()
+
+	client := New(Options{BaseURL: server.URL, Model: "m", Timeout: 5 * time.Second})
+	if _, err := client.Complete(context.Background(), "prompt"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("error = %v, want ErrRateLimited", err)
+	}
+}
+
+func TestCompleteBeforeRequestHook(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requests++
+		writeJSON(writer, `{"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}`)
+	}))
+	defer server.Close()
+
+	stop := errors.New("quota")
+	client := New(Options{
+		BaseURL: server.URL, Model: "m", Timeout: 5 * time.Second,
+		BeforeRequest: func(context.Context) error { return stop },
+	})
+	_, err := client.Complete(context.Background(), "prompt")
+	if !errors.Is(err, stop) {
+		t.Fatalf("error = %v, want the hook error", err)
+	}
+	if requests != 0 {
+		t.Fatalf("requests = %d, want 0", requests)
+	}
+}
 func TestCompleteEmptyAnswerTwice(t *testing.T) {
 	var mu sync.Mutex
 	var attempts int
@@ -420,7 +568,7 @@ func TestCompleteFallsBackToConfiguredModel(t *testing.T) {
 }
 
 func TestCompleteRequestError(t *testing.T) {
-	client := New(Options{BaseURL: "://bad", Timeout: time.Second})
+	client := New(Options{BaseURL: "://bad", APIKey: "test", Timeout: time.Second})
 	_, err := client.Complete(context.Background(), "prompt")
 	if err == nil || !strings.Contains(err.Error(), "create request") {
 		t.Fatalf("error = %v", err)
@@ -439,7 +587,7 @@ func TestCompleteTimeout(t *testing.T) {
 		server.Close()
 	})
 
-	client := New(Options{BaseURL: server.URL, Timeout: 25 * time.Millisecond})
+	client := New(Options{BaseURL: server.URL, APIKey: "test", Timeout: 25 * time.Millisecond})
 	_, err := client.Complete(context.Background(), "prompt")
 	if err == nil || !strings.Contains(err.Error(), "send request") {
 		t.Fatalf("error = %v", err)
@@ -622,6 +770,38 @@ func TestModelsRequiresKey(t *testing.T) {
 	_, err := client.Models(context.Background())
 	if !errors.Is(err, ErrMissingAPIKey) {
 		t.Fatalf("error = %v, want ErrMissingAPIKey", err)
+	}
+}
+
+func TestModelsUnsupportedProvider(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requests++
+		_, _ = io.WriteString(writer, "# Models")
+	}))
+	defer server.Close()
+
+	client := New(Options{
+		BaseURL: server.URL, Keyless: true, ModelsUnsupported: true, Timeout: time.Second,
+	})
+	if _, err := client.Models(context.Background()); !errors.Is(err, ErrModelsUnsupported) {
+		t.Fatalf("error = %v, want ErrModelsUnsupported", err)
+	}
+	if requests != 0 {
+		t.Fatalf("requests = %d, want no HTTP call", requests)
+	}
+}
+
+func TestModelsMarkdownBodyIsUnsupported(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/markdown")
+		_, _ = io.WriteString(writer, "# Available models\n\n- openai-fast\n")
+	}))
+	defer server.Close()
+
+	client := New(Options{BaseURL: server.URL, Keyless: true, Timeout: time.Second})
+	if _, err := client.Models(context.Background()); !errors.Is(err, ErrModelsUnsupported) {
+		t.Fatalf("error = %v, want ErrModelsUnsupported", err)
 	}
 }
 

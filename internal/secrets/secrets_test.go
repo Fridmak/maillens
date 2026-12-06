@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Fridmak/maillens/internal/config"
+	"github.com/Fridmak/maillens/internal/llmprovider"
 )
 
 func TestValueFromEnvironment(t *testing.T) {
@@ -67,8 +68,8 @@ func TestPasswordAndAPIKeyReadConfig(t *testing.T) {
 		PasswordFile: passwordPath, Enabled: true,
 	}}
 	cfg.ActiveAccount = "acc-test"
-	cfg.LLM.APIKeyFile = keyPath
-	cfg.LLM.APIKeyEnv = "MAILDIGEST_MISSING_ENV"
+	cfg.LLM.Providers[0].APIKeyFile = keyPath
+	cfg.LLM.Providers[0].APIKeyEnv = "MAILDIGEST_MISSING_ENV"
 
 	password, err := Password(cfg)
 	if err != nil || password != "pw" {
@@ -77,6 +78,49 @@ func TestPasswordAndAPIKeyReadConfig(t *testing.T) {
 	key, err := APIKey(cfg)
 	if err != nil || key != "key" {
 		t.Fatalf("key=%q err=%v", key, err)
+	}
+}
+
+// fakeStore is a KeyStore with one stored value.
+type fakeStore struct {
+	values map[string]string
+	err    error
+}
+
+// Get implements KeyStore.
+func (f fakeStore) Get(providerID string) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	return f.values[providerID], nil
+}
+
+func TestAPIKeyForPrefersTheStore(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "legacy.key")
+	if err := os.WriteFile(filePath, []byte("file-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MAILDIGEST_TEST_KEY", "env-key")
+	provider := llmprovider.Resolved{
+		ID: "p1", APIKeyEnv: "MAILDIGEST_TEST_KEY", APIKeyFile: filePath,
+	}
+
+	key, err := APIKeyFor(fakeStore{values: map[string]string{"p1": "store-key"}}, provider)
+	if err != nil || key != "store-key" {
+		t.Fatalf("store key = %q, %v", key, err)
+	}
+	key, err = APIKeyFor(fakeStore{err: errors.New("boom")}, provider)
+	if err != nil || key != "env-key" {
+		t.Fatalf("env fallback = %q, %v", key, err)
+	}
+	t.Setenv("MAILDIGEST_TEST_KEY", "")
+	key, err = APIKeyFor(nil, provider)
+	if err != nil || key != "file-key" {
+		t.Fatalf("file fallback = %q, %v", key, err)
+	}
+	if _, err := APIKeyFor(nil, llmprovider.Resolved{ID: "p1", APIKeyEnv: "MAILDIGEST_MISSING"}); !errors.Is(err, ErrEmpty) {
+		t.Fatalf("empty error = %v", err)
 	}
 }
 

@@ -17,13 +17,16 @@ fix before public disclosure.
 ## Secrets at runtime
 
 No secrets are stored in the repository. Runtime credentials are read from
-environment variables or from files outside the repository:
+the local key store, environment variables or legacy files:
 
 - `GMAIL_APP_PASSWORD` or the file configured by `password_file`;
-- `OPENCODE_API_KEY` or the file configured by `llm.api_key_file`.
+- model keys from the local SQLite table `llm_keys` in `secrets.db`, then from
+  `llm.api_key_env`, then from the legacy `llm.api_key_file`.
 
-`config.json`, `credentials/`, databases, logs and generated output are ignored
-by git.
+`secrets.db` is created with mode 0600. It stores values as plain text: the
+file mode is the protection, and OS-level encryption (DPAPI on Windows,
+Android Keystore) is future work. `config.json`, `credentials/`, `secrets.db`,
+`llm-quota.json`, databases, logs and generated output are ignored by git.
 
 ## Secrets in CI
 

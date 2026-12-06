@@ -8,6 +8,7 @@ import (
 
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/llmprovider"
 )
 
 // sampleDigest builds a digest with two cards and one history row.
@@ -320,7 +321,7 @@ func TestRenderDigestUsesDigestHistoryWhenNil(t *testing.T) {
 
 func TestRenderSettings(t *testing.T) {
 	cfg := config.Default()
-	cfg.LLM.Model = "test-model"
+	cfg.LLM.Providers[0].Model = "test-model"
 	cfg.MaxEmails = 7
 	cfg.CutoffDate = "2026-12-01"
 	page := RenderSettingsVersion(cfg, `<script>alert("prompt")</script>`, `{"format": "<json>"}`, false, false, "", "1.2.1")
@@ -394,7 +395,7 @@ func TestRenderSettingsVersion(t *testing.T) {
 
 func TestRenderSettingsDefaults(t *testing.T) {
 	page := RenderSettings(config.Config{}, "", "", false, false, "")
-	if !strings.Contains(page, `value="deepseek-v4.1-flash"`) {
+	if !strings.Contains(page, `value="openai-fast"`) {
 		t.Error("empty config does not fall back to the default model")
 	}
 	if !strings.Contains(page, `value="10"`) {
@@ -403,10 +404,10 @@ func TestRenderSettingsDefaults(t *testing.T) {
 	if !strings.Contains(page, "Ограничения по дате нет.") {
 		t.Error("empty cutoff status is missing")
 	}
-	if !strings.Contains(page, `id="model" type="hidden" value="deepseek-v4.1-flash"`) {
+	if !strings.Contains(page, `id="model" type="hidden" value="openai-fast"`) {
 		t.Error("model input is not rendered")
 	}
-	if !strings.Contains(page, `id="model-current">deepseek-v4.1-flash</span>`) {
+	if !strings.Contains(page, `id="model-current">openai-fast</span>`) {
 		t.Error("model trigger does not show the current model")
 	}
 	if !strings.Contains(page, `value="imap.gmail.com"`) {
@@ -415,7 +416,7 @@ func TestRenderSettingsDefaults(t *testing.T) {
 	if !strings.Contains(page, `id="email" type="email" required placeholder="you@gmail.com" value=""`) {
 		t.Error("empty email is not rendered as an empty required field")
 	}
-	if !strings.Contains(page, `value="https://opencode.ai/inference/go/v1"`) {
+	if !strings.Contains(page, `value="https://text.pollinations.ai/v1"`) {
 		t.Error("empty config does not fall back to the default API address")
 	}
 }
@@ -426,11 +427,13 @@ func TestRenderSettingsConnectionPanel(t *testing.T) {
 	cfg.IMAPHost = "imap.example.com"
 	cfg.DaysBack = 14
 	cfg.BodyChars = 2000
-	cfg.LLM.BaseURL = "https://api.example.com/v1"
-	cfg.LLM.Model = "test-model"
+	cfg.LLM.Providers[0].BaseURL = "https://api.example.com/v1"
+	cfg.LLM.Providers[0].Model = "test-model"
+	cfg.LLM.Providers[0].Keyless = false
+	cfg.LLM.Providers[0].MinIntervalSeconds = 0
 	cfg.PasswordFile = `C:\private\gmail.password`
-	cfg.LLM.APIKeyFile = `C:\private\api.key`
-	cfg.LLM.APIKeyEnv = "MAILLENS_SECRET_ENV"
+	cfg.LLM.Providers[0].APIKeyFile = `C:\private\api.key`
+	cfg.LLM.Providers[0].APIKeyEnv = "MAILLENS_SECRET_ENV"
 	page := RenderSettings(cfg, "", "", true, false, "")
 	markers := []string{
 		`id="email" type="email" required`,
@@ -444,16 +447,27 @@ func TestRenderSettingsConnectionPanel(t *testing.T) {
 		`id="api-key-state">не задан</span>`,
 		`id="days-back" type="number" min="1" step="1" value="14"`,
 		`id="body-chars" type="number" min="200" step="1" value="2000"`,
+		`id="provider-select"`,
+		`id="provider-add-open" type="button"`,
+		`id="provider-test" type="button"`,
+		`id="provider-name"`,
+		`id="max-tokens" type="number" min="64" max="32000"`,
+		`id="batch-size" type="number" min="1" max="20"`,
+		`id="provider-interval" type="number" min="0" max="3600"`,
+		`for="provider-interval"`,
+		`id="provider-keyless" type="checkbox"`,
+		`id="provider-preset"`,
+		`id="new-private" type="checkbox"`,
 	}
 	for _, marker := range markers {
 		if !strings.Contains(page, marker) {
 			t.Errorf("settings page is missing marker %q", marker)
 		}
 	}
-	if got := strings.Count(page, `type="password"`); got != 3 {
-		t.Errorf("settings page has %d password inputs, want 3", got)
+	if got := strings.Count(page, `type="password"`); got != 4 {
+		t.Errorf("settings page has %d password inputs, want 4", got)
 	}
-	for _, secret := range []string{cfg.PasswordFile, cfg.LLM.APIKeyFile, cfg.LLM.APIKeyEnv, "gmail.password", "api.key"} {
+	for _, secret := range []string{cfg.PasswordFile, cfg.LLM.Providers[0].APIKeyFile, cfg.LLM.Providers[0].APIKeyEnv, "gmail.password", "api.key"} {
 		if strings.Contains(page, secret) {
 			t.Errorf("settings page leaks secret reference %q", secret)
 		}
@@ -468,6 +482,11 @@ func TestRenderSettingsConnectionPanel(t *testing.T) {
 
 func TestRenderSettingsMaskedKey(t *testing.T) {
 	cfg := config.Default()
+	cfg.LLM.Providers[0] = llmprovider.Profile{
+		ID: "work", Name: "Работа", BaseURL: "https://api.example.com/v1",
+		Model: "m", MaxTokens: 4000,
+	}
+	cfg.LLM.Active = "work"
 	page := RenderSettings(cfg, "", "", true, true, "sk-1...ghij")
 	if !strings.Contains(page, `id="api-key-masked">sk-1...ghij</code>`) {
 		t.Fatal("settings page does not show the masked key")
@@ -482,11 +501,81 @@ func TestRenderSettingsMaskedKey(t *testing.T) {
 	if !strings.Contains(empty, `id="api-key-current" hidden`) {
 		t.Fatal("empty mask must hide the current key line")
 	}
+
+	free := RenderSettings(config.Default(), "", "", false, false, "")
+	if !strings.Contains(free, `id="api-key-state">не требуется</span>`) {
+		t.Fatal("a keyless profile must report that no key is required")
+	}
+	if !strings.Contains(free, `id="provider-warning"`) || !strings.Contains(free, "Публичный сервис") {
+		t.Fatal("the free profile warning is missing")
+	}
+}
+
+func TestRenderSettingsPrivacyWarning(t *testing.T) {
+	cfg := config.Default()
+	cfg.Accounts = []config.Account{{
+		ID: "acc-test", Email: "user@example.com", IMAPHost: "imap.gmail.com", Enabled: true,
+	}}
+	cfg.ActiveAccount = "acc-test"
+	page := RenderSettings(cfg, "", "", false, false, "")
+	if !strings.Contains(page, `id="privacy-warning"`) {
+		t.Fatal("a public provider without private mode must show the privacy warning")
+	}
+	if strings.Contains(page, `id="privacy-warning" hidden`) {
+		t.Fatal("the privacy warning is hidden while private mode is off")
+	}
+
+	cfg.Accounts[0].PrivateMode = true
+	private := RenderSettings(cfg, "", "", false, false, "")
+	if !strings.Contains(private, `id="privacy-warning" hidden`) {
+		t.Fatal("the privacy warning must be hidden when every mailbox is private")
+	}
+
+	local := config.Default()
+	local.LLM.Providers[0] = llmprovider.Profile{
+		ID: "local", Name: "Local Ollama", BaseURL: "http://127.0.0.1:11434/v1",
+		Model: "llama3.2:3b", Keyless: true,
+	}
+	local.LLM.Active = "local"
+	local.Accounts = []config.Account{{
+		ID: "acc-test", Email: "user@example.com", IMAPHost: "imap.gmail.com", Enabled: true,
+	}}
+	local.ActiveAccount = "acc-test"
+	localPage := RenderSettings(local, "", "", false, false, "")
+	if !strings.Contains(localPage, `id="privacy-warning" hidden`) {
+		t.Fatal("a loopback keyless provider must not show the privacy warning")
+	}
+	if strings.Contains(localPage, `id="new-private" type="checkbox" checked`) {
+		t.Fatal("a loopback keyless provider must not check private mode for a new mailbox")
+	}
+}
+
+func TestRenderSettingsNewAccountPrivateDefault(t *testing.T) {
+	cfg := config.Default()
+	page := RenderSettings(cfg, "", "", false, false, "")
+	if !strings.Contains(page, `id="new-private" type="checkbox" checked`) {
+		t.Fatal("a free provider must check private mode for a new mailbox")
+	}
+	if !strings.Contains(page, `id="private-mode" type="checkbox" checked`) {
+		t.Fatal("the first mailbox form must start in private mode for a free provider")
+	}
+	if !strings.Contains(page, "Бесплатный провайдер: отправляются только тема и отправитель") {
+		t.Fatal("the private-mode hint about the free provider is missing")
+	}
+
+	cfg.LLM.Providers[0] = llmprovider.Profile{
+		ID: "work", Name: "Работа", BaseURL: "https://api.example.com/v1", Model: "m",
+	}
+	cfg.LLM.Active = "work"
+	paid := RenderSettings(cfg, "", "", false, false, "")
+	if !strings.Contains(paid, `id="new-private" type="checkbox">`) {
+		t.Fatal("a keyed provider must leave private mode off by default")
+	}
 }
 
 func TestRenderSettingsModelPicker(t *testing.T) {
 	cfg := config.Default()
-	cfg.LLM.Model = "current-model"
+	cfg.LLM.Providers[0].Model = "current-model"
 	page := RenderSettings(cfg, "", "", false, false, "")
 	markers := []string{
 		`id="model" type="hidden" value="current-model"`,
@@ -529,6 +618,31 @@ func TestRenderSettingsModelPicker(t *testing.T) {
 	}
 	if !strings.Contains(page, "prefers-reduced-motion") {
 		t.Error("model sheet has no reduced-motion rule")
+	}
+}
+
+func TestSettingsScriptReadsProviderInterval(t *testing.T) {
+	if !strings.Contains(settingsScript, `min_interval_seconds: Number(field('provider-interval').value)`) {
+		t.Fatal("the provider form must read the provider-interval field")
+	}
+	if !strings.Contains(settingsScript, `min_interval_minutes: Number(field('min-interval').value)`) {
+		t.Fatal("the limits form must keep reading the min-interval field")
+	}
+	if strings.Contains(settingsScript, `min_interval_seconds: Number(field('min-interval').value)`) {
+		t.Fatal("the provider form still reads the background interval")
+	}
+}
+
+func TestSettingsScriptShowsProviderPause(t *testing.T) {
+	if !strings.Contains(settingsScript, "quota.blocked") {
+		t.Fatal("the settings script does not read the provider pause")
+	}
+	if !strings.Contains(settingsScript, "Поставщик временно ограничил запросы") {
+		t.Fatal("the settings script has no honest provider-pause text")
+	}
+	if strings.Contains(settingsScript, "Письма разбирает локальный классификатор до следующего дня") &&
+		!strings.Contains(settingsScript, "quota.exhausted") {
+		t.Fatal("the daily-limit text must stay tied to the exhausted state")
 	}
 }
 

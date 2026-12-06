@@ -5,7 +5,7 @@
       "email": "you@gmail.com",
       "imap_host": "imap.gmail.com",
       "password_file": "C:\\Users\\you\\.gmail_app_password",
-      "private_mode": false,
+      "private_mode": true,
       "enabled": true
     }
   ],
@@ -20,11 +20,30 @@
   "open_browser": true,
   "open_on_new_mail": false,
   "llm": {
-    "base_url": "https://opencode.ai/inference/go/v1",
-    "api_key_env": "OPENCODE_API_KEY",
-    "api_key_file": "C:\\Users\\you\\.opencode-go.key",
-    "model": "deepseek-v4.1-flash",
-    "max_tokens": 12000
+    "active": "free",
+    "providers": [
+      {
+        "id": "free",
+        "name": "Бесплатный (Pollinations)",
+        "base_url": "https://text.pollinations.ai/v1",
+        "model": "openai-fast",
+        "max_tokens": 1500,
+        "keyless": true,
+        "batch_size": 5,
+        "min_interval_seconds": 45
+      },
+      {
+        "id": "opencode",
+        "name": "OpenCode",
+        "base_url": "https://opencode.ai/inference/go/v1",
+        "model": "deepseek-v4.1-flash",
+        "max_tokens": 12000,
+        "keyless": false,
+        "batch_size": 8,
+        "min_interval_seconds": 0,
+        "api_key_env": "OPENCODE_API_KEY"
+      }
+    ]
   },
   "telegram": {
     "bot_token_env": "TELEGRAM_BOT_TOKEN",

@@ -94,15 +94,60 @@ type settingsAccountOption struct {
 	Active bool
 }
 
+// settingsProviderOption is one provider in the settings selector.
+type settingsProviderOption struct {
+	ID                 string
+	Name               string
+	BaseURL            string
+	Model              string
+	MaxTokens          int
+	Keyless            bool
+	BatchSize          int
+	MinIntervalSeconds int
+	Active             bool
+	Public             bool
+	Note               string
+	Models             string
+	KeySet             bool
+	KeyMasked          string
+}
+
+// settingsPresetOption is one add-provider template.
+type settingsPresetOption struct {
+	ID                 string
+	Name               string
+	BaseURL            string
+	Model              string
+	Models             string
+	MaxTokens          int
+	Keyless            bool
+	BatchSize          int
+	MinIntervalSeconds int
+	Public             bool
+	Note               string
+}
+
 // settingsPage is the data of the settings page.
 type settingsPage struct {
 	pageHead
 	AccountID          string
+	Keyless            bool
 	Accounts           []settingsAccountOption
 	Email              string
 	IMAPHost           string
 	BaseURL            string
 	Model              string
+	ProviderName       string
+	Providers          []settingsProviderOption
+	Presets            []settingsPresetOption
+	ActiveProvider     string
+	MaxTokens          int
+	BatchSize          int
+	MinIntervalSeconds int
+	ProviderPublic     bool
+	ProviderNote       string
+	PrivacyWarning     bool
+	PrivateDefault     bool
 	DaysBack           int
 	MaxEmails          int
 	BodyChars          int
@@ -192,6 +237,9 @@ const settingsCSS = `
     font-family: var(--mono); font-size: 12.5px;
   }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .provider-warning { margin: 10px 0 12px; }
+  .quota-line { margin: 8px 0 0; color: var(--muted); font-size: 12.5px; }
+  .quota-line.bad { color: var(--high); font-weight: 600; }
   .facts { margin: 10px 0 0; display: grid; gap: 10px; }
   .facts dt { font-size: 12.5px; font-weight: 650; color: var(--text-2); }
   .facts dd { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
@@ -241,13 +289,14 @@ const checkCSS = `
 
 // settingsScript is the page script for the settings page.
 //
-// The mail, model and limits forms post only their own fields to
-// /api/settings: the server validates them and stores non-empty secrets in
-// separate files. The prompt form posts only the textarea to /api/prompt. The
-// model picker is one dialog shared by desktop and Android: it lists
-// /api/models, filters in place and keeps manual input. A provider failure
-// keeps the last loaded list and shows the server detail. The script is static
-// and contains no user data.
+// The mail and limits forms post their own fields to /api/settings; the model
+// form posts the active provider to /api/provider/update. Profiles, presets
+// and provider switches use /api/provider/*. The server validates every form
+// and stores non-empty keys in the local SQLite keystore. The model picker is
+// one dialog shared by desktop and Android: it lists /api/models, filters in
+// place and keeps manual input. A provider without a JSON model list returns
+// supported=false and the dialog offers preset suggestions or manual input.
+// The script is static and contains no user data.
 const settingsScript = `
   const mailForm = document.getElementById('mail-form');
   const modelForm = document.getElementById('model-form');
@@ -261,6 +310,18 @@ const settingsScript = `
   const accountAdd = document.getElementById('account-add');
   const accountAddCancel = document.getElementById('account-add-cancel');
   const accountRemove = document.getElementById('account-remove');
+  const providerForm = document.getElementById('provider-form');
+  const providerSelect = document.getElementById('provider-select');
+  const providerAddOpen = document.getElementById('provider-add-open');
+  const providerAddForm = document.getElementById('provider-add-form');
+  const providerAdd = document.getElementById('provider-add');
+  const providerAddCancel = document.getElementById('provider-add-cancel');
+  const providerRemove = document.getElementById('provider-remove');
+  const providerTest = document.getElementById('provider-test');
+  const providerPreset = document.getElementById('provider-preset');
+  const presetHint = document.getElementById('preset-hint');
+  const providerKeyless = document.getElementById('provider-keyless');
+  const quotaStatus = document.getElementById('quota-status');
   const passwordInput = document.getElementById('password');
   const apiKeyInput = document.getElementById('api-key');
   const passwordState = document.getElementById('password-state');
@@ -303,7 +364,7 @@ const settingsScript = `
     return document.getElementById(id);
   }
 
-  async function postAccount(path, payload) {
+  async function postJSON(path, payload, fallback) {
     const response = await fetch(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -311,9 +372,13 @@ const settingsScript = `
     });
     const data = await readError(response);
     if (!response.ok) {
-      throw new Error(data.detail || 'Не удалось сохранить почту.');
+      throw new Error(data.detail || fallback || 'Не удалось сохранить.');
     }
     return data;
+  }
+
+  async function postAccount(path, payload) {
+    return postJSON(path, payload, 'Не удалось сохранить почту.');
   }
 
   const accountForm = document.getElementById('account-form');
@@ -362,6 +427,161 @@ const settingsScript = `
     });
   }
 
+  if (providerForm && providerSelect) {
+    providerForm.addEventListener('change', async function () {
+      if (!providerSelect.value) return;
+      try {
+        await postJSON('/api/provider/select', { id: providerSelect.value });
+        window.location.reload();
+      } catch (error) {
+        modelStatus.textContent = error.message;
+      }
+    });
+  }
+
+  if (providerRemove) {
+    providerRemove.addEventListener('click', async function () {
+      if (!providerSelect || !providerSelect.value) return;
+      if (!window.confirm('Удалить этого поставщика? Его ключ будет удалён из локальной базы.')) return;
+      try {
+        await postJSON('/api/provider/remove', { id: providerSelect.value });
+        window.location.reload();
+      } catch (error) {
+        modelStatus.textContent = error.message;
+      }
+    });
+  }
+
+  function selectedPreset() {
+    if (!providerPreset || providerPreset.selectedIndex < 0) return null;
+    return providerPreset.options[providerPreset.selectedIndex];
+  }
+
+  function fillPreset() {
+    const option = selectedPreset();
+    if (!option) return;
+    field('new-provider-name').value = option.dataset.name || '';
+    field('new-base-url').value = option.dataset.baseUrl || '';
+    field('new-model').value = option.dataset.model || '';
+    field('new-max-tokens').value = option.dataset.maxTokens || '';
+    field('new-keyless').checked = option.dataset.keyless === 'true';
+    if (presetHint) presetHint.textContent = option.dataset.note || '';
+  }
+
+  if (providerPreset) {
+    providerPreset.addEventListener('change', fillPreset);
+    fillPreset();
+  }
+  if (providerAddOpen && providerAddForm) {
+    providerAddOpen.addEventListener('click', function () {
+      providerAddForm.hidden = !providerAddForm.hidden;
+      if (!providerAddForm.hidden) fillPreset();
+    });
+  }
+  if (providerAddCancel && providerAddForm) {
+    providerAddCancel.addEventListener('click', function () {
+      providerAddForm.hidden = true;
+    });
+  }
+  if (providerAdd) {
+    providerAdd.addEventListener('click', async function () {
+      const baseURL = field('new-base-url').value.trim();
+      const model = field('new-model').value.trim();
+      if (!baseURL || !model) {
+        modelStatus.textContent = 'Укажите адрес API и модель.';
+        return;
+      }
+      try {
+        await postJSON('/api/provider/add', {
+          preset: providerPreset ? providerPreset.value : '',
+          name: field('new-provider-name').value.trim(),
+          base_url: baseURL,
+          model: model,
+          max_tokens: Number(field('new-max-tokens').value) || 0,
+          keyless: field('new-keyless').checked,
+          api_key: field('new-api-key').value
+        });
+        window.location.reload();
+      } catch (error) {
+        modelStatus.textContent = error.message;
+      }
+    });
+  }
+  if (providerTest) {
+    providerTest.addEventListener('click', async function () {
+      providerTest.disabled = true;
+      modelStatus.textContent = 'Проверяю подключение...';
+      try {
+        const response = await fetch('/api/provider/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: providerSelect ? providerSelect.value : '' })
+        });
+        const data = await response.json().catch(function () { return {}; });
+        if (!response.ok) {
+          modelStatus.textContent = data.detail || 'Проверка не прошла.';
+          return;
+        }
+        modelStatus.textContent = (data.model || 'модель') + ': ' + (data.reply || 'пустой ответ') + ' (' + (data.elapsed_ms || 0) + ' мс)';
+        refreshQuota();
+      } catch (error) {
+        modelStatus.textContent = 'Сервер не ответил на проверку.';
+      } finally {
+        providerTest.disabled = false;
+      }
+    });
+  }
+  if (providerKeyless) {
+    providerKeyless.addEventListener('change', function () {
+      if (!apiKeyState) return;
+      if (providerKeyless.checked) {
+        apiKeyState.textContent = 'не требуется';
+        return;
+      }
+      const hasKey = apiKeyCurrent && !apiKeyCurrent.hidden;
+      apiKeyState.textContent = hasKey ? 'задан' : 'не задан';
+    });
+  }
+
+  async function refreshQuota() {
+    if (!quotaStatus) return;
+    try {
+      const response = await fetch('/api/settings', { cache: 'no-store' });
+      if (!response.ok) return;
+      const data = await response.json();
+      const quota = data.quota || {};
+      const option = providerSelect && providerSelect.selectedIndex >= 0
+        ? providerSelect.options[providerSelect.selectedIndex]
+        : null;
+      const publicProvider = option && option.dataset.public === 'true';
+      if (!publicProvider) {
+        quotaStatus.hidden = true;
+        return;
+      }
+      quotaStatus.hidden = false;
+      if (quota.blocked) {
+        const until = quota.blocked_until ? new Date(quota.blocked_until) : null;
+        let text = 'Поставщик временно ограничил запросы';
+        if (until && !isNaN(until.getTime())) {
+          text += ' до ' + until.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+        }
+        quotaStatus.classList.add('bad');
+        quotaStatus.textContent = text + '. Текущий пакет разобран локально, следующая попытка после паузы.';
+        return;
+      }
+      if (!quota.limit) {
+        quotaStatus.hidden = true;
+        return;
+      }
+      quotaStatus.classList.toggle('bad', Boolean(quota.exhausted));
+      quotaStatus.textContent = quota.exhausted
+        ? 'Дневной лимит использован: ' + quota.requests + ' из ' + quota.limit + ' запросов. Письма разбирает локальный классификатор до следующего дня.'
+        : 'Запросов к бесплатному провайдеру сегодня: ' + quota.requests + ' из ' + quota.limit + '.';
+    } catch (error) {
+      quotaStatus.hidden = true;
+    }
+  }
+
   async function load() {
     try {
       const response = await fetch('/api/prompt');
@@ -393,10 +613,14 @@ const settingsScript = `
 
   function modelBody() {
     return {
-      llm: {
-        base_url: field('base-url').value.trim(),
-        model: modelInput.value.trim()
-      },
+      id: providerSelect ? providerSelect.value : '',
+      name: field('provider-name').value.trim(),
+      base_url: field('base-url').value.trim(),
+      model: modelInput.value.trim(),
+      max_tokens: Number(field('max-tokens').value),
+      keyless: field('provider-keyless').checked,
+      batch_size: Number(field('batch-size').value),
+      min_interval_seconds: Number(field('provider-interval').value),
       api_key: apiKeyInput.value
     };
   }
@@ -429,12 +653,18 @@ const settingsScript = `
       if (typeof data.password_set === 'boolean') {
         passwordState.textContent = data.password_set ? 'задан' : 'не задан';
       }
-      if (typeof data.api_key_set === 'boolean') {
+      if (data.keyless) {
+        apiKeyState.textContent = 'не требуется';
+      } else if (typeof data.api_key_set === 'boolean') {
         apiKeyState.textContent = data.api_key_set ? 'задан' : 'не задан';
       }
       if (data.api_key_masked && apiKeyMask && apiKeyCurrent) {
         apiKeyMask.textContent = data.api_key_masked;
         apiKeyCurrent.hidden = false;
+      }
+      const privacyWarning = document.getElementById('privacy-warning');
+      if (privacyWarning && typeof data.privacy_warning === 'boolean') {
+        privacyWarning.hidden = !data.privacy_warning;
       }
       if (window.MailLensRun && typeof window.MailLensRun.sync === 'function') {
         window.MailLensRun.sync();
@@ -469,10 +699,34 @@ const settingsScript = `
   }
 
   async function saveModel() {
-    const data = await savePayload(modelBody(), modelStatus);
-    if (!data) return;
-    apiKeyInput.value = '';
-    modelStatus.textContent = 'Модель сохранена.';
+    modelStatus.textContent = 'Сохраняю...';
+    try {
+      const response = await fetch('/api/provider/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(modelBody())
+      });
+      const data = await response.json().catch(function () { return {}; });
+      if (!response.ok) {
+        modelStatus.textContent = data.detail || 'Не удалось сохранить поставщика.';
+        return;
+      }
+      apiKeyInput.value = '';
+      const keyless = field('provider-keyless').checked;
+      if (keyless) {
+        apiKeyState.textContent = 'не требуется';
+      } else if (typeof data.key_set === 'boolean') {
+        apiKeyState.textContent = data.key_set ? 'задан' : 'не задан';
+      }
+      if (data.key_masked && apiKeyMask && apiKeyCurrent) {
+        apiKeyMask.textContent = data.key_masked;
+        apiKeyCurrent.hidden = false;
+      }
+      modelStatus.textContent = 'Поставщик сохранён.';
+      refreshQuota();
+    } catch (error) {
+      modelStatus.textContent = 'Сервер не ответил. Настройки не сохранены.';
+    }
   }
 
   async function saveLimits() {
@@ -692,6 +946,22 @@ const settingsScript = `
         const noKey = response.status === 400 && detail.indexOf('Ключ API') !== -1;
         showModelMessage(detail, noKey);
         modelNote.textContent = '';
+        return;
+      }
+      if (data.supported === false) {
+        const option = providerSelect && providerSelect.selectedIndex >= 0
+          ? providerSelect.options[providerSelect.selectedIndex]
+          : null;
+        const hints = option && option.dataset.models
+          ? option.dataset.models.split(',').map(function (item) { return item.trim(); }).filter(Boolean)
+          : [];
+        models = hints;
+        modelsLoaded = true;
+        hideModelMessage();
+        modelNote.textContent = hints.length
+          ? 'Провайдер не отдаёт список моделей. Ниже подсказки, можно вписать вручную.'
+          : 'Провайдер не отдаёт список моделей. Впишите идентификатор вручную.';
+        renderModels();
         return;
       }
       models = Array.isArray(data.models) ? data.models : [];
@@ -935,6 +1205,7 @@ const settingsScript = `
   if (checkUpdateButton) checkUpdateButton.addEventListener('click', checkUpdate);
 
   load();
+  refreshQuota();
 `
 
 // checkScript is the page script for the self-check page.
@@ -1252,8 +1523,8 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
       <label class="field" for="new-password">Пароль приложения</label>
       <input class="input" id="new-password" type="password" autocomplete="new-password" placeholder="пароль приложения Gmail">
       <label class="toggle-row" for="new-private">
-        <input id="new-private" type="checkbox">
-        <span><b>Приватный режим</b> для этой почты</span>
+        <input id="new-private" type="checkbox"{{if .PrivateDefault}} checked{{end}}>
+        <span><b>Приватный режим</b> для этой почты. <span id="new-private-note"{{if not .PrivateDefault}} hidden{{end}}>Бесплатный провайдер: отправляются только тема и отправитель.</span></span>
       </label>
       <div class="row">
         <button class="btn btn-primary" id="account-add" type="button">Добавить</button>
@@ -1293,14 +1564,88 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
 
   <section class="panel">
     <h2>Модель</h2>
-    <p class="hint">OpenAI-совместимый API. Ключ хранится отдельно и показывается только маской.</p>
+    <p class="hint">Поставщик модели и его ключ. У каждого профиля свой адрес, модель и ключ; ключ хранится отдельно и показывается только маской. Профилей до 5.</p>
+    <div class="account-bar">
+      <form class="account-pick" id="provider-form">
+        <label class="field" for="provider-select">Поставщик</label>
+        <select class="input" id="provider-select">
+          {{range .Providers}}<option value="{{.ID}}" data-name="{{.Name}}" data-base-url="{{.BaseURL}}" data-model="{{.Model}}" data-max-tokens="{{.MaxTokens}}" data-keyless="{{.Keyless}}" data-batch-size="{{.BatchSize}}" data-min-interval="{{.MinIntervalSeconds}}" data-public="{{.Public}}" data-note="{{.Note}}" data-models="{{.Models}}" data-key-set="{{.KeySet}}" data-key-masked="{{.KeyMasked}}"{{if .Active}} selected{{end}}>{{.Name}}</option>
+          {{end}}
+        </select>
+      </form>
+      <div class="account-actions">
+        <button class="btn btn-ghost" id="provider-add-open" type="button">Добавить поставщика</button>
+        <button class="btn btn-ghost" id="provider-remove" type="button"{{if le (len .Providers) 1}} disabled{{end}}>Удалить</button>
+        <button class="btn btn-ghost" id="provider-test" type="button">Проверить подключение</button>
+      </div>
+    </div>
+    <p class="hint">«Добавить поставщика» предлагает бесплатный Pollinations или свой OpenAI-совместимый API. Список показывает все профили, активный выбирается здесь.</p>
+
+    <div class="banner banner-note provider-warning" id="provider-warning"{{if not .ProviderPublic}} hidden{{end}}>
+      <div><strong>Публичный сервис.</strong> <span id="provider-warning-text">{{.ProviderNote}}</span></div>
+    </div>
+    <div class="banner banner-note provider-warning" id="privacy-warning"{{if not .PrivacyWarning}} hidden{{end}}>
+      <div><strong>Приватность.</strong> У одной из почт приватный режим выключен, поэтому бесплатный поставщик увидит и текст письма. Включите приватный режим в блоке «Почта».</div>
+    </div>
+
+    <div id="provider-add-form" hidden>
+      <div class="two">
+        <div>
+          <label class="field" for="provider-preset">Шаблон</label>
+          <select class="input" id="provider-preset">
+            {{range .Presets}}<option value="{{.ID}}" data-name="{{.Name}}" data-base-url="{{.BaseURL}}" data-model="{{.Model}}" data-models="{{.Models}}" data-max-tokens="{{.MaxTokens}}" data-keyless="{{.Keyless}}" data-batch-size="{{.BatchSize}}" data-min-interval="{{.MinIntervalSeconds}}" data-public="{{.Public}}" data-note="{{.Note}}">{{.Name}}</option>
+            {{end}}
+          </select>
+          <p class="hint" id="preset-hint"></p>
+        </div>
+        <div>
+          <label class="field" for="new-provider-name">Название</label>
+          <input class="input" id="new-provider-name" maxlength="60" autocapitalize="off" autocomplete="off">
+        </div>
+      </div>
+      <div class="two">
+        <div>
+          <label class="field" for="new-base-url">Адрес API</label>
+          <input class="input" id="new-base-url" type="url" placeholder="https://api.example.com/v1" autocapitalize="off" autocorrect="off" spellcheck="false">
+        </div>
+        <div>
+          <label class="field" for="new-model">Модель</label>
+          <input class="input" id="new-model" autocapitalize="off" autocorrect="off" spellcheck="false">
+        </div>
+      </div>
+      <div class="two">
+        <div>
+          <label class="field" for="new-max-tokens">Токенов на ответ</label>
+          <input class="input" id="new-max-tokens" type="number" min="64" max="32000" step="1">
+        </div>
+        <div>
+          <label class="field" for="new-api-key">Ключ API</label>
+          <input class="input" id="new-api-key" type="password" autocomplete="new-password" placeholder="для бесплатного не нужен">
+        </div>
+      </div>
+      <label class="toggle-row" for="new-keyless">
+        <input id="new-keyless" type="checkbox">
+        <span><b>Без ключа</b> — локальный или анонимный API.</span>
+      </label>
+      <div class="row">
+        <button class="btn btn-primary" id="provider-add" type="button">Добавить</button>
+        <button class="btn btn-ghost" id="provider-add-cancel" type="button">Отмена</button>
+      </div>
+    </div>
+
     <form id="model-form" autocomplete="off">
       <div class="two">
         <div>
-          <label class="field" for="base-url">Адрес API</label>
-          <input class="input" id="base-url" type="url" placeholder="https://opencode.ai/inference/go/v1" value="{{.BaseURL}}" autocapitalize="off" autocorrect="off" spellcheck="false">
-          <p class="hint">Корень OpenAI-совместимого API без завершающего слэша.</p>
+          <label class="field" for="provider-name">Название</label>
+          <input class="input" id="provider-name" value="{{.ProviderName}}" maxlength="60" autocapitalize="off" autocomplete="off">
         </div>
+        <div>
+          <label class="field" for="base-url">Адрес API</label>
+          <input class="input" id="base-url" type="url" placeholder="https://api.example.com/v1" value="{{.BaseURL}}" autocapitalize="off" autocorrect="off" spellcheck="false">
+          <p class="hint">Корень OpenAI-совместимого API без завершающего слэша. Для локального сервера разрешён http на 127.0.0.1.</p>
+        </div>
+      </div>
+      <div class="two">
         <div>
           <label class="field" for="model-trigger">Модель</label>
           <input id="model" type="hidden" value="{{.Model}}">
@@ -1310,13 +1655,37 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
           </button>
           <p class="hint" id="model-hint">Модель передаётся в каждом запросе к API. Список можно обновить в окне выбора.</p>
         </div>
+        <div>
+          <label class="field" for="max-tokens">Токенов на ответ</label>
+          <input class="input" id="max-tokens" type="number" min="64" max="32000" step="1" value="{{.MaxTokens}}">
+          <p class="hint">Потолок одного ответа. Повтор при обрезке не поднимает его выше этого значения.</p>
+        </div>
       </div>
 
       <label class="field" for="api-key">Ключ API</label>
       <input class="input" id="api-key" type="password" autocomplete="new-password" placeholder="оставьте пустым, чтобы не менять">
-      <p class="hint">Статус: <span id="api-key-state">{{if .APIKeySet}}задан{{else}}не задан{{end}}</span>.<span id="api-key-current"{{if not .APIKeyMasked}} hidden{{end}}> Текущий ключ: <code class="masked-key" id="api-key-masked">{{.APIKeyMasked}}</code>.</span> Пустое поле сохраняет текущий ключ. <a href="https://github.com/Fridmak/maillens#бесплатный-ключ-api" target="_blank" rel="noopener">Где взять бесплатный ключ?</a></p>
+      <p class="hint">Статус: <span id="api-key-state">{{if .Keyless}}не требуется{{else if .APIKeySet}}задан{{else}}не задан{{end}}</span>.<span id="api-key-current"{{if not .APIKeyMasked}} hidden{{end}}> Текущий ключ: <code class="masked-key" id="api-key-masked">{{.APIKeyMasked}}</code>.</span> Пустое поле сохраняет текущий ключ. Ключ хранится в локальной базе <code>secrets.db</code> с правами 0600. <a href="https://github.com/Fridmak/maillens#поставщики-модели" target="_blank" rel="noopener">Как подключить своего поставщика?</a></p>
+
+      <div class="two">
+        <div>
+          <label class="field" for="batch-size">Писем в одном запросе</label>
+          <input class="input" id="batch-size" type="number" min="1" max="20" step="1" value="{{.BatchSize}}">
+          <p class="hint">Меньше писем — короче ответ и меньше риск обрезки JSON.</p>
+        </div>
+        <div>
+          <label class="field" for="provider-interval">Пауза между запросами, секунд</label>
+          <input class="input" id="provider-interval" type="number" min="0" max="3600" step="1" value="{{.MinIntervalSeconds}}">
+          <p class="hint">0 — без паузы. Для бесплатного провайдера минимум 45 секунд задаёт сервис.</p>
+        </div>
+      </div>
+
+      <label class="toggle-row" for="provider-keyless">
+        <input id="provider-keyless" type="checkbox"{{if .Keyless}} checked{{end}}>
+        <span><b>Без ключа</b> — поставщик работает без токена: локальный сервер или анонимный API.</span>
+      </label>
+      <p class="quota-line" id="quota-status" role="status" hidden></p>
       <div class="row">
-        <button class="btn btn-primary" id="save-model" type="submit">Сохранить модель</button>
+        <button class="btn btn-primary" id="save-model" type="submit">Сохранить поставщика</button>
       </div>
       <p class="status" id="model-status" role="status"></p>
     </form>

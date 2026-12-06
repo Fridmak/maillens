@@ -11,17 +11,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/Fridmak/maillens/internal/llmprovider"
 	"github.com/Fridmak/maillens/internal/timewindow"
 )
 
 const (
-	defaultModel          = "deepseek-v4.1-flash"
 	cutoffLayout          = "2006-01-02"
 	minMaxEmails          = 1
 	maxMaxEmails          = 100
@@ -29,24 +28,92 @@ const (
 	maxMinIntervalMinutes = 10080
 )
 
-// LLMConfig describes the OpenAI-compatible API used for classification.
+// LLMConfig describes the language-model providers and the active one.
 //
-// The API key itself is never stored in config.json: APIKeyEnv names an
-// environment variable and APIKeyFile points to a key file outside the
-// repository. The environment variable wins when both are set.
+// Profiles are stored as data, so a user can keep several providers (for
+// example OpenCode, OpenRouter and a local server) and switch between them
+// without re-entering keys. Vendor knowledge lives in llmprovider presets,
+// not in this package.
+//
+// The single-provider fields BaseURL, APIKeyEnv, APIKeyFile, Model and
+// MaxTokens exist only for migration from older versions. They are read once
+// when Providers is empty and are cleared after the conversion.
 type LLMConfig struct {
-	// BaseURL is the API root without a trailing slash, for example
-	// "https://opencode.ai/inference/go/v1".
-	BaseURL string `json:"base_url"`
-	// APIKeyEnv is the environment variable that holds the API key.
-	APIKeyEnv string `json:"api_key_env"`
-	// APIKeyFile is an optional file with the API key.
-	APIKeyFile string `json:"api_key_file"`
-	// Model is the model identifier sent in every request.
-	Model string `json:"model"`
-	// MaxTokens is the first-attempt token limit; the client may retry with
-	// twice this value when the answer was truncated.
-	MaxTokens int `json:"max_tokens"`
+	// Active is the identifier of the profile used for requests.
+	Active string `json:"active,omitempty"`
+	// Providers lists up to llmprovider.MaxLLMProviders profiles.
+	Providers []llmprovider.Profile `json:"providers,omitempty"`
+	// BaseURL is the legacy API root.
+	//
+	// Deprecated: read during migration only.
+	BaseURL string `json:"base_url,omitempty"`
+	// APIKeyEnv is the legacy environment variable that holds the key.
+	//
+	// Deprecated: read during migration only.
+	APIKeyEnv string `json:"api_key_env,omitempty"`
+	// APIKeyFile is the legacy key file.
+	//
+	// Deprecated: read during migration only.
+	APIKeyFile string `json:"api_key_file,omitempty"`
+	// Model is the legacy model identifier.
+	//
+	// Deprecated: read during migration only.
+	Model string `json:"model,omitempty"`
+	// MaxTokens is the legacy reply budget.
+	//
+	// Deprecated: read during migration only.
+	MaxTokens int `json:"max_tokens,omitempty"`
+}
+
+// normalized converts a legacy single-provider section into a profile list.
+//
+// When no profile exists, the legacy fields become one "default" profile
+// named "Основной"; a completely empty section falls back to the free
+// Pollinations profile. The legacy fields are cleared so the next save writes
+// only the new format. The function is idempotent.
+func (l LLMConfig) normalized() LLMConfig {
+	if len(l.Providers) == 0 {
+		profile := l.legacyProfile()
+		l.Providers = []llmprovider.Profile{profile}
+		l.Active = profile.ID
+	}
+	for index := range l.Providers {
+		l.Providers[index] = llmprovider.ApplyDefaults(l.Providers[index])
+	}
+	if strings.TrimSpace(l.Active) == "" && len(l.Providers) > 0 {
+		l.Active = l.Providers[0].ID
+	}
+	l.BaseURL = ""
+	l.APIKeyEnv = ""
+	l.APIKeyFile = ""
+	l.Model = ""
+	l.MaxTokens = 0
+	return l
+}
+
+// legacyProfile converts the old single-provider fields into one profile.
+//
+// A section that carries no address and no model at all means a fresh install
+// and yields the free profile. Otherwise the old address, model, budget and
+// key source are kept verbatim, so an existing OpenCode install keeps working
+// without re-entering the key.
+func (l LLMConfig) legacyProfile() llmprovider.Profile {
+	if strings.TrimSpace(l.BaseURL) == "" &&
+		strings.TrimSpace(l.Model) == "" &&
+		strings.TrimSpace(l.APIKeyEnv) == "" &&
+		strings.TrimSpace(l.APIKeyFile) == "" &&
+		l.MaxTokens == 0 {
+		return llmprovider.DefaultProfile()
+	}
+	return llmprovider.ApplyDefaults(llmprovider.Profile{
+		ID:         "default",
+		Name:       "Основной",
+		BaseURL:    l.BaseURL,
+		Model:      l.Model,
+		MaxTokens:  l.MaxTokens,
+		APIKeyEnv:  l.APIKeyEnv,
+		APIKeyFile: l.APIKeyFile,
+	})
 }
 
 // TelegramConfig describes the optional Telegram notification target.
@@ -85,8 +152,9 @@ type Account struct {
 // Config is the content of config.json.
 //
 // The field names and JSON tags match the Python version. Secrets are not
-// part of the file: the Gmail password and the API key live in separate files
-// or environment variables referenced from here.
+// part of the file: the Gmail password lives in a referenced private file and
+// model keys live in the local SQLite keystore; config.json only stores
+// provider profiles without values.
 type Config struct {
 	// Accounts lists up to MaxAccounts mailbox profiles.
 	Accounts []Account `json:"accounts,omitempty"`
@@ -144,6 +212,7 @@ const DefaultDailyTokenLimit = 200000
 // never be embedded in the source. The returned value does not pass Validate
 // until at least one account is filled in.
 func Default() Config {
+	free := llmprovider.DefaultProfile()
 	return Config{
 		DaysBack:           7,
 		CutoffDate:         "",
@@ -154,12 +223,9 @@ func Default() Config {
 		DailyTokenLimit:    DefaultDailyTokenLimit,
 		OpenBrowser:        true,
 		OpenOnNewMail:      false,
-		LLM: LLMConfig{ // #nosec G101 -- environment variable name, not a secret
-			BaseURL:    "https://opencode.ai/inference/go/v1",
-			APIKeyEnv:  "OPENCODE_API_KEY",
-			APIKeyFile: "",
-			Model:      defaultModel,
-			MaxTokens:  12000,
+		LLM: LLMConfig{
+			Active:    free.ID,
+			Providers: []llmprovider.Profile{free},
 		},
 		Telegram: TelegramConfig{ // #nosec G101 -- environment variable name, not a secret
 			BotTokenEnv: "TELEGRAM_BOT_TOKEN",
@@ -179,6 +245,15 @@ const DefaultIMAPHost = "imap.gmail.com"
 // anything. The legacy fields are cleared in the returned copy and are omitted
 // when the config is saved again.
 func (c Config) Normalized() Config {
+	// The configuration snapshot is shared between goroutines: a caller may
+	// edit the returned value freely, so the slices must not alias the
+	// original config.
+	if len(c.Accounts) > 0 {
+		c.Accounts = append([]Account(nil), c.Accounts...)
+	}
+	if len(c.LLM.Providers) > 0 {
+		c.LLM.Providers = append([]llmprovider.Profile(nil), c.LLM.Providers...)
+	}
 	if len(c.Accounts) == 0 && strings.TrimSpace(c.Email) != "" {
 		email := strings.TrimSpace(c.Email)
 		host := strings.TrimSpace(c.IMAPHost)
@@ -205,6 +280,7 @@ func (c Config) Normalized() Config {
 	if c.DailyTokenLimit <= 0 {
 		c.DailyTokenLimit = DefaultDailyTokenLimit
 	}
+	c.LLM = c.LLM.normalized()
 	return c
 }
 
@@ -252,6 +328,27 @@ func Load(path string) (Config, error) {
 	data, err := os.ReadFile(path) // #nosec G304 -- operator-configured local path
 	if err != nil {
 		return Default(), fmt.Errorf("config: read %q: %w", path, err)
+	}
+	// The loader starts from Default so absent fields keep their defaults.
+	// A provider list is different: when the file has none, the default free
+	// profile must not survive, otherwise the legacy fields would never be
+	// read. The probe only inspects the llm section.
+	var probe struct {
+		LLM *struct {
+			Active    string            `json:"active"`
+			Providers []json.RawMessage `json:"providers"`
+		} `json:"llm"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return Default(), fmt.Errorf("config: parse %q: %w", path, err)
+	}
+	if probe.LLM == nil || len(probe.LLM.Providers) == 0 {
+		cfg.LLM.Providers = nil
+		cfg.LLM.Active = ""
+	} else if strings.TrimSpace(probe.LLM.Active) == "" {
+		// A new-format file without an active provider starts with the first
+		// listed profile instead of the built-in free one.
+		cfg.LLM.Active = ""
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Default(), fmt.Errorf("config: parse %q: %w", path, err)
@@ -355,22 +452,8 @@ func (c Config) Validate() error {
 			return fmt.Errorf("time_zone: неизвестный часовой пояс %q: %w", c.TimeZone, err)
 		}
 	}
-	if strings.TrimSpace(c.LLM.BaseURL) == "" {
-		return errors.New("llm.base_url: укажите адрес API")
-	}
-	parsed, err := url.Parse(strings.TrimSpace(c.LLM.BaseURL))
-	if err != nil || parsed.Host == "" {
-		return fmt.Errorf("llm.base_url: некорректный адрес %q", c.LLM.BaseURL)
-	}
-	if parsed.User != nil || parsed.Fragment != "" {
-		return errors.New("llm.base_url: логин в URL и fragment запрещены")
-	}
-	loopback := parsed.Hostname() == "127.0.0.1" || parsed.Hostname() == "localhost" || parsed.Hostname() == "::1"
-	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && loopback) {
-		return fmt.Errorf("llm.base_url: нужен https, получено %q", parsed.Scheme)
-	}
-	if strings.TrimSpace(c.LLM.Model) == "" {
-		return errors.New("llm.model: укажите модель")
+	if err := llmprovider.Validate(c.LLM.Providers, c.LLM.Active); err != nil {
+		return err
 	}
 	return nil
 }

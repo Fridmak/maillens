@@ -18,6 +18,8 @@ import (
 	"github.com/Fridmak/maillens/internal/domain"
 	"github.com/Fridmak/maillens/internal/httpapi"
 	"github.com/Fridmak/maillens/internal/llm"
+	"github.com/Fridmak/maillens/internal/llmprovider"
+	"github.com/Fridmak/maillens/internal/secrets"
 )
 
 type fakeMailbox struct {
@@ -92,8 +94,8 @@ func newFixture(t *testing.T) *fixture {
 	cfg := config.Default()
 	cfg.Email = "user@example.com"
 	cfg.PasswordFile = passwordPath
-	cfg.LLM.APIKeyFile = keyPath
-	cfg.LLM.APIKeyEnv = "MAILDIGEST_TEST_MISSING"
+	cfg.LLM.Providers[0].APIKeyFile = keyPath
+	cfg.LLM.Providers[0].APIKeyEnv = "MAILDIGEST_TEST_MISSING"
 	cfgPath := filepath.Join(dir, "config.json")
 	if err := config.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)
@@ -379,6 +381,24 @@ func TestMarkReadThroughApp(t *testing.T) {
 	}
 }
 
+func TestModelForFreeEndpointNeedsNoKey(t *testing.T) {
+	t.Setenv("OPENCODE_API_KEY", "")
+	application := &App{}
+	cfg := config.Default()
+	cfg.LLM.Providers[0].APIKeyFile = ""
+	cfg.LLM.Providers[0].APIKeyEnv = ""
+	if model := application.modelFor(cfg); model == nil {
+		t.Fatal("free endpoint without a key must still build a model")
+	}
+	cfg.LLM.Providers[0] = llmprovider.Profile{
+		ID: "paid", BaseURL: "https://opencode.ai/inference/go/v1", Model: "deepseek-v4.1-flash",
+	}
+	cfg.LLM.Active = "paid"
+	if model := application.modelFor(cfg); model != nil {
+		t.Fatal("paid endpoint without a key must not build a model")
+	}
+}
+
 func TestDigestURLForAccount(t *testing.T) {
 	application := &App{digestURL: "http://127.0.0.1:47821/"}
 	if got := application.digestURLFor("acc-test"); got != "http://127.0.0.1:47821/open/acc-test" {
@@ -483,8 +503,8 @@ func TestSaveSetupWritesCredentials(t *testing.T) {
 	f := newFixture(t)
 	cfg := f.app.Config()
 	cfg.Accounts[0].PasswordFile = ""
-	cfg.LLM.APIKeyFile = ""
-	cfg.LLM.APIKeyEnv = "MAILDIGEST_TEST_MISSING"
+	cfg.LLM.Providers[0].APIKeyFile = ""
+	cfg.LLM.Providers[0].APIKeyEnv = "MAILDIGEST_TEST_MISSING"
 	if err := f.app.SaveConfig(cfg); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
@@ -496,19 +516,18 @@ func TestSaveSetupWritesCredentials(t *testing.T) {
 		t.Fatalf("save setup: %v", err)
 	}
 	passwordPath := filepath.Join(f.app.dataDir, "credentials", "gmail-"+f.app.Config().Accounts[0].ID+".password")
-	apiKeyPath := filepath.Join(f.app.dataDir, "credentials", "api.key")
 	password, err := os.ReadFile(passwordPath)
 	if err != nil || string(password) != "app-password" {
 		t.Fatalf("password file=%q err=%v", password, err)
 	}
-	apiKey, err := os.ReadFile(apiKeyPath)
-	if err != nil || string(apiKey) != "api-key" {
-		t.Fatalf("api key file=%q err=%v", apiKey, err)
+	key, err := f.app.keys.Get("free")
+	if err != nil || key != "api-key" {
+		t.Fatalf("stored api key=%q err=%v", key, err)
 	}
 	// Windows reports a synthesized file mode, so the permission bits are
 	// only meaningful on Unix-like systems.
 	if runtime.GOOS != "windows" {
-		for _, path := range []string{passwordPath, apiKeyPath} {
+		for _, path := range []string{passwordPath, filepath.Join(f.app.dataDir, "secrets.db")} {
 			info, statErr := os.Stat(path)
 			if statErr != nil {
 				t.Fatalf("stat %s: %v", path, statErr)
@@ -520,15 +539,15 @@ func TestSaveSetupWritesCredentials(t *testing.T) {
 	}
 
 	saved := f.app.Config()
-	if saved.Accounts[0].PasswordFile != passwordPath || saved.LLM.APIKeyFile != apiKeyPath {
-		t.Fatalf("config paths: %q %q", saved.Accounts[0].PasswordFile, saved.LLM.APIKeyFile)
+	if saved.Accounts[0].PasswordFile != passwordPath || saved.LLM.Providers[0].APIKeyFile != "" {
+		t.Fatalf("config paths: %q %q", saved.Accounts[0].PasswordFile, saved.LLM.Providers[0].APIKeyFile)
 	}
 	loaded, err := config.Load(f.cfgPath)
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if loaded.Accounts[0].PasswordFile != passwordPath || loaded.LLM.APIKeyFile != apiKeyPath {
-		t.Fatalf("stored config paths: %q %q", loaded.Accounts[0].PasswordFile, loaded.LLM.APIKeyFile)
+	if loaded.Accounts[0].PasswordFile != passwordPath || loaded.LLM.Providers[0].APIKeyFile != "" {
+		t.Fatalf("stored config paths: %q %q", loaded.Accounts[0].PasswordFile, loaded.LLM.Providers[0].APIKeyFile)
 	}
 	passwordSet, apiKeySet := f.app.SecretStatus()
 	if !passwordSet || !apiKeySet {
@@ -542,8 +561,8 @@ func TestSaveSetupWritesCredentials(t *testing.T) {
 	if err != nil || string(password) != "app-password" {
 		t.Fatalf("password file changed to %q: %v", password, err)
 	}
-	if after := f.app.Config(); after.Accounts[0].PasswordFile != passwordPath || after.LLM.APIKeyFile != apiKeyPath {
-		t.Fatalf("empty secrets dropped the paths: %+v", after)
+	if key, err := f.app.keys.Get("free"); err != nil || key != "api-key" {
+		t.Fatalf("empty secrets dropped the key: %q %v", key, err)
 	}
 }
 
@@ -552,7 +571,7 @@ func TestSaveSetupRejectsInvalidConfig(t *testing.T) {
 	cfg := f.app.Config()
 	cfg.Accounts = nil
 	cfg.Email = ""
-	cfg.LLM.APIKeyFile = ""
+	cfg.LLM.Providers[0].APIKeyFile = ""
 	if err := f.app.SaveSetup(cfg, "app-password", "api-key"); err == nil {
 		t.Fatal("expected validation error")
 	}
@@ -572,8 +591,8 @@ func TestSettingsAndModelsThroughServer(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Default()
 	cfg.Email = "user@example.com"
-	cfg.LLM.APIKeyFile = ""
-	cfg.LLM.APIKeyEnv = "MAILDIGEST_TEST_MISSING"
+	cfg.LLM.Providers[0].APIKeyFile = ""
+	cfg.LLM.Providers[0].APIKeyEnv = "MAILDIGEST_TEST_MISSING"
 	cfgPath := filepath.Join(dir, "config.json")
 	if err := config.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)
@@ -613,17 +632,19 @@ func TestSettingsAndModelsThroughServer(t *testing.T) {
 	if save.Code != http.StatusOK {
 		t.Fatalf("save settings: %d %s", save.Code, save.Body.String())
 	}
-	passwordPath := filepath.Join(application.dataDir, "credentials", "gmail.password")
-	apiKeyPath := filepath.Join(application.dataDir, "credentials", "api.key")
+	passwordPath := filepath.Join(application.dataDir, "credentials", "gmail-"+config.AccountID("user@example.com")+".password")
 	reloaded, err := config.Load(cfgPath)
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if len(reloaded.Accounts) != 1 || reloaded.Accounts[0].PasswordFile == "" || reloaded.LLM.APIKeyFile != apiKeyPath {
-		t.Fatalf("stored paths: %+v %q", reloaded.Accounts, reloaded.LLM.APIKeyFile)
+	if len(reloaded.Accounts) != 1 || reloaded.Accounts[0].PasswordFile == "" || reloaded.LLM.Providers[0].APIKeyFile != "" {
+		t.Fatalf("stored paths: %+v %+v", reloaded.Accounts, reloaded.LLM.Providers)
 	}
-	if reloaded.LLM.Model != "model-2" {
-		t.Fatalf("stored model=%q", reloaded.LLM.Model)
+	if reloaded.LLM.Providers[0].Model != "model-2" {
+		t.Fatalf("stored model=%q", reloaded.LLM.Providers[0].Model)
+	}
+	if key, err := application.keys.Get("free"); err != nil || key != "api-key" {
+		t.Fatalf("stored key=%q err=%v", key, err)
 	}
 	if passwordSet, apiKeySet := application.SecretStatus(); !passwordSet || !apiKeySet {
 		t.Fatalf("statuses: password=%v api_key=%v", passwordSet, apiKeySet)
@@ -640,6 +661,10 @@ func TestSettingsAndModelsThroughServer(t *testing.T) {
 	if !strings.Contains(settings.Body.String(), `"model":"model-2"`) {
 		t.Fatalf("settings do not report the saved model: %s", settings.Body.String())
 	}
+	if !strings.Contains(settings.Body.String(), `"providers":[`) ||
+		!strings.Contains(settings.Body.String(), `"active_provider":"free"`) {
+		t.Fatalf("settings do not report providers: %s", settings.Body.String())
+	}
 
 	models := call(http.MethodGet, "/api/models", "")
 	if models.Code != http.StatusOK || !strings.Contains(models.Body.String(), `"model-a"`) {
@@ -650,8 +675,8 @@ func TestSettingsAndModelsThroughServer(t *testing.T) {
 		if strings.Contains(body, "app-password") || strings.Contains(body, "MAILDIGEST_TEST_MISSING") {
 			t.Fatalf("response leaks a secret: %s", body)
 		}
-		if strings.Contains(body, passwordPath) || strings.Contains(body, apiKeyPath) {
-			t.Fatalf("response leaks a secret path: %s", body)
+		if strings.Contains(body, passwordPath) || strings.Contains(body, "api-key") {
+			t.Fatalf("response leaks a secret path or value: %s", body)
 		}
 	}
 }
@@ -661,7 +686,7 @@ func TestModelsUsesCurrentConfig(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Default()
 	cfg.Email = "user@example.com"
-	cfg.LLM.Model = "model-before"
+	cfg.LLM.Providers[0].Model = "model-before"
 	cfgPath := filepath.Join(dir, "config.json")
 	if err := config.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)
@@ -682,21 +707,21 @@ func TestModelsUsesCurrentConfig(t *testing.T) {
 	if len(models) != 2 || models[1] != "model-before" {
 		t.Fatalf("models = %v", models)
 	}
-	if seen.LLM.Model != "model-before" {
-		t.Fatalf("lister saw model %q", seen.LLM.Model)
+	if seen.LLM.Providers[0].Model != "model-before" {
+		t.Fatalf("lister saw model %q", seen.LLM.Providers[0].Model)
 	}
 
 	// A settings save must be visible to the next listing without a restart.
 	updated := application.Config()
-	updated.LLM.Model = "model-after"
+	updated.LLM.Providers[0].Model = "model-after"
 	if err := application.SaveConfig(updated); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
 	if _, err := application.Models(context.Background()); err != nil {
 		t.Fatalf("models after save: %v", err)
 	}
-	if seen.LLM.Model != "model-after" {
-		t.Fatalf("lister saw stale model %q", seen.LLM.Model)
+	if seen.LLM.Providers[0].Model != "model-after" {
+		t.Fatalf("lister saw stale model %q", seen.LLM.Providers[0].Model)
 	}
 }
 
@@ -704,8 +729,10 @@ func TestModelsRequiresAPIKey(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Default()
 	cfg.Email = "user@example.com"
-	cfg.LLM.APIKeyEnv = "MAILDIGEST_TEST_MISSING"
-	cfg.LLM.APIKeyFile = ""
+	cfg.LLM.Providers[0] = llmprovider.Profile{
+		ID: "free", BaseURL: "https://api.example.com/v1", Model: "m",
+		APIKeyEnv: "MAILDIGEST_TEST_MISSING",
+	}
 	cfgPath := filepath.Join(dir, "config.json")
 	if err := config.Save(cfgPath, cfg); err != nil {
 		t.Fatal(err)
@@ -770,7 +797,7 @@ func TestBuildWithLenientConfig(t *testing.T) {
 func TestMaskedAPIKey(t *testing.T) {
 	f := newFixture(t)
 	cfg := f.app.Config()
-	cfg.LLM.APIKeyEnv = "MAILLENS_MISSING_KEY"
+	cfg.LLM.Providers[0].APIKeyEnv = "MAILLENS_MISSING_KEY"
 	if err := f.app.SaveSetup(cfg, "", "sk-1234567890abcdefghij"); err != nil {
 		t.Fatalf("save setup: %v", err)
 	}
@@ -800,5 +827,266 @@ func TestServerFromApp(t *testing.T) {
 	}
 	if accounts := f.app.Config().Accounts; len(accounts) != 1 || accounts[0].Email != "user@example.com" {
 		t.Fatalf("config mismatch: %+v", accounts)
+	}
+}
+
+func TestProviderCRUD(t *testing.T) {
+	f := newFixture(t)
+	created, err := f.app.AddProvider(llmprovider.Profile{
+		ID: llmprovider.CustomPresetID, Name: "OpenRouter",
+		BaseURL: "https://openrouter.ai/api/v1", Model: "google/gemma-4-26b-a4b-it:free",
+		MaxTokens: 4000, BatchSize: 6,
+	}, "sk-or-secret")
+	if err != nil {
+		t.Fatalf("add provider: %v", err)
+	}
+	if created.ID != "openrouter" {
+		t.Fatalf("created id = %q", created.ID)
+	}
+	cfg := f.app.Config()
+	if len(cfg.LLM.Providers) != 2 || cfg.LLM.Active != created.ID {
+		t.Fatalf("providers=%+v active=%q", cfg.LLM.Providers, cfg.LLM.Active)
+	}
+	if key, err := f.app.keys.Get(created.ID); err != nil || key != "sk-or-secret" {
+		t.Fatalf("stored key=%q err=%v", key, err)
+	}
+
+	local, err := f.app.AddProvider(llmprovider.Profile{
+		ID: llmprovider.CustomPresetID, Name: "Local Ollama",
+		BaseURL: "http://127.0.0.1:11434/v1", Model: "llama3.2:3b", Keyless: true,
+	}, "")
+	if err != nil {
+		t.Fatalf("add local: %v", err)
+	}
+	if local.ID != "local-ollama" || f.app.Config().LLM.Active != local.ID {
+		t.Fatalf("local id=%q active=%q", local.ID, f.app.Config().LLM.Active)
+	}
+
+	updated := created
+	updated.Name = "OpenRouter free"
+	updated.Model = "other-model"
+	if err := f.app.UpdateProvider(updated, ""); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if key, err := f.app.keys.Get(created.ID); err != nil || key != "sk-or-secret" {
+		t.Fatalf("an empty key must keep the stored one: %q %v", key, err)
+	}
+	if model := f.app.Config().LLM.Providers[1].Model; model != "other-model" {
+		t.Fatalf("updated model = %q", model)
+	}
+
+	if err := f.app.SetActiveProvider("free"); err != nil {
+		t.Fatalf("select: %v", err)
+	}
+	if f.app.Config().LLM.Active != "free" {
+		t.Fatal("active provider was not switched")
+	}
+
+	if err := f.app.RemoveProvider(local.ID); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if _, err := f.app.keys.Get(local.ID); err == nil {
+		t.Fatal("the removed provider key survived")
+	}
+	if err := f.app.RemoveProvider(created.ID); err != nil {
+		t.Fatalf("remove second: %v", err)
+	}
+	if err := f.app.RemoveProvider("free"); err == nil {
+		t.Fatal("the last provider must not be removable")
+	}
+	if key, err := f.app.keys.Get(created.ID); err == nil || key != "" {
+		t.Fatalf("removed provider key = %q err=%v", key, err)
+	}
+}
+
+func TestAddProviderLimit(t *testing.T) {
+	f := newFixture(t)
+	for index := 0; index < 4; index++ {
+		if _, err := f.app.AddProvider(llmprovider.Profile{
+			Name: "Extra", BaseURL: "https://api.example.com/v1", Model: "m",
+		}, ""); err != nil {
+			t.Fatalf("add %d: %v", index, err)
+		}
+	}
+	if _, err := f.app.AddProvider(llmprovider.Profile{
+		Name: "Too many", BaseURL: "https://api.example.com/v1", Model: "m",
+	}, ""); err == nil {
+		t.Fatal("the sixth provider must be rejected")
+	}
+}
+
+func TestPrivateDefaultTracksProvider(t *testing.T) {
+	f := newFixture(t)
+	if !f.app.PrivateDefault() {
+		t.Fatal("the free keyless provider must default to private mode")
+	}
+	if err := f.app.SetActiveProvider("free"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.app.AddProvider(llmprovider.Profile{
+		ID: "work", Name: "Work", BaseURL: "https://api.example.com/v1", Model: "m",
+		APIKeyEnv: "MISSING",
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if f.app.PrivateDefault() {
+		t.Fatal("a keyed provider must not default to private mode")
+	}
+	if _, err := f.app.AddProvider(llmprovider.Profile{
+		ID: "local", Name: "Local Ollama", BaseURL: "http://127.0.0.1:11434/v1",
+		Model: "llama3.2:3b", Keyless: true,
+	}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if f.app.PrivateDefault() {
+		t.Fatal("a loopback keyless provider must not default to private mode")
+	}
+}
+
+func TestFreeQuotaStopsAndNotifiesOnce(t *testing.T) {
+	f := newFixture(t)
+	provider, err := f.app.resolvedProvider(f.app.Config())
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	guard := f.app.providerGuard(provider)
+	if guard == nil {
+		t.Fatal("the free provider must have a quota hook")
+	}
+	for index := 0; index < 95; index++ {
+		if err := guard(context.Background()); err != nil {
+			t.Fatalf("request %d: %v", index+1, err)
+		}
+	}
+	if err := guard(context.Background()); !errors.Is(err, llm.ErrQuotaExceeded) {
+		t.Fatalf("error = %v, want ErrQuotaExceeded", err)
+	}
+	status := f.app.QuotaStatus()
+	if status.Requests != 95 || status.Limit != 95 || !status.Exhausted || !status.Notified {
+		t.Fatalf("quota = %+v", status)
+	}
+	if f.notifier.calls != 1 {
+		t.Fatalf("notifications = %d, want 1", f.notifier.calls)
+	}
+	// A rate limit later the same day must not repeat the warning.
+	handler := f.app.rateLimitHandler(provider)
+	handler()
+	if f.notifier.calls != 1 {
+		t.Fatalf("notification repeated: %d", f.notifier.calls)
+	}
+}
+
+func TestProviderGuardNilForKeyedProvider(t *testing.T) {
+	f := newFixture(t)
+	provider, err := llmprovider.Resolve("work", []llmprovider.Profile{{
+		ID: "work", BaseURL: "https://api.example.com/v1", Model: "m",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if guard := f.app.providerGuard(provider); guard != nil {
+		t.Fatal("a provider without a daily limit must not count requests")
+	}
+}
+
+func TestLegacyProviderMigrationKeepsKey(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "legacy.key")
+	if err := os.WriteFile(keyPath, []byte("legacy-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "config.json")
+	legacy := `{
+		"email": "user@example.com",
+		"imap_host": "imap.gmail.com",
+		"days_back": 7,
+		"max_emails": 10,
+		"body_chars": 1400,
+		"min_interval_minutes": 240,
+		"daily_email_limit": 120,
+		"open_browser": true,
+		"llm": {
+			"base_url": "https://opencode.ai/inference/go/v1",
+			"model": "deepseek-v4.1-flash",
+			"max_tokens": 12000,
+			"api_key_file": "` + strings.ReplaceAll(keyPath, `\`, `\\`) + `"
+		}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	application, err := Build(cfgPath, WithModel(fakeModel{}))
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	defer application.Close()
+
+	cfg := application.Config()
+	if len(cfg.LLM.Providers) != 1 {
+		t.Fatalf("providers = %+v", cfg.LLM.Providers)
+	}
+	profile := cfg.LLM.Providers[0]
+	if profile.ID != "default" || profile.Name != "Основной" || cfg.LLM.Active != "default" {
+		t.Fatalf("migrated profile = %+v active=%q", profile, cfg.LLM.Active)
+	}
+	if profile.BaseURL != "https://opencode.ai/inference/go/v1" || profile.Model != "deepseek-v4.1-flash" {
+		t.Fatalf("legacy address or model lost: %+v", profile)
+	}
+	if profile.APIKeyFile != keyPath {
+		t.Fatalf("legacy key file = %q", profile.APIKeyFile)
+	}
+	if _, apiKeySet := application.SecretStatus(); !apiKeySet {
+		t.Fatal("the legacy key is not readable after migration")
+	}
+	if key, err := secrets.APIKeyFor(application.keys, llmprovider.Resolved{ID: profile.ID, APIKeyFile: profile.APIKeyFile}); err != nil || key != "legacy-secret" {
+		t.Fatalf("key = %q err=%v", key, err)
+	}
+}
+
+func TestRateLimitStartsShortPause(t *testing.T) {
+	f := newFixture(t)
+	provider, err := f.app.resolvedProvider(f.app.Config())
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	handler := f.app.rateLimitHandler(provider)
+	if handler == nil {
+		t.Fatal("the free provider must have a rate-limit handler")
+	}
+	handler()
+
+	status := f.app.QuotaStatus()
+	if !status.Blocked || status.BlockedUntil == "" {
+		t.Fatalf("a 429 must start a pause: %+v", status)
+	}
+	if status.Requests != 0 || status.Exhausted {
+		t.Fatalf("a short pause must not spend the daily budget: %+v", status)
+	}
+	if f.notifier.calls != 1 {
+		t.Fatalf("notifications = %d, want 1", f.notifier.calls)
+	}
+
+	guard := f.app.providerGuard(provider)
+	if err := guard(context.Background()); !errors.Is(err, llm.ErrRateLimited) {
+		t.Fatalf("a request during the pause = %v, want ErrRateLimited", err)
+	}
+	if status := f.app.QuotaStatus(); status.Requests != 0 {
+		t.Fatalf("the refused request spent a slot: %+v", status)
+	}
+
+	handler()
+	if f.notifier.calls != 1 {
+		t.Fatalf("the pause warning repeated: %d", f.notifier.calls)
+	}
+
+	*f.now = f.now.Add(rateLimitPause + time.Second)
+	if status := f.app.QuotaStatus(); status.Blocked {
+		t.Fatalf("the pause outlived its deadline: %+v", status)
+	}
+	if err := guard(context.Background()); err != nil {
+		t.Fatalf("a request after the pause = %v", err)
+	}
+	if status := f.app.QuotaStatus(); status.Requests != 1 {
+		t.Fatalf("the allowed request was not counted: %+v", status)
 	}
 }

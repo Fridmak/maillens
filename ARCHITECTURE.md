@@ -8,7 +8,7 @@
 - Один пакет — одна ответственность. Зависимости идут только вниз: `cmd` → `app`/`httpapi` → сервисы → `domain`.
 - Пакеты не знают о `main`, не читают глобальные переменные и не пишут в `stdout` без необходимости.
 - Все внешние эффекты (IMAP, LLM, файлы, уведомления, часы) скрыты за интерфейсами и подменяются в тестах.
-- Секретов в коде нет. Пароль Gmail и ключ API читаются из файлов или переменных окружения. `config.json`, `maillens.db`, `state.json`, `output/`, логи и `.exe` в `.gitignore`.
+- Секретов в коде нет. Пароль Gmail читается из файла или переменной окружения, ключи модели — из локальной SQLite `secrets.db`, затем из env, затем из старого файла. `config.json`, `maillens.db`, `secrets.db`, `llm-quota.json`, `state.json`, `output/`, логи и `.exe` в `.gitignore`.
 - Источник истины — SQLite (`maillens.db`): обработанные письма, UIDVALIDITY, история. `state.json` читается только при миграции, `digest.json`/`digest.html` — производные артефакты для страницы.
 - Ошибки оборачиваются с контекстом: `fmt.Errorf("imap: select inbox: %w", err)`.
 - Документация — по-английски, комментарии к экспортируемым сущностям обязательны.
@@ -29,7 +29,10 @@
 | `internal/journal/sqlite` | SQLite-журнал: схема, транзакции, импорт `state.json` |
 | `internal/state` | Чтение старого `state.json` для миграции |
 | `internal/psrun` | Запуск PowerShell через UTF-16 `-EncodedCommand` |
-| `internal/secrets` | Пароль Gmail и ключ API из env или файла |
+| `internal/secrets` | Пароль Gmail; ключ модели: SQLite → env → legacy-файл |
+| `internal/keystore` | Локальная SQLite-база ключей модели `secrets.db` |
+| `internal/llmprovider` | Профили поставщиков, пресеты, резолвер и валидация |
+| `internal/llmquota` | Локальный дневной счётчик запросов к бесплатному провайдеру |
 | `internal/prompt` | Инструкция из `prompt.txt`, неизменяемый контракт формата, сборка промпта |
 | `internal/imap` | Минимальный IMAP-клиент: login, select, search unseen, fetch |
 | `internal/llm` | HTTP-клиент OpenAI-совместимого API, парсинг и валидация JSON |
@@ -60,12 +63,41 @@ func (c *imap.Client) Fetch(ctx context.Context, uid string) (domain.Message, er
 func (c *imap.Client) Close() error
 
 // llm
-type Options struct { BaseURL, APIKey, Model string; MaxTokens int; Timeout time.Duration }
+type Options struct {
+    BaseURL, APIKey, Model string
+    MaxTokens, MaxTokensCap int
+    Timeout, MinInterval time.Duration
+    Keyless, ModelsUnsupported bool
+    BeforeRequest func(ctx context.Context) error
+}
 type Result struct { Content string; Usage Usage; Cost float64 }
 func New(opts Options) *Client
-func (c *Client) Complete(ctx context.Context, prompt string) (Result, error) // повтор с удвоенным MaxTokens
-func (c *Client) Models(ctx context.Context) ([]string, error) // GET /models, 20 с, 1 MiB, сортировка и дедупликация
+func (c *Client) Complete(ctx context.Context, prompt string) (Result, error) // пауза и хук перед каждой попыткой; повтор не выше MaxTokensCap
+func (c *Client) Models(ctx context.Context) ([]string, error) // GET /models, 20 с, 1 MiB; ErrModelsUnsupported для не-JSON
 func ParseItems(content string, messages []domain.Message) ([]domain.Item, error) // строгая валидация
+
+// llmprovider
+type Profile struct { ID, Name, BaseURL, Model string; MaxTokens int; Keyless bool; BatchSize, MinIntervalSeconds int; APIKeyEnv, APIKeyFile string }
+type Resolved struct { ID, Name, BaseURL, Model string; MaxTokens, BatchSize int; Keyless bool; MinInterval time.Duration; APIKeyEnv, APIKeyFile string; ModelListSupported, Public bool; DailyRequestLimit int }
+func Presets() []Preset                       // free и custom
+func Resolve(active string, profiles []Profile) (Resolved, error) // единственная точка выбора и ограничений
+func Validate(profiles []Profile, active string) error            // fail fast до записи
+
+// keystore
+type Store struct { ... }
+func Open(path string) (*Store, error) // WAL, одно соединение, 0600
+func (s *Store) Get(providerID string) (string, error) // ErrNotFound
+func (s *Store) Set(providerID, value string) error
+func (s *Store) Delete(providerID string) error
+
+// llmquota
+type State struct { Date string; Requests int; Notified bool; BlockedUntil string }
+func Open(path string, now func() time.Time, loc *time.Location) *Store
+func (s *Store) Take(limit int) (State, bool) // false, когда дневной порог исчерпан
+func (s *Store) Block(d time.Duration) State  // короткая пауза после 429/402
+func (s *Store) Blocked() bool
+func (s *Store) BlockedUntilTime() time.Time
+func (s *Store) ClaimNotification() bool      // true только первому за день
 
 // prompt
 func LoadInstructions(path string) (string, error)
@@ -128,11 +160,12 @@ type uistate.State struct { BaseURL string; PID int; Config, Exe, Version, Start
 func instance.Acquire(name string) (*Lock, bool, error)
 
 // config
-type Config struct { Email, IMAPHost, PasswordFile string; DaysBack, MaxEmails, BodyChars, MinIntervalMinutes, DailyEmailLimit int; CutoffDate, TimeZone string; OpenBrowser, OpenOnNewMail bool; LLM LLMConfig; Telegram TelegramConfig }
+type Config struct { Accounts []Account; ActiveAccount string; DaysBack, MaxEmails, BodyChars, MinIntervalMinutes, DailyEmailLimit int; CutoffDate, TimeZone string; OpenBrowser, OpenOnNewMail bool; LLM LLMConfig; Telegram TelegramConfig }
+type LLMConfig struct { Active string; Providers []llmprovider.Profile; /* legacy: BaseURL, APIKeyEnv, APIKeyFile, Model, MaxTokens */ }
 func Load(path string) (Config, error)
 func Save(path string, cfg Config) error
 func Default() Config
-func (c Config) Validate() error // требует https для llm.base_url, кроме loopback
+func (c Config) Validate() error // делегирует llmprovider.Validate: https кроме loopback, лимиты, уникальные id
 
 // digest
 type Service struct { ... } // зависимости через интерфейсы; Run и отметки сериализованы мьютексом
@@ -152,8 +185,15 @@ func (s *Server) Serve(listener net.Listener) error
 func Build(cfgPath string, opts ...Option) (*App, error)
 func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error // сначала валидация, потом секреты и config.json
 func (a *App) SecretStatus() (passwordSet, apiKeySet bool) // только флаги, без значений
-func (a *App) MaskedAPIKey() string // частично скрытый ключ для страницы настроек
-func (a *App) Models(ctx context.Context) ([]string, error) // текущий снимок конфига и ключ из secrets.APIKey
+func (a *App) MaskedAPIKey() string // частично скрытый ключ активного профиля
+func (a *App) AddProvider(llmprovider.Profile, string) (llmprovider.Profile, error)
+func (a *App) UpdateProvider(llmprovider.Profile, string) error
+func (a *App) RemoveProvider(id string) error
+func (a *App) SetActiveProvider(id string) error
+func (a *App) TestProvider(ctx context.Context, id string) (httpapi.ProviderTest, error)
+func (a *App) Models(ctx context.Context) ([]string, error) // активный профиль, ключ через secrets.APIKeyFor
+func (a *App) QuotaStatus() httpapi.QuotaStatus
+func (a *App) PrivateDefault() bool // публичный профиль включает приватный режим у новой почты
 ```
 
 ## Аккаунты
@@ -186,18 +226,70 @@ run.lock         блокировка одного прогона
 только тему, отправителя и дату, локальный классификатор по-прежнему читает
 письмо внутри процесса.
 
+## Поставщики модели
+
+`config.json` хранит до пяти профилей в `llm.providers` и активный `llm.active`.
+Каждый профиль — данные: адрес, модель, лимит ответа, размер пакета, пауза и
+признак «без ключа». Вендорские знания (адрес Pollinations, лимиты 1500/5/45,
+публичность) находятся только в пресетах `internal/llmprovider`; бизнес-логика
+не проверяет hostname.
+
+`llmprovider.Resolve` — единственная точка выбора: применяет пресет, проверяет
+URL (https, кроме loopback), требует модель, зажимает `max_tokens` в 64..32000,
+`batch_size` в 1..20 и паузу в 0..3600 секунд. Для бесплатного пресета пауза не
+может быть меньше 45 секунд. `Validate` отклоняет пустые и повторяющиеся id,
+некорректные адреса, лимиты вне диапазона и больше пяти профилей.
+
+Бесплатный профиль: адрес `https://text.pollinations.ai/v1`, модель
+`openai-fast`, 1500 токенов ответа, 5 писем в запросе, 45 секунд между
+запросами. Пять писем выбраны по замеру: на реальном endpoint 5 писем заняли 266
+токенов ответа, 8 писем — 462 из 1500, поэтому пять оставляют запас на длинные
+summary.
+
+`llm.Client` выдерживает паузу и вызывает `BeforeRequest` перед каждой попыткой,
+включая повтор. Повтор не поднимает бюджет выше `MaxTokensCap`, который `app`
+равен объявленному `max_tokens` профиля: для бесплатного это 1500, а не 3000.
+Ответ 429 или 402 возвращается как `llm.ErrRateLimited`.
+
+`internal/llmquota` считает запросы к бесплатному провайдеру в `llm-quota.json`
+(права 0600). Порог — 95% от лимита сервиса (95 из 100). При достижении порога
+приложение один раз за день отправляет уведомление и до следующего дня
+использует локальный классификатор. Ответ 429/402 ставит короткую паузу 60
+секунд: `blocked_until` (RFC3339) хранится в том же файле, `providerGuard` до
+окончания паузы возвращает `ErrRateLimited` без HTTP-запроса и без расхода
+слота. После паузы запросы снова разрешены, дневной счётчик не меняется.
+Пауза сбрасывается на новый день вместе со счётчиком. Признак `notified`
+хранится там же.
+
+Ключи лежат в `secrets.db` в таблице `llm_keys(provider_id, value, updated_at)`.
+`secrets.APIKeyFor` читает SQLite, затем env, затем legacy-файл; `secrets.APIKey`
+остаётся обёрткой для миграции. База не шифрует значения: права 0600 — единственная
+защита, DPAPI/Keystore — отдельный этап.
+
+Миграция: если `llm.providers` пуст, а старые `base_url`, `model`, `max_tokens`,
+`api_key_env` или `api_key_file` заполнены, создаётся профиль `default` с именем
+«Основной»; ключ продолжает читаться из старого источника. Пустой старый раздел
+даёт бесплатный профиль. Файл не перезаписывается при загрузке: новый формат
+появляется при следующем явном сохранении.
+
+Новая почта при активном публичном профиле получает `private_mode = true`;
+локальный keyless-профиль (Ollama на loopback) публичным не считается.
+Существующие почты не меняются. Панель «Модель» показывает предупреждение, если
+публичный профиль активен, а у какой-то почты приватный режим выключен.
+
 ## Настройки
 
-- `GET /api/settings` отдаёт `email`, `imap_host`, `days_back`, `cutoff_date`, `max_emails`, `body_chars`, `min_interval_minutes`, `daily_email_limit`, `llm`, флаги `password_set`, `api_key_set` и `api_key_masked`. Полных значений секретов и путей к их файлам в ответе нет.
-- `POST /api/settings` принимает частичный набор: `nil` сохраняет текущее значение, пустые `password` и `api_key` оставляют прежние файлы. Обработчик валидирует конфиг до `SaveSetup`, поэтому отклонённая форма не трогает ни конфиг, ни секреты. Страница пользуется этим и сохраняет почту, модель и лимиты отдельными формами.
+- `GET /api/settings` отдаёт `email`, `imap_host`, `days_back`, `cutoff_date`, `max_emails`, `body_chars`, `min_interval_minutes`, `daily_email_limit`, `llm`, `providers`, `active_provider`, `presets`, `quota` (включая `blocked` и `blocked_until`), `privacy_warning`, флаги `password_set`, `api_key_set`, `keyless` и `api_key_masked`. Полных значений секретов и путей к их файлам в ответе нет.
+- `POST /api/settings` принимает частичный набор: `nil` сохраняет текущее значение, пустые `password` и `api_key` оставляют прежние. `llm` из legacy-формы обновляет активный профиль. Обработчик валидирует конфиг до `SaveSetup`, поэтому отклонённая форма не трогает ни конфиг, ни секреты.
+- `POST /api/provider/{add,update,remove,select,test}` управляют профилями: валидация до записи, пустой `api_key` сохраняет текущий, последний профиль удалить нельзя. `test` делает один запрос через выбранный профиль и возвращает модель, ответ и время.
 - `GET /api/update` спрашивает GitHub о последнем релизе через `Deps.UpdateCheck`: 200 отдаёт `current`, `latest`, `url` и `update`, 502 — ошибку сети или ответа. Ничего не скачивается и не устанавливается.
-- `SaveSetup` пишет `credentials/gmail.password` и `credentials/api.key` с правами 0600 и кладёт в `config.json` только пути.
+- `SaveSetup` пишет `credentials/gmail-<id>.password` с правами 0600 и кладёт ключ модели в `secrets.db`; `config.json` хранит только путь к паролю.
 - `MaskedAPIKey` оставляет первые и последние символы, середину заменяет на `...`; короткие значения скрываются полностью. Страница и JSON получают только эту маску.
-- `GET /api/models` идёт через `Deps.Models`: 200 с `{"models":[...]}`, 400 без ключа, 502 при ошибке провайдера с `{"detail":"..."}`. Ключ не попадает ни в ответ, ни в текст ошибки.
+- `GET /api/models` идёт через `Deps.Models`: 200 с `{"models":[...],"supported":true}`, 400 без ключа, 502 при ошибке провайдера с `{"detail":"..."}`. Провайдер без JSON-списка даёт 200 с `supported:false`. Ключ не попадает ни в ответ, ни в текст ошибки.
 - `GET /api/digest` отдаёт `domain.Digest` и транспортное поле `running` из `Deps.RunActive`. Поле не пишется в `output/digest.json`: файл остаётся доменным.
 - `POST /api/refresh` при повторе раньше минуты отвечает 429, `Retry-After` в секундах и `retry_after` в JSON. Остаток считается от `lastRefresh` и `Deps.Now`, минимум одна секунда.
 - `POST /api/prompt` сначала сохраняет инструкцию и вызывает `SaveConfig` только для legacy-полей `model`, `cutoff`, `max_emails`: промпт можно сохранить до заполнения аккаунта.
-- Модель выбирается в одном диалоге на обеих платформах: кнопка с текущим значением, поиск, список провайдера, ручной ввод и «Обновить список». На ширине до 640 px это нижняя панель, шире - центрированный диалог; DOM, скрипт и тексты общие. При ошибке провайдера список не очищается, без ключа окно предлагает перейти к полю ключа.
+- Модель выбирается в одном диалоге на обеих платформах: кнопка с текущим значением, поиск, список провайдера, ручной ввод и «Обновить список». На ширине до 640 px это нижняя панель, шире - центрированный диалог; DOM, скрипт и тексты общие. При ошибке провайдера список не очищается; для провайдера без JSON-списка (бесплатный Pollinations) показываются подсказки пресета и ручной ввод.
 - `run.js` - общий контроллер сбора для страницы дайджеста и настроек: старт, ожидание блокировки, опрос `/api/digest`, пауза 429, успех, пустой результат и прерывание. Пустой `digest.json` не показывается как идущий сбор; на странице дайджеста блок сбора живёт в пустой карточке.
 
 ## Android
@@ -208,7 +300,7 @@ run.lock         блокировка одного прогона
 - Первый запрос WebView несёт `X-Maillens-Token`; сервер ставит HttpOnly-cookie `maillens_session` и проверяет её на каждом маршруте сравнением constant-time.
 - `MainActivity` держит в WebView только origin приложения, остальные http(s)-ссылки открывает через системный обработчик (Gmail для `mail.google.com`), а `file:`, `intent:`, `javascript:` блокирует. `allowBackup=false`, cleartext разрешён только для `127.0.0.1`.
 - `StartAt` получает IANA-зону и запасное смещение из Java: Go на Android считает `time.Local` равным UTC. Пакет `mobile` встраивает `time/tzdata`, а `app.WithLocation` передаёт зону во все расчёты дат и в отображение.
-- `app.SaveSetup` пишет `credentials/gmail.password` и `credentials/api.key` с правами 0600 и обновляет `config.json`; `SecretStatus` отдаёт только булевы флаги.
+- `app.SaveSetup` пишет `credentials/gmail-<id>.password` с правами 0600, кладёт ключ модели в `secrets.db` и обновляет `config.json`; `SecretStatus` отдаёт только булевы флаги.
 - `MailLensService` — foreground-служба с постоянным уведомлением: владеет единственным Go-приложением, переживает закрытие Activity и запускает фоновый сбор. Activity только привязывается к службе. Действие «Остановить» останавливает сервер и службу.
 - Планировщик общий с ПК (`internal/schedule`): интервал и durable-состояние одинаковы, различаются только источник пробуждения и питание. Wake lock берётся на время прогона, а не на всю жизнь службы.
 
@@ -229,7 +321,8 @@ run.lock         блокировка одного прогона
 
 ## Секреты
 
-- `config.json`, `state.json`, `usage.json`, `usage.log`, `dashboard.log`, `output/`, `run.lock`, `*.exe`, `.env` — только локально.
-- Пароль и ключ хранятся в отдельных файлах вне репозитория (`%USERPROFILE%\.gmail_app_password`, `%USERPROFILE%\.opencode-go.key`) или в переменных `GMAIL_APP_PASSWORD`, `OPENCODE_API_KEY`.
-- Настройки могут записать пароль и ключ в `credentials/` рядом с данными (0600); `config.json` хранит только пути.
+- `config.json`, `maillens.db`, `secrets.db`, `llm-quota.json`, `state.json`, `usage.json`, `usage.log`, `dashboard.log`, `output/`, `run.lock`, `*.exe`, `.env` — только локально.
+- Пароль приложения хранится в `credentials/gmail-<id>.password` (0600) или в `GMAIL_APP_PASSWORD`.
+- Ключи модели лежат в `secrets.db` (SQLite, WAL, 0600, таблица `llm_keys`). Значения не шифруются; это локальный файл, доступный процессам пользователя. Старые `llm.api_key_file` и `llm.api_key_env` поддерживаются как источники ниже по приоритету; старый файл при сохранении нового ключа не удаляется, но ссылка на него из профиля очищается.
+- `config.json` не содержит значений ключей и путей к новым ключам: только id, адрес, модель и лимиты.
 - В тестах и примерах только `example.com` и фиктивные ключи.

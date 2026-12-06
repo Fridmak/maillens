@@ -15,6 +15,7 @@ import (
 	"github.com/Fridmak/maillens/internal/digest"
 	"github.com/Fridmak/maillens/internal/domain"
 	"github.com/Fridmak/maillens/internal/llm"
+	"github.com/Fridmak/maillens/internal/llmprovider"
 	"github.com/Fridmak/maillens/internal/update"
 )
 
@@ -51,7 +52,17 @@ type depsFixture struct {
 	markManyRevision int
 	accountErr       error
 	accountCalls     int
+	accountPrivate   bool
 	selectedAccount  string
+	providerCalls    int
+	providerID       string
+	providerKey      string
+	providerErr      error
+	providerTest     ProviderTest
+	providerKeys     map[string]string
+	providerKeySet   map[string]bool
+	privateDefault   bool
+	quota            QuotaStatus
 	updateResult     update.Result
 	updateErr        error
 }
@@ -84,7 +95,7 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 			}
 			cfg := config.Default()
 			cfg.Email = "user@example.com"
-			cfg.LLM.Model = "test-model"
+			cfg.LLM.Providers[0].Model = "test-model"
 			return cfg, nil
 		},
 		SaveConfig: func(cfg config.Config) error {
@@ -108,6 +119,43 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 		MaskedAPIKey: func() string {
 			return fixture.apiKeyMasked
 		},
+		ProviderKey: func(id string) (bool, string) {
+			return fixture.providerKeySet[id], fixture.providerKeys[id]
+		},
+		AddProvider: func(profile llmprovider.Profile, apiKey string) (llmprovider.Profile, error) {
+			fixture.providerCalls++
+			fixture.providerID = profile.ID
+			fixture.providerKey = apiKey
+			if fixture.providerErr != nil {
+				return llmprovider.Profile{}, fixture.providerErr
+			}
+			if profile.ID == "" {
+				profile.ID = "new-provider"
+			}
+			return profile, nil
+		},
+		UpdateProvider: func(profile llmprovider.Profile, apiKey string) error {
+			fixture.providerCalls++
+			fixture.providerID = profile.ID
+			fixture.providerKey = apiKey
+			return fixture.providerErr
+		},
+		RemoveProvider: func(id string) error {
+			fixture.providerCalls++
+			fixture.providerID = id
+			return fixture.providerErr
+		},
+		SetActiveProvider: func(id string) error {
+			fixture.providerCalls++
+			fixture.providerID = id
+			return fixture.providerErr
+		},
+		TestProvider: func(_ context.Context, id string) (ProviderTest, error) {
+			fixture.providerID = id
+			return fixture.providerTest, fixture.providerErr
+		},
+		PrivateDefault: func() bool { return fixture.privateDefault },
+		Quota:          func() QuotaStatus { return fixture.quota },
 		Models: func(context.Context) ([]string, error) {
 			fixture.modelsCalls++
 			return fixture.models, fixture.modelsErr
@@ -126,6 +174,7 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 		},
 		AddAccount: func(email, host, password string, privateMode bool) (config.Account, error) {
 			fixture.accountCalls++
+			fixture.accountPrivate = privateMode
 			return config.Account{ID: "acc-test"}, fixture.accountErr
 		},
 		UpdateAccount: func(id, email, host, password string) error {
@@ -315,7 +364,7 @@ func TestSettingsAndPrompt(t *testing.T) {
 	if fixture.savedPrompt != "новая инструкция" || fixture.savedConfig.CutoffDate != "2026-12-05" {
 		t.Fatalf("not saved: %+v", fixture)
 	}
-	if fixture.savedConfig.MaxEmails != 20 || fixture.savedConfig.LLM.Model != "m2" {
+	if fixture.savedConfig.MaxEmails != 20 || fixture.savedConfig.LLM.Providers[0].Model != "m2" {
 		t.Fatalf("config not saved: %+v", fixture.savedConfig)
 	}
 
@@ -350,7 +399,7 @@ func TestSavePromptWithoutConfig(t *testing.T) {
 	if response := do(t, server, http.MethodPost, "/api/prompt", `{"prompt":"с моделью","model":"m3"}`, nil); response.Code != http.StatusOK {
 		t.Fatalf("prompt with model: %d", response.Code)
 	}
-	if fixture.configSaves != 1 || fixture.savedConfig.LLM.Model != "m3" {
+	if fixture.configSaves != 1 || fixture.savedConfig.LLM.Providers[0].Model != "m3" {
 		t.Fatalf("legacy client did not save the model: calls=%d cfg=%+v", fixture.configSaves, fixture.savedConfig)
 	}
 }
@@ -361,8 +410,8 @@ func TestGetSettingsHidesSecrets(t *testing.T) {
 	fixture.savedConfig.Email = "user@example.com"
 	fixture.savedConfig.IMAPHost = "imap.example.com"
 	fixture.savedConfig.PasswordFile = `C:\private\gmail.password`
-	fixture.savedConfig.LLM.APIKeyFile = `C:\private\api.key`
-	fixture.savedConfig.LLM.APIKeyEnv = "MAILLENS_SECRET_ENV"
+	fixture.savedConfig.LLM.Providers[0].APIKeyFile = `C:\private\api.key`
+	fixture.savedConfig.LLM.Providers[0].APIKeyEnv = "MAILLENS_SECRET_ENV"
 	fixture.savedPassword = "super-secret-app-password"
 	fixture.savedAPIKey = "super-secret-api-key"
 	fixture.passwordSet = true
@@ -382,7 +431,7 @@ func TestGetSettingsHidesSecrets(t *testing.T) {
 	if payload.DaysBack != 7 || payload.MaxEmails != 10 || payload.BodyChars != 1400 {
 		t.Fatalf("limits=%+v", payload)
 	}
-	if payload.LLM.BaseURL == "" || payload.LLM.Model == "" || payload.LLM.MaxTokens != 12000 {
+	if payload.LLM.BaseURL == "" || payload.LLM.Model == "" || payload.LLM.MaxTokens <= 0 {
 		t.Fatalf("llm=%+v", payload.LLM)
 	}
 	if !payload.PasswordSet || payload.APIKeySet {
@@ -437,8 +486,10 @@ func TestSaveSettings(t *testing.T) {
 	if cfg.MinIntervalMinutes != 60 || cfg.DailyEmailLimit != 50 {
 		t.Fatalf("schedule=%+v", cfg)
 	}
-	if cfg.LLM.BaseURL != "https://api.example.com/v1" || cfg.LLM.Model != "model-2" || cfg.LLM.MaxTokens != 9000 {
-		t.Fatalf("llm=%+v", cfg.LLM)
+	if cfg.LLM.Providers[0].BaseURL != "https://api.example.com/v1" ||
+		cfg.LLM.Providers[0].Model != "model-2" ||
+		cfg.LLM.Providers[0].MaxTokens != 9000 {
+		t.Fatalf("llm=%+v", cfg.LLM.Providers[0])
 	}
 	if fixture.savedPassword != "app-password" || fixture.savedAPIKey != "api-key" {
 		t.Fatalf("secrets: %q %q", fixture.savedPassword, fixture.savedAPIKey)
@@ -459,7 +510,7 @@ func TestSaveSettingsKeepsOmittedSecrets(t *testing.T) {
 	if fixture.savedPassword != "" || fixture.savedAPIKey != "" {
 		t.Fatalf("omitted secrets were replaced: %q %q", fixture.savedPassword, fixture.savedAPIKey)
 	}
-	if fixture.savedConfig.PasswordFile != "" || fixture.savedConfig.LLM.APIKeyFile != "" {
+	if fixture.savedConfig.PasswordFile != "" || fixture.savedConfig.LLM.Providers[0].APIKeyFile != "" {
 		t.Fatalf("handler changed secret paths: %+v", fixture.savedConfig)
 	}
 	if fixture.runForce {
@@ -490,7 +541,7 @@ func TestSaveSettingsRejectsInvalidPayload(t *testing.T) {
 		{`{"daily_email_limit":0}`, "daily_email_limit"},
 		{`{"cutoff_date":"05.12.2026"}`, "cutoff_date"},
 		{`{"imap_host":"imap.gmail.com:993"}`, "imap_host"},
-		{`{"llm":{"base_url":"ftp://example.com"}}`, "llm.base_url"},
+		{`{"llm":{"base_url":"ftp://example.com"}}`, "https"},
 	}
 	for _, testCase := range cases {
 		response := do(t, server, http.MethodPost, "/api/settings", testCase.body, nil)
@@ -533,6 +584,108 @@ func TestSaveSettingsIgnoresRunErrors(t *testing.T) {
 	}
 }
 
+func TestProviderEndpoints(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.providerKeySet = map[string]bool{"free": true}
+	fixture.providerKeys = map[string]string{"free": "sk-1...ghij"}
+	fixture.providerTest = ProviderTest{Provider: "Работа", Model: "m", Reply: "работает", ElapsedMS: 12}
+	fixture.quota = QuotaStatus{Date: "2026-12-06", Requests: 4, Limit: 95}
+
+	if response := do(t, server, http.MethodPost, "/api/provider/select", `{"id":"work"}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("select: %d %s", response.Code, response.Body.String())
+	}
+	if fixture.providerID != "work" {
+		t.Fatalf("selected = %q", fixture.providerID)
+	}
+
+	add := do(t, server, http.MethodPost, "/api/provider/add", `{
+		"preset": "custom",
+		"name": "Работа",
+		"base_url": "https://api.example.com/v1",
+		"model": "m",
+		"api_key": "sk-test"
+	}`, nil)
+	if add.Code != http.StatusOK {
+		t.Fatalf("add: %d %s", add.Code, add.Body.String())
+	}
+	if fixture.providerKey != "sk-test" {
+		t.Fatalf("add key = %q", fixture.providerKey)
+	}
+
+	if response := do(t, server, http.MethodPost, "/api/provider/update", `{
+		"id": "work", "name": "Работа", "base_url": "https://api.example.com/v1",
+		"model": "m2", "max_tokens": 4000, "batch_size": 6, "min_interval_seconds": 0
+	}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("update: %d %s", response.Code, response.Body.String())
+	}
+
+	test := do(t, server, http.MethodPost, "/api/provider/test", `{"id":"work"}`, nil)
+	if test.Code != http.StatusOK || !strings.Contains(test.Body.String(), "работает") {
+		t.Fatalf("test: %d %s", test.Code, test.Body.String())
+	}
+
+	if response := do(t, server, http.MethodPost, "/api/provider/remove", `{"id":"work"}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("remove: %d %s", response.Code, response.Body.String())
+	}
+
+	settings := do(t, server, http.MethodGet, "/api/settings", "", nil)
+	body := settings.Body.String()
+	for _, marker := range []string{`"providers":[`, `"presets":[`, `"quota":{`, `"limit":95`, `"key_masked":"sk-1...ghij"`} {
+		if !strings.Contains(body, marker) {
+			t.Errorf("settings response misses %s: %s", marker, body)
+		}
+	}
+
+	unknown := do(t, server, http.MethodPost, "/api/provider/add", `{"preset":"nope"}`, nil)
+	if unknown.Code != http.StatusBadRequest {
+		t.Fatalf("unknown preset: %d %s", unknown.Code, unknown.Body.String())
+	}
+}
+
+func TestProviderEndpointErrors(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.providerErr = errors.New("поставщик занят")
+	if response := do(t, server, http.MethodPost, "/api/provider/select", `{"id":"work"}`, nil); response.Code != http.StatusBadRequest {
+		t.Fatalf("select error: %d", response.Code)
+	}
+	if response := do(t, server, http.MethodPost, "/api/provider/test", `{"id":"work"}`, nil); response.Code != http.StatusBadGateway {
+		t.Fatalf("test error: %d", response.Code)
+	}
+	foreign := do(t, server, http.MethodPost, "/api/provider/add", `{"preset":"free"}`, map[string]string{"Origin": "http://evil.example"})
+	if foreign.Code != http.StatusForbidden {
+		t.Fatalf("foreign origin: %d", foreign.Code)
+	}
+}
+
+func TestModelsUnsupportedIsNotAnError(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.modelsErr = llm.ErrModelsUnsupported
+	response := do(t, server, http.MethodGet, "/api/models", "", nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("models: %d %s", response.Code, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), `"supported":false`) {
+		t.Fatalf("body = %s", response.Body.String())
+	}
+}
+
+func TestAccountAddUsesPrivateDefault(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.privateDefault = true
+	if response := do(t, server, http.MethodPost, "/api/account/add", `{"email":"new@example.com"}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("add: %d %s", response.Code, response.Body.String())
+	}
+	if !fixture.accountPrivate {
+		t.Fatal("a public provider must default a new mailbox to private mode")
+	}
+	if response := do(t, server, http.MethodPost, "/api/account/add", `{"email":"new2@example.com","private_mode":false}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("add explicit: %d", response.Code)
+	}
+	if fixture.accountPrivate {
+		t.Fatal("an explicit false must be honoured")
+	}
+}
+
 func TestSettingsUnavailable(t *testing.T) {
 	server, fixture := newServer(t)
 	fixture.loadConfigErr = errors.New("boom")
@@ -572,8 +725,8 @@ func TestSettingsPageDoesNotEchoSecrets(t *testing.T) {
 	fixture.savedConfig = config.Default()
 	fixture.savedConfig.Email = "user@example.com"
 	fixture.savedConfig.PasswordFile = `C:\private\gmail.password`
-	fixture.savedConfig.LLM.APIKeyFile = `C:\private\api.key`
-	fixture.savedConfig.LLM.APIKeyEnv = "MAILLENS_SECRET_ENV"
+	fixture.savedConfig.LLM.Providers[0].APIKeyFile = `C:\private\api.key`
+	fixture.savedConfig.LLM.Providers[0].APIKeyEnv = "MAILLENS_SECRET_ENV"
 	fixture.savedPassword = "super-secret-app-password"
 	fixture.savedAPIKey = "super-secret-api-key"
 	fixture.passwordSet = true
@@ -596,8 +749,8 @@ func TestSettingsPageDoesNotEchoSecrets(t *testing.T) {
 	if !strings.Contains(body, `id="password-state">задан</span>`) {
 		t.Error("password status is not shown as set")
 	}
-	if !strings.Contains(body, `id="api-key-state">не задан</span>`) {
-		t.Error("api key status is not shown as missing")
+	if !strings.Contains(body, `id="api-key-state">не требуется</span>`) {
+		t.Error("api key status is not shown as not required")
 	}
 }
 
@@ -671,7 +824,7 @@ func TestAPIKeyNeverInResponses(t *testing.T) {
 	const apiKey = "super-secret-api-key"
 	fixture.savedConfig = config.Default()
 	fixture.savedConfig.Email = "user@example.com"
-	fixture.savedConfig.LLM.APIKeyFile = `C:\private\api.key`
+	fixture.savedConfig.LLM.Providers[0].APIKeyFile = `C:\private\api.key`
 	fixture.savedAPIKey = apiKey
 	fixture.apiKeySet = true
 	fixture.models = []string{"model-a"}

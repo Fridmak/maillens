@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,6 +42,20 @@ const (
 // ErrMissingAPIKey means the client has no key to authenticate with.
 var ErrMissingAPIKey = errors.New("llm: api key is not configured")
 
+// ErrRateLimited means the provider refused the request because of a quota or
+// rate limit. The caller should stop calling the model for now and use the
+// local classifier.
+var ErrRateLimited = errors.New("llm: provider rate limit reached")
+
+// ErrModelsUnsupported means the provider does not expose a JSON model list.
+// The settings page falls back to manual input and preset suggestions.
+var ErrModelsUnsupported = errors.New("llm: provider does not list models")
+
+// ErrQuotaExceeded means the local daily request cap for a free provider is
+// used up. The application stops calling the model and uses the local
+// classifier until the next day.
+var ErrQuotaExceeded = errors.New("llm: local free request limit reached")
+
 // Options configures a Client.
 type Options struct {
 	// BaseURL is the API root without a trailing slash, for example
@@ -51,12 +66,28 @@ type Options struct {
 	// Model is the model name sent with every request. Empty means
 	// defaultModel.
 	Model string
-	// MaxTokens is the token budget of the first attempt; the retry sends
-	// twice as much. Non-positive values mean defaultMaxTokens.
+	// MaxTokens is the reply budget of the first attempt. Non-positive values
+	// mean defaultMaxTokens.
 	MaxTokens int
+	// MaxTokensCap is the absolute ceiling of any single attempt, including
+	// the retry. Zero means no extra cap, so the retry may double MaxTokens.
+	// A profile that declares a provider limit passes that value here.
+	MaxTokensCap int
 	// Timeout bounds one HTTP attempt. Non-positive values mean
 	// defaultTimeout.
 	Timeout time.Duration
+	// Keyless allows requests without a bearer token.
+	Keyless bool
+	// MinInterval is the minimum pause before every HTTP attempt, including
+	// the retry. Zero disables pacing.
+	MinInterval time.Duration
+	// ModelsUnsupported marks a provider whose GET /models does not return
+	// JSON; Models then reports ErrModelsUnsupported without a request.
+	ModelsUnsupported bool
+	// BeforeRequest is called before every HTTP attempt. A non-nil error
+	// aborts that attempt and is returned wrapped. The application uses it to
+	// count and cap requests to the free provider.
+	BeforeRequest func(ctx context.Context) error
 }
 
 // Usage is the token accounting reported by the API.
@@ -86,11 +117,18 @@ type Result struct {
 // Client is an OpenAI-compatible chat completions client. It is safe for
 // concurrent use.
 type Client struct {
-	baseURL   string
-	apiKey    string
-	model     string
-	maxTokens int
-	http      *http.Client
+	baseURL           string
+	apiKey            string
+	model             string
+	maxTokens         int
+	maxTokensCap      int
+	http              *http.Client
+	keyless           bool
+	modelsUnsupported bool
+	beforeRequest     func(ctx context.Context) error
+	minInterval       time.Duration
+	paceMu            sync.Mutex
+	lastCall          time.Time
 }
 
 // New returns a client with defaults applied to zero-valued options.
@@ -104,15 +142,24 @@ func New(opts Options) *Client {
 	if maxTokens <= 0 {
 		maxTokens = defaultMaxTokens
 	}
+	maxTokensCap := opts.MaxTokensCap
+	if maxTokensCap > 0 && maxTokens > maxTokensCap {
+		maxTokens = maxTokensCap
+	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
 	return &Client{
-		baseURL:   baseURL,
-		apiKey:    strings.TrimSpace(opts.APIKey),
-		model:     model,
-		maxTokens: maxTokens,
+		baseURL:           baseURL,
+		apiKey:            strings.TrimSpace(opts.APIKey),
+		model:             model,
+		maxTokens:         maxTokens,
+		maxTokensCap:      maxTokensCap,
+		keyless:           opts.Keyless,
+		modelsUnsupported: opts.ModelsUnsupported,
+		beforeRequest:     opts.BeforeRequest,
+		minInterval:       opts.MinInterval,
 		http: &http.Client{
 			Timeout: timeout,
 			// A redirect must not send the bearer token and mail text to another
@@ -136,22 +183,40 @@ func New(opts Options) *Client {
 	}
 }
 
+// pace waits until the next allowed call and records the start time.
+func (c *Client) pace(ctx context.Context) error {
+	if c.minInterval <= 0 {
+		return nil
+	}
+	c.paceMu.Lock()
+	wait := c.minInterval - time.Since(c.lastCall)
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			c.paceMu.Unlock()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	c.lastCall = time.Now()
+	c.paceMu.Unlock()
+	return nil
+}
+
 // Complete sends prompt and returns the assistant answer.
 //
 // When the answer is empty or was cut off by the token limit, Complete retries
-// once with a doubled budget and sums usage and cost over both attempts. A
-// non-2xx response, a transport error or a malformed response is returned as an
-// error; HTTP error bodies are included up to 300 characters. When the error is
-// not nil, the returned Result may still carry the content and accounting data
-// of the attempts that reached the API.
+// once with a larger budget, bounded by MaxTokensCap, and sums usage and cost
+// over both attempts. A non-2xx response, a transport error or a malformed
+// response is returned as an error; HTTP error bodies are included up to 300
+// characters. When the error is not nil, the returned Result may still carry
+// the content and accounting data of the attempts that reached the API.
 func (c *Client) Complete(ctx context.Context, prompt string) (Result, error) {
-	budget := c.maxTokens
 	total := Result{Model: c.model}
 	for attempt := 0; attempt < 2; attempt++ {
-		if attempt > 0 {
-			budget *= 2
-		}
-		result, retry, err := c.completeOnce(ctx, prompt, budget)
+		result, retry, err := c.completeOnce(ctx, prompt, c.attemptBudget(attempt))
 		total.Usage.PromptTokens += result.Usage.PromptTokens
 		total.Usage.CompletionTokens += result.Usage.CompletionTokens
 		total.Usage.TotalTokens += result.Usage.TotalTokens
@@ -173,9 +238,35 @@ func (c *Client) Complete(ctx context.Context, prompt string) (Result, error) {
 	return total, fmt.Errorf("llm: completion still truncated after retry")
 }
 
+// attemptBudget returns the reply budget of one attempt.
+//
+// The retry may double the first budget, but never above MaxTokensCap: a
+// provider that declared 1500 tokens must not receive 3000.
+func (c *Client) attemptBudget(attempt int) int {
+	budget := c.maxTokens
+	for index := 1; index <= attempt; index++ {
+		budget *= 2
+		if c.maxTokensCap > 0 && budget > c.maxTokensCap {
+			return c.maxTokensCap
+		}
+	}
+	return budget
+}
+
 // completeOnce sends one request and reports whether the answer requires
 // another attempt with a larger token budget.
+//
+// The pause and the BeforeRequest hook run before every attempt, so a retry
+// is paced and counted exactly like the first request.
 func (c *Client) completeOnce(ctx context.Context, prompt string, maxTokens int) (Result, bool, error) {
+	if c.beforeRequest != nil {
+		if err := c.beforeRequest(ctx); err != nil {
+			return Result{}, false, fmt.Errorf("llm: request refused: %w", err)
+		}
+	}
+	if err := c.pace(ctx); err != nil {
+		return Result{}, false, err
+	}
 	payload, err := json.Marshal(chatRequest{
 		Model:       c.model,
 		Messages:    []chatMessage{{Role: "user", Content: prompt}},
@@ -191,7 +282,9 @@ func (c *Client) completeOnce(ctx context.Context, prompt string, maxTokens int)
 	if err != nil {
 		return Result{}, false, fmt.Errorf("llm: create request: %w", err)
 	}
-	request.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if c.apiKey != "" {
+		request.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("User-Agent", userAgent)
 	request.Header.Set("x-opencode-session", sessionHeader)
@@ -204,6 +297,14 @@ func (c *Client) completeOnce(ctx context.Context, prompt string, maxTokens int)
 
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		detail := readErrorBody(response.Body)
+		if response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusPaymentRequired {
+			// 429 is the standard rate limit; some providers use 402 for an
+			// exhausted free quota.
+			if detail == "" {
+				return Result{}, false, fmt.Errorf("%w: http %s", ErrRateLimited, response.Status)
+			}
+			return Result{}, false, fmt.Errorf("%w: http %s: %s", ErrRateLimited, response.Status, detail)
+		}
 		if detail == "" {
 			return Result{}, false, fmt.Errorf("llm: http %s", response.Status)
 		}
@@ -255,8 +356,16 @@ func (c *Client) completeOnce(ctx context.Context, prompt string, maxTokens int)
 // and de-duplicated. One request is bounded to 20 seconds and to a 1 MiB
 // response. A non-2xx status returns an error that names the status only, so
 // neither the API key nor the provider body reaches the caller.
+//
+// A provider marked ModelsUnsupported returns ErrModelsUnsupported without a
+// request. A body that is not JSON at all is classified the same way: some
+// keyless endpoints answer GET /models with Markdown, and that is a missing
+// feature, not a corrupt response.
 func (c *Client) Models(ctx context.Context) ([]string, error) {
-	if c.apiKey == "" {
+	if c.modelsUnsupported {
+		return nil, ErrModelsUnsupported
+	}
+	if c.apiKey == "" && !c.keyless {
 		return nil, ErrMissingAPIKey
 	}
 	if c.baseURL == "" {
@@ -268,7 +377,9 @@ func (c *Client) Models(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("llm: create models request: %w", err)
 	}
-	request.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if c.apiKey != "" {
+		request.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("User-Agent", userAgent)
 	request.Header.Set("x-opencode-session", sessionHeader)
@@ -314,6 +425,10 @@ type modelEntry struct {
 // error, so a changed provider contract does not silently produce an empty
 // suggestion list.
 func decodeModels(data []byte) ([]string, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return nil, ErrModelsUnsupported
+	}
 	var body modelsResponse
 	if err := json.Unmarshal(data, &body); err != nil {
 		return nil, fmt.Errorf("llm: decode models: %w", err)

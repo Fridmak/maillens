@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Fridmak/maillens/internal/llmprovider"
 )
 
 func TestDefault(t *testing.T) {
@@ -40,17 +42,30 @@ func TestDefault(t *testing.T) {
 	if cfg.OpenOnNewMail {
 		t.Error("OpenOnNewMail = true, want false")
 	}
-	if cfg.LLM.Model != defaultModel {
-		t.Errorf("LLM.Model = %q, want %q", cfg.LLM.Model, defaultModel)
+	if len(cfg.LLM.Providers) != 1 {
+		t.Fatalf("LLM.Providers = %d, want one default profile", len(cfg.LLM.Providers))
 	}
-	if cfg.LLM.MaxTokens != 12000 {
-		t.Errorf("LLM.MaxTokens = %d, want 12000", cfg.LLM.MaxTokens)
+	free := cfg.LLM.Providers[0]
+	if cfg.LLM.Active != free.ID || free.ID != llmprovider.FreePresetID {
+		t.Errorf("active provider = %q, free id = %q", cfg.LLM.Active, free.ID)
 	}
-	if cfg.LLM.BaseURL == "" {
+	if free.Model != "openai-fast" {
+		t.Errorf("LLM model = %q, want openai-fast", free.Model)
+	}
+	if free.MaxTokens != 1500 {
+		t.Errorf("LLM.MaxTokens = %d, want 1500", free.MaxTokens)
+	}
+	if free.BaseURL == "" {
 		t.Error("LLM.BaseURL is empty")
 	}
-	if cfg.LLM.APIKeyFile != "" {
+	if !free.Keyless || free.MinIntervalSeconds != 45 || free.BatchSize != 5 {
+		t.Errorf("free profile limits = %+v", free)
+	}
+	if free.APIKeyFile != "" {
 		t.Error("default config must not embed personal file paths")
+	}
+	if cfg.LLM.BaseURL != "" || cfg.LLM.Model != "" {
+		t.Error("default config must not use the legacy LLM fields")
 	}
 	if err := cfg.Validate(); err == nil {
 		t.Error("Default().Validate() = nil, want an error because email is empty")
@@ -95,8 +110,8 @@ func TestLoadFillsDefaults(t *testing.T) {
 	if cfg.MaxEmails != 10 {
 		t.Errorf("MaxEmails = %d, want default 10", cfg.MaxEmails)
 	}
-	if cfg.LLM.Model != defaultModel {
-		t.Errorf("LLM.Model = %q, want default %q", cfg.LLM.Model, defaultModel)
+	if len(cfg.LLM.Providers) != 1 || cfg.LLM.Providers[0].Model != "openai-fast" {
+		t.Errorf("LLM = %+v, want the free default profile", cfg.LLM)
 	}
 }
 
@@ -155,15 +170,93 @@ func TestLoadPythonConfig(t *testing.T) {
 	if cfg.OpenBrowser || !cfg.OpenOnNewMail {
 		t.Errorf("browser flags = %t/%t", cfg.OpenBrowser, cfg.OpenOnNewMail)
 	}
-	if cfg.LLM.BaseURL != "https://api.example.com/v1" ||
-		cfg.LLM.APIKeyEnv != "TEST_API_KEY" ||
-		cfg.LLM.APIKeyFile != `C:\keys\api` ||
-		cfg.LLM.Model != "test-model" ||
-		cfg.LLM.MaxTokens != 4096 {
-		t.Errorf("LLM = %+v", cfg.LLM)
+	if len(cfg.LLM.Providers) != 1 {
+		t.Fatalf("LLM = %+v, want one migrated profile", cfg.LLM)
+	}
+	legacy := cfg.LLM.Providers[0]
+	if cfg.LLM.Active != "default" || legacy.ID != "default" || legacy.Name != "Основной" {
+		t.Errorf("migrated profile = %+v", legacy)
+	}
+	if legacy.BaseURL != "https://api.example.com/v1" ||
+		legacy.APIKeyEnv != "TEST_API_KEY" ||
+		legacy.APIKeyFile != `C:\keys\api` ||
+		legacy.Model != "test-model" ||
+		legacy.MaxTokens != 4096 {
+		t.Errorf("LLM profile = %+v", legacy)
+	}
+	if cfg.LLM.BaseURL != "" || cfg.LLM.APIKeyFile != "" || cfg.LLM.Model != "" {
+		t.Errorf("legacy fields survived normalization: %+v", cfg.LLM)
 	}
 	if cfg.Telegram.BotTokenEnv != "TEST_BOT_TOKEN" || cfg.Telegram.ChatID != "42" {
 		t.Errorf("Telegram = %+v", cfg.Telegram)
+	}
+}
+
+func TestLoadMigratesLegacyFreeEndpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	writeFile(t, path, `{
+  "email": "user@example.com",
+  "llm": {
+    "base_url": "https://text.pollinations.ai/v1",
+    "model": "openai-fast",
+    "max_tokens": 1500
+  }
+}`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	profile := cfg.LLM.Providers[0]
+	if profile.Keyless != true || profile.MinIntervalSeconds != 45 || profile.BatchSize != 5 {
+		t.Fatalf("free preset defaults were not applied: %+v", profile)
+	}
+	if profile.ID != "default" || cfg.LLM.Active != "default" {
+		t.Fatalf("migrated id = %q active = %q", profile.ID, cfg.LLM.Active)
+	}
+}
+
+func TestLoadKeepsProviderList(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	writeFile(t, path, `{
+  "email": "user@example.com",
+  "llm": {
+    "active": "work",
+    "providers": [
+      {"id": "free", "name": "Бесплатный", "base_url": "https://text.pollinations.ai/v1", "model": "openai-fast", "max_tokens": 1500, "keyless": true, "batch_size": 5, "min_interval_seconds": 45},
+      {"id": "work", "name": "Работа", "base_url": "https://api.example.com/v1", "model": "model-x", "max_tokens": 8000, "batch_size": 8, "min_interval_seconds": 0}
+    ]
+  }
+}`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if len(cfg.LLM.Providers) != 2 || cfg.LLM.Active != "work" {
+		t.Fatalf("providers = %+v active = %q", cfg.LLM.Providers, cfg.LLM.Active)
+	}
+	if cfg.LLM.Providers[0].Keyless != true || cfg.LLM.Providers[1].Model != "model-x" {
+		t.Fatalf("profiles = %+v", cfg.LLM.Providers)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("validate: %v", err)
+	}
+}
+
+func TestLoadProviderListWithoutActive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	writeFile(t, path, `{
+  "email": "user@example.com",
+  "llm": {"providers": [{"id": "work", "base_url": "https://api.example.com/v1", "model": "m"}]}
+}`)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.LLM.Active != "work" {
+		t.Fatalf("active = %q, want the first profile", cfg.LLM.Active)
 	}
 }
 
@@ -203,8 +296,8 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	cfg.BodyChars = 800
 	cfg.OpenBrowser = false
 	cfg.OpenOnNewMail = true
-	cfg.LLM.APIKeyFile = "C:\\keys\\api"
-	cfg.LLM.Model = "custom-model"
+	cfg.LLM.Providers[0].APIKeyFile = "C:\\keys\\api"
+	cfg.LLM.Providers[0].Model = "custom-model"
 	cfg.Telegram.ChatID = "100"
 
 	if err := Save(path, cfg); err != nil {
@@ -351,33 +444,48 @@ func TestValidate(t *testing.T) {
 		},
 		{
 			name:    "base url required",
-			mutate:  func(c *Config) { c.LLM.BaseURL = " " },
-			wantErr: "base_url",
+			mutate:  func(c *Config) { c.LLM.Providers[0].BaseURL = " " },
+			wantErr: "адрес",
 		},
 		{
 			name:    "model required",
-			mutate:  func(c *Config) { c.LLM.Model = "" },
-			wantErr: "model",
+			mutate:  func(c *Config) { c.LLM.Providers[0].Model = "" },
+			wantErr: "модель",
 		},
 		{
 			name:    "base url plain http",
-			mutate:  func(c *Config) { c.LLM.BaseURL = "http://api.example.com/v1" },
+			mutate:  func(c *Config) { c.LLM.Providers[0].BaseURL = "http://api.example.com/v1" },
 			wantErr: "https",
 		},
 		{
 			name:    "base url loopback http allowed",
-			mutate:  func(c *Config) { c.LLM.BaseURL = "http://127.0.0.1:8080/v1" },
+			mutate:  func(c *Config) { c.LLM.Providers[0].BaseURL = "http://127.0.0.1:8080/v1" },
 			wantErr: "",
 		},
 		{
 			name:    "base url userinfo",
-			mutate:  func(c *Config) { c.LLM.BaseURL = "https://user:pass@api.example.com/v1" },
-			wantErr: "base_url",
+			mutate:  func(c *Config) { c.LLM.Providers[0].BaseURL = "https://user:pass@api.example.com/v1" },
+			wantErr: "логин",
 		},
 		{
 			name:    "base url fragment",
-			mutate:  func(c *Config) { c.LLM.BaseURL = "https://api.example.com/v1#frag" },
-			wantErr: "base_url",
+			mutate:  func(c *Config) { c.LLM.Providers[0].BaseURL = "https://api.example.com/v1#frag" },
+			wantErr: "fragment",
+		},
+		{
+			name:    "active provider unknown",
+			mutate:  func(c *Config) { c.LLM.Active = "missing" },
+			wantErr: "active",
+		},
+		{
+			name:    "profile budget out of range",
+			mutate:  func(c *Config) { c.LLM.Providers[0].MaxTokens = 1 },
+			wantErr: "max_tokens",
+		},
+		{
+			name:    "profile batch out of range",
+			mutate:  func(c *Config) { c.LLM.Providers[0].BatchSize = 21 },
+			wantErr: "batch_size",
 		},
 		{
 			name:    "imap host with scheme",
@@ -472,6 +580,40 @@ func TestCutoffTime(t *testing.T) {
 	}
 }
 
+func TestNormalizedCopiesSlices(t *testing.T) {
+	cfg := Default()
+	cfg.Accounts = []Account{{
+		ID: "acc-test", Email: "user@example.com", IMAPHost: "imap.gmail.com", Enabled: true,
+	}}
+	cfg.ActiveAccount = "acc-test"
+
+	copied := cfg.Normalized()
+	copied.Accounts[0].Email = "changed@example.com"
+	copied.LLM.Providers[0].Model = "changed-model"
+	if cfg.Accounts[0].Email != "user@example.com" {
+		t.Fatalf("Normalized aliases the account slice: %q", cfg.Accounts[0].Email)
+	}
+	if cfg.LLM.Providers[0].Model != "openai-fast" {
+		t.Fatalf("Normalized aliases the provider slice: %q", cfg.LLM.Providers[0].Model)
+	}
+}
+
+func TestExampleConfigLoads(t *testing.T) {
+	cfg, err := Load(filepath.Join("..", "..", "config.example.json"))
+	if err != nil {
+		t.Fatalf("load example: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("example validation: %v", err)
+	}
+	if len(cfg.LLM.Providers) != 2 || cfg.LLM.Active != "free" {
+		t.Fatalf("example providers = %+v active=%q", cfg.LLM.Providers, cfg.LLM.Active)
+	}
+	if cfg.LLM.Providers[0].Keyless != true || cfg.LLM.Providers[1].APIKeyEnv != "OPENCODE_API_KEY" {
+		t.Fatalf("example profiles = %+v", cfg.LLM.Providers)
+	}
+}
+
 func TestSaveWritesJSONKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
 	cfg := Default()
@@ -487,13 +629,17 @@ func TestSaveWritesJSONKeys(t *testing.T) {
 		`"accounts"`, `"active_account"`, `"daily_token_limit"`, `"days_back"`,
 		`"cutoff_date"`, `"max_emails"`, `"body_chars"`,
 		`"min_interval_minutes"`, `"daily_email_limit"`, `"open_browser"`,
-		`"open_on_new_mail"`, `"llm"`, `"base_url"`, `"api_key_env"`,
-		`"api_key_file"`, `"model"`, `"max_tokens"`, `"telegram"`,
+		`"open_on_new_mail"`, `"llm"`, `"active"`, `"providers"`, `"id"`,
+		`"name"`, `"base_url"`, `"model"`, `"max_tokens"`, `"keyless"`,
+		`"batch_size"`, `"min_interval_seconds"`, `"telegram"`,
 		`"bot_token_env"`, `"chat_id"`,
 	} {
 		if !strings.Contains(string(data), key) {
 			t.Errorf("config.json does not contain key %s", key)
 		}
+	}
+	if strings.Contains(string(data), `"api_key_file"`) || strings.Contains(string(data), `"api_key_env"`) {
+		t.Error("config.json still carries the legacy LLM key fields")
 	}
 }
 
