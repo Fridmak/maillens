@@ -31,6 +31,18 @@ func TestSettingsPageRendersAccountOptions(t *testing.T) {
 	}
 }
 
+func TestAccountSwitcherReusesTheSharedSelect(t *testing.T) {
+	if !strings.Contains(runJS, "select-wrap account-switch") {
+		t.Fatal("account switcher does not use the shared select wrapper")
+	}
+	if !strings.Contains(runJS, "'Почта'") {
+		t.Fatal("account switcher lost its accessible label")
+	}
+	if strings.Contains(runJS, "?????") {
+		t.Fatal("account switcher label is not readable text")
+	}
+}
+
 func TestPageTitlesCarryTheWindowMarker(t *testing.T) {
 	presenter := NewPresenter(time.UTC, time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
 	pages := map[string]string{

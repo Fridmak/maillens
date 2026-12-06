@@ -528,9 +528,10 @@
     return response.ok ? response.json() : null;
   }).then(function (data) {
     if (!data || !data.accounts || data.accounts.length < 2) return;
+    var wrap = document.createElement('div');
+    wrap.className = 'select-wrap account-switch';
     var select = document.createElement('select');
-    select.className = 'input account-switch';
-    select.setAttribute('aria-label', '?????');
+    select.setAttribute('aria-label', 'Почта');
     data.accounts.forEach(function (account) {
       var option = document.createElement('option');
       option.value = account.id;
@@ -545,6 +546,8 @@
         body: JSON.stringify({ id: select.value })
       }).then(function () { window.location.href = '/'; });
     });
-    nav.parentNode.insertBefore(select, nav);
+    wrap.appendChild(select);
+    wrap.insertAdjacentHTML('beforeend', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9.5 6 6 6-6"></path></svg>');
+    nav.parentNode.insertBefore(wrap, nav);
   }).catch(function () {});
 })();

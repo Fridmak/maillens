@@ -1358,8 +1358,6 @@ const checkTemplate = `{{define "check"}}<!doctype html>
 `
 
 const accountSwitchCSS = `
-  .account-switch {
-    width: auto; max-width: 220px; margin-right: 8px; padding: 6px 10px;
-    font-size: 13px;
-  }
+  .select-wrap.account-switch { margin-right: 8px; }
+  .account-switch select { max-width: 220px; }
 `
