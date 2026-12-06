@@ -80,6 +80,8 @@ type Server struct {
 	mu          sync.Mutex
 	port        int
 	token       string
+	httpMu      sync.Mutex
+	httpServer  *http.Server
 }
 
 // New builds a server with the given dependencies.
@@ -112,11 +114,39 @@ func (s *Server) Listen(port int) (net.Listener, error) {
 // Serve serves requests until the listener is closed.
 func (s *Server) Serve(listener net.Listener) error {
 	server := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	s.httpMu.Lock()
+	s.httpServer = server
+	s.httpMu.Unlock()
 	err := server.Serve(listener)
+	s.httpMu.Lock()
+	if s.httpServer == server {
+		s.httpServer = nil
+	}
+	s.httpMu.Unlock()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
+}
+
+// Close stops the HTTP server and waits for active handlers.
+//
+// Waiting matters on Android: the activity closes the server while a request
+// may still write the access log, and the data directory must be quiet before
+// the process releases it.
+func (s *Server) Close() error {
+	s.httpMu.Lock()
+	server := s.httpServer
+	s.httpMu.Unlock()
+	if server == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := server.Shutdown(ctx); err != nil {
+		return fmt.Errorf("httpapi: shutdown: %w", err)
+	}
+	return nil
 }
 
 // SetToken enables a session token check for every route.

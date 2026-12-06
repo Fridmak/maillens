@@ -51,6 +51,7 @@ type App struct {
 	stop         chan struct{}
 	stopOnce     sync.Once
 	scheduleDone chan struct{}
+	serveDone    chan struct{}
 	mu           sync.Mutex
 	closed       bool
 }
@@ -162,8 +163,10 @@ func StartVersioned(dataDir, timeZone string, offsetMinutes int, notifier Notifi
 		token:        token,
 		stop:         make(chan struct{}),
 		scheduleDone: make(chan struct{}),
+		serveDone:    make(chan struct{}),
 	}
 	go func() {
+		defer close(instance.serveDone)
 		if serveErr := server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			application.Log("mobile server: " + serveErr.Error())
 		}
@@ -296,8 +299,14 @@ func (a *App) Stop() {
 	if a.scheduleDone != nil {
 		<-a.scheduleDone
 	}
+	if a.server != nil {
+		_ = a.server.Close()
+	}
 	if a.listener != nil {
 		_ = a.listener.Close()
+	}
+	if a.serveDone != nil {
+		<-a.serveDone
 	}
 	if a.application != nil {
 		_ = a.application.Close()
