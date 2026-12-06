@@ -450,6 +450,7 @@ func (s *Service) MarkManyRead(ctx context.Context, paths Paths, req MarkRequest
 	}
 
 	selected := make([]domain.Item, 0, len(req.UIDs))
+	dropSeen := make(map[string]bool, len(req.UIDs))
 	visited := make(map[string]bool, len(req.UIDs))
 	already, skipped := 0, 0
 	for _, raw := range req.UIDs {
@@ -458,16 +459,22 @@ func (s *Service) MarkManyRead(ctx context.Context, paths Paths, req MarkRequest
 			continue
 		}
 		visited[uid] = true
+		_, visibleUID := byUID[uid]
 		if seen[uid] {
 			already++
+			// A card that is already in the journal must still disappear
+			// from the digest: the user asked to clear it, and keeping it
+			// on the page makes "Прочитать все" look broken.
+			if visibleUID {
+				dropSeen[uid] = true
+			}
 			continue
 		}
-		item, ok := byUID[uid]
-		if !ok {
+		if !visibleUID {
 			skipped++
 			continue
 		}
-		selected = append(selected, item)
+		selected = append(selected, byUID[uid])
 	}
 	result := MarkResult{
 		Left:     len(visible),
@@ -475,24 +482,30 @@ func (s *Service) MarkManyRead(ctx context.Context, paths Paths, req MarkRequest
 		Skipped:  skipped,
 		Revision: currentDigest.Revision,
 	}
-	if len(selected) == 0 {
+	if len(selected) == 0 && len(dropSeen) == 0 {
 		return result, nil
 	}
 
-	entries := make([]domain.HistoryEntry, 0, len(selected))
-	for _, item := range selected {
-		entries = append(entries, item.ToHistory(s.deps.Now()))
-	}
-	marked, err := s.deps.Journal.AddProcessed(ctx, entries)
-	if err != nil {
-		return MarkResult{}, fmt.Errorf("digest: mark selected: %w", err)
+	marked := 0
+	if len(selected) > 0 {
+		entries := make([]domain.HistoryEntry, 0, len(selected))
+		for _, item := range selected {
+			entries = append(entries, item.ToHistory(s.deps.Now()))
+		}
+		marked, err = s.deps.Journal.AddProcessed(ctx, entries)
+		if err != nil {
+			return MarkResult{}, fmt.Errorf("digest: mark selected: %w", err)
+		}
 	}
 	result.Marked = marked
 	result.Already += len(selected) - marked
 
-	drop := make(map[string]bool, len(selected))
+	drop := make(map[string]bool, len(selected)+len(dropSeen))
 	for _, item := range selected {
 		drop[item.UID] = true
+	}
+	for uid := range dropSeen {
+		drop[uid] = true
 	}
 	remaining := make([]domain.Item, 0, len(currentDigest.Items))
 	for _, item := range currentDigest.Items {

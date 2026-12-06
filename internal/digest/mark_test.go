@@ -125,6 +125,35 @@ func TestMarkManyReadIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestMarkManyReadRemovesAlreadyProcessedCards(t *testing.T) {
+	paths := newPaths(t)
+	writeDigest(t, paths, domain.Digest{
+		Generated: "2026-12-05T20:00:00Z",
+		Revision:  5,
+		Items: []domain.Item{
+			{Index: 1, UID: "1", Subject: "Уже в журнале"},
+			{Index: 2, UID: "2", Subject: "Ещё нет"},
+		},
+	})
+	jr := &fakeJournal{}
+	if _, err := jr.MarkProcessed(context.Background(), domain.HistoryEntry{UID: "1", Subject: "Уже в журнале"}); err != nil {
+		t.Fatal(err)
+	}
+	service := markService(jr)
+
+	result, err := service.MarkManyRead(context.Background(), paths, MarkRequest{UIDs: []string{"1"}}, 15)
+	if err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	if result.Marked != 0 || result.Already != 1 || result.Left != 1 {
+		t.Fatalf("result = %+v", result)
+	}
+	after := readDigestFile(t, paths.DigestJSON)
+	if len(after.Items) != 1 || after.Items[0].UID != "2" {
+		t.Fatalf("items = %v, want the processed card removed", uidsOf(after.Items))
+	}
+}
+
 func TestMarkManyReadRejectsStaleRevision(t *testing.T) {
 	paths := newPaths(t)
 	writeDigest(t, paths, domain.Digest{Revision: 7, Items: []domain.Item{{UID: "1"}}})
