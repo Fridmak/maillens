@@ -11,10 +11,10 @@ import (
 	"github.com/Fridmak/maillens/internal/secrets"
 )
 
-// secretDecryptMessage is shown when a stored secret cannot be opened.
+// decryptFailureMessage is shown when a stored secret cannot be opened.
 //
 // It names the recovery action and never includes a value or a ciphertext.
-const secretDecryptMessage = "не удалось расшифровать секрет, введите пароль или ключ заново"
+const decryptFailureMessage = "не удалось расшифровать секрет, введите пароль или ключ заново"
 
 // migrateSecrets moves legacy plaintext secrets into the encrypted keystore.
 //
@@ -82,7 +82,7 @@ func (a *App) migrateSecrets(cfg config.Config) (config.Config, bool, error) {
 				a.discardLegacyFile(path)
 			}
 		default:
-			a.Log("secrets: cannot decrypt the stored password for " + account.Email + "; " + secretDecryptMessage)
+			a.Log("secrets: cannot decrypt the stored password for " + account.Email + "; " + decryptFailureMessage)
 		}
 	}
 
@@ -148,7 +148,7 @@ func (a *App) migrateSecrets(cfg config.Config) (config.Config, bool, error) {
 				}
 			}
 		default:
-			a.Log("secrets: cannot decrypt the stored API key for " + profile.ID + "; " + secretDecryptMessage)
+			a.Log("secrets: cannot decrypt the stored API key for " + profile.ID + "; " + decryptFailureMessage)
 		}
 	}
 	for path := range internalFiles {

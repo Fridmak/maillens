@@ -71,7 +71,7 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 		password, err := a.mailboxPassword(account)
 		switch {
 		case errors.Is(err, keystore.ErrDecrypt):
-			add("Пароль", false, label+": "+secretDecryptMessage)
+			add("Пароль", false, label+": "+decryptFailureMessage)
 		case err != nil:
 			add("Пароль", false, label+": "+err.Error())
 		case password == "":
@@ -93,7 +93,7 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 		case provider.Keyless:
 			add("Ключ API", true, "не требуется для "+provider.Name)
 		case errors.Is(keyErr, keystore.ErrDecrypt):
-			add("Ключ API", false, provider.Name+": "+secretDecryptMessage)
+			add("Ключ API", false, provider.Name+": "+decryptFailureMessage)
 		case keyErr != nil || strings.TrimSpace(apiKey) == "":
 			add("Ключ API", false, provider.Name+": нет ключа")
 		default:

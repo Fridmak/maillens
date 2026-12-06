@@ -449,7 +449,7 @@ func (a *App) SecretProblem() string {
 	cfg := a.configSnapshot()
 	if account, ok := cfg.Active(); ok {
 		if _, err := a.mailboxPassword(account); err != nil && errors.Is(err, keystore.ErrDecrypt) {
-			return "Пароль почты: " + secretDecryptMessage + "."
+			return "Пароль почты: " + decryptFailureMessage + "."
 		}
 	}
 	provider, err := a.resolvedProvider(cfg)
@@ -457,7 +457,7 @@ func (a *App) SecretProblem() string {
 		return ""
 	}
 	if _, keyErr := secrets.APIKeyFor(a.keys, provider); keyErr != nil && errors.Is(keyErr, keystore.ErrDecrypt) {
-		return "Ключ модели: " + secretDecryptMessage + "."
+		return "Ключ модели: " + decryptFailureMessage + "."
 	}
 	return ""
 }
