@@ -59,6 +59,7 @@ type historyView struct {
 // digestPage is the data of the digest page.
 type digestPage struct {
 	pageHead
+	AccountID    string
 	Generated    string
 	HasGenerated bool
 	Mode         string
@@ -96,6 +97,7 @@ type settingsAccountOption struct {
 // settingsPage is the data of the settings page.
 type settingsPage struct {
 	pageHead
+	AccountID          string
 	Accounts           []settingsAccountOption
 	Email              string
 	IMAPHost           string
@@ -987,7 +989,7 @@ const digestTemplate = `{{define "card"}}<details class="card {{.Level}}" data-u
 <head>
 {{template "head" .}}
 </head>
-<body>
+<body data-account="{{.AccountID}}">
 {{template "topbar" .}}
 <main class="page">
   <section class="hero">
@@ -1105,7 +1107,7 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
 <head>
 {{template "head" .}}
 </head>
-<body>
+<body data-account="{{.AccountID}}">
 {{template "topbar" .}}
 <main class="page">
   <section class="hero">

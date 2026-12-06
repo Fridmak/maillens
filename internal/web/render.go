@@ -94,6 +94,7 @@ func RenderDigestAt(d domain.Digest, history []domain.HistoryEntry, p Presenter)
 	}
 	page := digestPage{
 		pageHead:     newHead(uimark.Title("Дайджест почты"), digestNav(), bannerNoteCSS+accountSwitchCSS),
+		AccountID:    p.AccountID,
 		Generated:    formatGeneratedAt(d.Generated, p.Location),
 		HasGenerated: hasGenerated,
 		Mode:         strings.TrimSpace(mode),
@@ -194,6 +195,7 @@ func RenderSettingsVersion(cfg config.Config, instructions, contract string, pas
 	}
 	page := settingsPage{
 		pageHead:           newHead(uimark.Title("Настройки"), settingsNav(), settingsCSS+accountSwitchCSS),
+		AccountID:          normalized.ActiveAccount,
 		Accounts:           accountOptions,
 		Email:              email,
 		IMAPHost:           imapHost,
@@ -254,6 +256,8 @@ type Presenter struct {
 	Location *time.Location
 	// Now is the moment used for "today" and "yesterday".
 	Now time.Time
+	// AccountID identifies the mailbox the rendered digest belongs to.
+	AccountID string
 }
 
 // NewPresenter builds a presenter and fills missing values from the platform.

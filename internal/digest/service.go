@@ -140,6 +140,8 @@ type RunOptions struct {
 	PageSize   int
 	BatchSize  int
 	DigestURL  string
+	// AccountEmail labels notifications with the mailbox they belong to.
+	AccountEmail string
 }
 
 // effectiveWindow prefers the resolved window and falls back to legacy fields.
@@ -357,8 +359,8 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		}
 		if pageIndex == 0 && len(pages) > 1 && !opts.DryRun {
 			_ = s.deps.Notifier.Notify(
-				fmt.Sprintf("Почта: %d новых, важных %d", len(all), countHigh(all)),
-				"Открыть "+opts.DigestURL,
+				notificationTitle(opts.AccountEmail, len(all), countHigh(all)),
+				"Открыть дайджест",
 				opts.DigestURL,
 			)
 		}
@@ -403,12 +405,12 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		return Result{}, err
 	}
 	if len(fresh) > 0 {
-		message := "Открыть " + opts.DigestURL
+		message := "Открыть дайджест"
 		if len(pages) > 1 && len(messages) > opts.PageSize {
 			message = "Все письма загружены."
 		}
 		_ = s.deps.Notifier.Notify(
-			fmt.Sprintf("Почта: %d новых, важных %d", len(fresh), countHigh(fresh)),
+			notificationTitle(opts.AccountEmail, len(fresh), countHigh(fresh)),
 			message,
 			opts.DigestURL,
 		)
@@ -1087,6 +1089,29 @@ func truncateRunes(value string, limit int) string {
 		return value
 	}
 	return string(runes[:limit])
+}
+
+// notificationTitle names the mailbox first, so a toast or a system
+// notification tells the user which account found the mail.
+func notificationTitle(email string, count, high int) string {
+	prefix := "Почта"
+	if label := mailboxLabel(email); label != "" {
+		prefix = label
+	}
+	return fmt.Sprintf("%s: %d новых, важных %d", prefix, count, high)
+}
+
+// mailboxLabel keeps a long address from pushing the counters out of the
+// notification title.
+func mailboxLabel(email string) string {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return ""
+	}
+	if len([]rune(email)) <= 28 {
+		return email
+	}
+	return truncateRunes(email, 27) + "…"
 }
 
 func countHigh(items []domain.Item) int {

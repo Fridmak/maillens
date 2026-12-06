@@ -173,12 +173,29 @@ func (f *fakeModel) Complete(context.Context, string) (Completion, error) {
 }
 
 type recordingNotifier struct {
-	titles []string
+	titles   []string
+	messages []string
+	urls     []string
 }
 
-func (r *recordingNotifier) Notify(title, _ string, _ string) error {
+func (r *recordingNotifier) Notify(title, message, url string) error {
 	r.titles = append(r.titles, title)
+	r.messages = append(r.messages, message)
+	r.urls = append(r.urls, url)
 	return nil
+}
+
+func TestNotificationTitleNamesMailbox(t *testing.T) {
+	if got := notificationTitle("user@example.com", 3, 2); got != "user@example.com: 3 новых, важных 2" {
+		t.Fatalf("title = %q", got)
+	}
+	if got := notificationTitle("", 1, 0); got != "Почта: 1 новых, важных 0" {
+		t.Fatalf("fallback title = %q", got)
+	}
+	long := notificationTitle("very.long.mailbox.name@some-company.example", 3, 2)
+	if !strings.Contains(long, "…") || strings.Contains(long, "some-company.example") {
+		t.Fatalf("long title was not shortened: %q", long)
+	}
 }
 
 func localClassifier(messages []domain.Message) []domain.Item {
@@ -691,7 +708,8 @@ func TestRunMergesPreviousDigestItems(t *testing.T) {
 	result, err := service.Run(context.Background(), RunOptions{
 		Paths: paths, Since: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
 		Limit: 10, DailyLimit: 120, ModelLabel: "test-model",
-		DigestURL: "http://127.0.0.1:47821/",
+		DigestURL:    "http://127.0.0.1:47821/open/acc-test",
+		AccountEmail: "user@example.com",
 	})
 	if err != nil {
 		t.Fatalf("run: %v", err)
@@ -703,8 +721,14 @@ func TestRunMergesPreviousDigestItems(t *testing.T) {
 	if len(saved.Items) != 2 {
 		t.Fatalf("saved items=%d", len(saved.Items))
 	}
-	if len(notifier.titles) == 0 || !strings.Contains(notifier.titles[0], "1 новых") {
-		t.Fatalf("notification=%v, want only the fresh message", notifier.titles)
+	if len(notifier.titles) == 0 || !strings.Contains(notifier.titles[0], "user@example.com") {
+		t.Fatalf("notification=%v, want the mailbox in the title", notifier.titles)
+	}
+	if len(notifier.messages) == 0 || notifier.messages[0] != "Открыть дайджест" {
+		t.Fatalf("message=%v, want a readable action", notifier.messages)
+	}
+	if len(notifier.urls) == 0 || notifier.urls[0] != "http://127.0.0.1:47821/open/acc-test" {
+		t.Fatalf("url=%v, want the account link", notifier.urls)
 	}
 }
 

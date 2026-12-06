@@ -43,15 +43,11 @@ final class AndroidNotifier implements Notifier {
             }
             PendingIntent content = PendingIntent.getActivity(context, id, open,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-            String text = body;
-            if (text != null && text.startsWith("Открыть http")) {
-                text = "Нажмите, чтобы открыть дайджест.";
-            }
             Notification notification = new Notification.Builder(context, MailLensService.CHANNEL_MAIL)
                     .setSmallIcon(R.drawable.ic_notification)
                     .setContentTitle(title)
-                    .setContentText(text)
-                    .setStyle(new Notification.BigTextStyle().bigText(text))
+                    .setContentText(body)
+                    .setStyle(new Notification.BigTextStyle().bigText(body))
                     .setAutoCancel(true)
                     .setContentIntent(content)
                     .setCategory(Notification.CATEGORY_EMAIL)

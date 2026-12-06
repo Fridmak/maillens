@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -832,6 +833,9 @@ func (a *App) SetActiveAccount(id string) error {
 	if _, ok := cfg.AccountByID(id); !ok {
 		return fmt.Errorf("app: account %q is not configured", id)
 	}
+	if cfg.ActiveAccount == id {
+		return nil
+	}
 	cfg.ActiveAccount = id
 	if err := config.Save(a.cfgPath, cfg); err != nil {
 		return fmt.Errorf("app: save active account: %w", err)
@@ -849,6 +853,18 @@ func (a *App) DigestURL() string {
 	a.cfgMu.RLock()
 	defer a.cfgMu.RUnlock()
 	return a.digestURL
+}
+
+// digestURLFor returns the digest link that activates one mailbox.
+//
+// The /open/<id> route switches the active mailbox and redirects to the clean
+// digest page, so a notification always opens its own mailbox.
+func (a *App) digestURLFor(accountID string) string {
+	base := a.DigestURL()
+	if strings.TrimSpace(accountID) == "" {
+		return base
+	}
+	return strings.TrimRight(base, "/") + "/open/" + url.PathEscape(accountID)
 }
 
 // SetPort points notification links at the port the server actually uses.
@@ -1055,21 +1071,29 @@ func (a *App) RunActive() bool {
 // Digest returns the current digest of the active account, limited by the
 // configured cutoff.
 func (a *App) Digest() (domain.Digest, error) {
+	current, _, err := a.DigestWithAccount()
+	return current, err
+}
+
+// DigestWithAccount returns the digest together with the mailbox it was read
+// from. Both come from one activeRuntime call, so the page label cannot
+// disagree with the cards after a concurrent switch.
+func (a *App) DigestWithAccount() (domain.Digest, string, error) {
 	active := a.activeRuntime()
 	if active == nil {
-		return domain.Digest{}, nil
+		return domain.Digest{}, "", nil
 	}
 	current, err := digest.LoadDigest(active.paths.DigestJSON)
 	if errors.Is(err, os.ErrNotExist) {
-		return domain.Digest{}, nil
+		return domain.Digest{}, active.id, nil
 	}
 	if err != nil {
-		return domain.Digest{}, err
+		return domain.Digest{}, active.id, err
 	}
 	cutoff := strings.TrimSpace(a.configSnapshot().CutoffDate)
 	window, err := a.Window()
 	if err != nil {
-		return domain.Digest{}, err
+		return domain.Digest{}, active.id, err
 	}
 	items := digest.FilterByWindow(current.Items, window)
 	if cutoff != "" {
@@ -1082,7 +1106,7 @@ func (a *App) Digest() (domain.Digest, error) {
 	current.Items = items
 	current.Total = len(items)
 	current.Cutoff = cutoff
-	return current, nil
+	return current, active.id, nil
 }
 
 // clearCutoffNote removes the cutoff sentences added by cutoffNote while
@@ -1239,22 +1263,25 @@ func (a *App) runRuntime(ctx context.Context, runtime *accountRuntime, cfg confi
 	service := digest.New(deps)
 
 	private := false
+	email := ""
 	if account, ok := cfg.AccountByID(runtime.id); ok {
 		private = account.PrivateMode
+		email = account.Email
 	}
 	result, err := service.Run(ctx, digest.RunOptions{
-		Paths:       runtime.paths,
-		Window:      window,
-		Limit:       cfg.EffectiveMaxEmails(),
-		Cutoff:      window.DisplayCutoff(),
-		DailyLimit:  cfg.DailyEmailLimit,
-		BodyChars:   cfg.BodyChars,
-		DryRun:      dryRun,
-		ModelLabel:  cfg.LLM.Model,
-		DigestURL:   a.DigestURL(),
-		LimitTokens: true,
-		TokenBudget: a.remainingTokens(cfg),
-		Private:     private,
+		Paths:        runtime.paths,
+		Window:       window,
+		Limit:        cfg.EffectiveMaxEmails(),
+		Cutoff:       window.DisplayCutoff(),
+		DailyLimit:   cfg.DailyEmailLimit,
+		BodyChars:    cfg.BodyChars,
+		DryRun:       dryRun,
+		ModelLabel:   cfg.LLM.Model,
+		DigestURL:    a.digestURLFor(runtime.id),
+		LimitTokens:  true,
+		TokenBudget:  a.remainingTokens(cfg),
+		Private:      private,
+		AccountEmail: email,
 	})
 	if err != nil {
 		_ = runtime.runState.Failure(err)
@@ -1376,7 +1403,11 @@ func (a *App) RunAsync(force bool) error {
 			!errors.Is(err, httpapi.ErrBusy) &&
 			!errors.Is(err, context.Canceled) {
 			a.Log(fmt.Sprintf("background run: %v", err))
-			_ = a.notifier.Notify("MailLens: ошибка сбора", truncateRunes(err.Error(), 160), a.DigestURL())
+			title := "MailLens: ошибка сбора"
+			if account, ok := cfg.AccountByID(active.id); ok {
+				title = failureTitle(account.Email)
+			}
+			_ = a.notifier.Notify(title, truncateRunes(err.Error(), 160), a.digestURLFor(active.id))
 		}
 
 		a.runMu.Lock()
@@ -1398,6 +1429,15 @@ func truncateRunes(value string, limit int) string {
 		return value
 	}
 	return string(runes[:limit])
+}
+
+// failureTitle labels a collection error with the mailbox it belongs to.
+func failureTitle(email string) string {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return "MailLens: ошибка сбора"
+	}
+	return "Ошибка сбора: " + email
 }
 
 // Due reports whether any account needs a periodic run now.
@@ -1520,9 +1560,9 @@ func (a *App) Run() error {
 			!errors.Is(err, httpapi.ErrBusy) && !errors.Is(err, context.Canceled) {
 			a.Log(fmt.Sprintf("background run %s: %v", account.Email, err))
 			_ = a.notifier.Notify(
-				"MailLens: ошибка сбора",
-				account.Email+": "+truncateRunes(err.Error(), 140),
-				a.DigestURL(),
+				failureTitle(account.Email),
+				truncateRunes(err.Error(), 140),
+				a.digestURLFor(account.ID),
 			)
 		}
 	}
@@ -1584,33 +1624,33 @@ func (a *App) Log(line string) {
 // NewServer builds the HTTP server bound to this application.
 func (a *App) NewServer() *httpapi.Server {
 	return httpapi.New(httpapi.Deps{
-		Version:          a.version,
-		DigestURL:        a.digestURL,
-		LoadConfig:       func() (config.Config, error) { return a.configSnapshot(), nil },
-		SaveConfig:       a.SaveConfig,
-		SaveSetup:        a.SaveSetup,
-		SecretStatus:     a.SecretStatus,
-		SecretStatusFor:  a.SecretStatusFor,
-		AddAccount:       a.AddAccount,
-		UpdateAccount:    a.UpdateAccount,
-		RemoveAccount:    a.RemoveAccount,
-		SetActiveAccount: a.SetActiveAccount,
-		MaskedAPIKey:     a.MaskedAPIKey,
-		Models:           a.Models,
-		Instructions:     a.Instructions,
-		SaveInstructions: a.SaveInstructions,
-		Contract:         prompt.Contract,
-		Digest:           a.Digest,
-		MarkRead:         a.MarkRead,
-		MarkManyRead:     a.MarkManyRead,
-		RunAsync:         a.RunAsync,
-		RunActive:        a.RunActive,
-		Selfcheck:        a.Selfcheck,
-		Favicon:          web.FaviconSVG,
-		CSS:              func() string { return web.CSS() },
-		Now:              a.now,
-		Location:         a.Location,
-		Logger:           a.Log,
+		Version:           a.version,
+		LoadConfig:        func() (config.Config, error) { return a.configSnapshot(), nil },
+		SaveConfig:        a.SaveConfig,
+		SaveSetup:         a.SaveSetup,
+		SecretStatus:      a.SecretStatus,
+		SecretStatusFor:   a.SecretStatusFor,
+		AddAccount:        a.AddAccount,
+		UpdateAccount:     a.UpdateAccount,
+		RemoveAccount:     a.RemoveAccount,
+		SetActiveAccount:  a.SetActiveAccount,
+		MaskedAPIKey:      a.MaskedAPIKey,
+		Models:            a.Models,
+		Instructions:      a.Instructions,
+		SaveInstructions:  a.SaveInstructions,
+		Contract:          prompt.Contract,
+		Digest:            a.Digest,
+		DigestWithAccount: a.DigestWithAccount,
+		MarkRead:          a.MarkRead,
+		MarkManyRead:      a.MarkManyRead,
+		RunAsync:          a.RunAsync,
+		RunActive:         a.RunActive,
+		Selfcheck:         a.Selfcheck,
+		Favicon:           web.FaviconSVG,
+		CSS:               func() string { return web.CSS() },
+		Now:               a.now,
+		Location:          a.Location,
+		Logger:            a.Log,
 	})
 }
 

@@ -43,6 +43,15 @@ fi
 echo "== go vet =="
 go vet ./...
 
+echo "== js syntax =="
+if command -v node >/dev/null 2>&1; then
+  node --check internal/web/assets/run.js
+  node --check internal/web/assets/digest.js
+  node --check internal/web/assets/sw.js
+else
+  echo "WARNING: node is not installed, skipping the JS syntax check" >&2
+fi
+
 echo "== go mod tidy =="
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT

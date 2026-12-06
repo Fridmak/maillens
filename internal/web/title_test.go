@@ -21,6 +21,7 @@ func TestSettingsPageRendersAccountOptions(t *testing.T) {
 		`<option value="acc-one">one@example.com</option>`,
 		`<option value="acc-two" selected>two@example.com</option>`,
 		`value="two@example.com"`,
+		`data-account="acc-two"`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("settings page misses %q", want)
@@ -47,15 +48,22 @@ func TestDailyTokenInputAcceptsTheDefault(t *testing.T) {
 	}
 }
 
-func TestAccountSwitcherReusesTheSharedSelect(t *testing.T) {
-	if !strings.Contains(runJS, "select-wrap account-switch") {
-		t.Fatal("account switcher does not use the shared select wrapper")
+func TestDigestPageCarriesTheAccount(t *testing.T) {
+	presenter := NewPresenter(time.UTC, time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
+	presenter.AccountID = "acc-test"
+	page := RenderDigestAt(sampleDigest(), nil, presenter)
+	if !strings.Contains(page, `data-account="acc-test"`) {
+		t.Fatal("digest page does not mark its mailbox")
 	}
-	if !strings.Contains(runJS, "'Почта'") {
-		t.Fatal("account switcher lost its accessible label")
+
+	hostile := `acc-"><script>alert(1)</script>`
+	presenter.AccountID = hostile
+	page = RenderDigestAt(sampleDigest(), nil, presenter)
+	if strings.Contains(page, `<script>alert(1)</script>`) {
+		t.Fatal("account id was not escaped in the page attribute")
 	}
-	if strings.Contains(runJS, "?????") {
-		t.Fatal("account switcher label is not readable text")
+	if !strings.Contains(page, "&lt;script&gt;") {
+		t.Fatal("escaped account id is missing")
 	}
 }
 

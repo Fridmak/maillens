@@ -50,6 +50,7 @@ type depsFixture struct {
 	markManyRevision int
 	accountErr       error
 	accountCalls     int
+	selectedAccount  string
 }
 
 func newServer(t *testing.T) (*Server, *depsFixture) {
@@ -67,8 +68,7 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 		markResult: digest.MarkResult{Left: 0},
 	}
 	deps := Deps{
-		Version:   "test",
-		DigestURL: "http://127.0.0.1:47821/",
+		Version: "test",
 		LoadConfig: func() (config.Config, error) {
 			if fixture.loadConfigErr != nil {
 				return config.Config{}, fixture.loadConfigErr
@@ -115,6 +115,9 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 		Digest: func() (domain.Digest, error) {
 			return fixture.digestValue, fixture.digestErr
 		},
+		DigestWithAccount: func() (domain.Digest, string, error) {
+			return fixture.digestValue, fixture.selectedAccount, fixture.digestErr
+		},
 		AddAccount: func(email, host, password string, privateMode bool) (config.Account, error) {
 			fixture.accountCalls++
 			return config.Account{ID: "acc-test"}, fixture.accountErr
@@ -129,6 +132,9 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 		},
 		SetActiveAccount: func(id string) error {
 			fixture.accountCalls++
+			if fixture.accountErr == nil {
+				fixture.selectedAccount = id
+			}
 			return fixture.accountErr
 		},
 		MarkRead: func(uid string) (digest.MarkResult, error) {
@@ -171,6 +177,41 @@ func do(t *testing.T, server *Server, method, path, body string, headers map[str
 	recorder := httptest.NewRecorder()
 	server.Handler().ServeHTTP(recorder, request)
 	return recorder
+}
+
+func TestOpenAccountActivatesNotificationMailbox(t *testing.T) {
+	server, fixture := newServer(t)
+	response := do(t, server, http.MethodGet, "/open/acc-test", "", nil)
+	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/" {
+		t.Fatalf("open account: status=%d location=%q", response.Code, response.Header().Get("Location"))
+	}
+	if fixture.accountCalls != 1 || fixture.selectedAccount != "acc-test" {
+		t.Fatalf("account calls=%d selected=%q", fixture.accountCalls, fixture.selectedAccount)
+	}
+	page := do(t, server, http.MethodGet, "/", "", nil)
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `data-account="acc-test"`) {
+		t.Fatalf("digest page does not carry the opened mailbox: %d", page.Code)
+	}
+
+	navigation := do(t, server, http.MethodGet, "/open/acc-test", "",
+		map[string]string{"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none"})
+	if navigation.Code != http.StatusSeeOther {
+		t.Fatalf("top-level navigation: status=%d", navigation.Code)
+	}
+	crossSite := do(t, server, http.MethodGet, "/open/other", "",
+		map[string]string{"Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Site": "cross-site"})
+	if crossSite.Code != http.StatusForbidden {
+		t.Fatalf("cross-site image: status=%d", crossSite.Code)
+	}
+	if fixture.selectedAccount != "acc-test" {
+		t.Fatalf("cross-site request changed the account to %q", fixture.selectedAccount)
+	}
+
+	fixture.accountErr = errors.New("account problem")
+	stale := do(t, server, http.MethodGet, "/open/missing", "", nil)
+	if stale.Code != http.StatusSeeOther || stale.Header().Get("Location") != "/" {
+		t.Fatalf("stale account: status=%d location=%q", stale.Code, stale.Header().Get("Location"))
+	}
 }
 
 func TestIndexAndDigest(t *testing.T) {
@@ -1025,6 +1066,18 @@ func TestSettingsSwitchUsesTheSelectedAccount(t *testing.T) {
 	}
 	if empty := do(t, server, http.MethodPost, "/settings", "", form); empty.Code != http.StatusBadRequest {
 		t.Fatalf("empty switch: status=%d", empty.Code)
+	}
+}
+
+func TestAccountSelectRejectsPlainText(t *testing.T) {
+	server, fixture := newServer(t)
+	response := do(t, server, http.MethodPost, "/api/account/select", `{"id":"acc-test"}`,
+		map[string]string{"Content-Type": "text/plain"})
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d, want 400", response.Code)
+	}
+	if fixture.accountCalls != 0 {
+		t.Fatalf("plain-text request reached the callback")
 	}
 }
 

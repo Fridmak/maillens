@@ -379,6 +379,28 @@ func TestMarkReadThroughApp(t *testing.T) {
 	}
 }
 
+func TestDigestURLForAccount(t *testing.T) {
+	application := &App{digestURL: "http://127.0.0.1:47821/"}
+	if got := application.digestURLFor("acc-test"); got != "http://127.0.0.1:47821/open/acc-test" {
+		t.Fatalf("account url = %q", got)
+	}
+	if got := application.digestURLFor(""); got != "http://127.0.0.1:47821/" {
+		t.Fatalf("base url = %q", got)
+	}
+	if got := application.digestURLFor("a/b"); got != "http://127.0.0.1:47821/open/a%2Fb" {
+		t.Fatalf("escaped account url = %q", got)
+	}
+}
+
+func TestFailureTitleNamesMailbox(t *testing.T) {
+	if got := failureTitle("user@example.com"); got != "Ошибка сбора: user@example.com" {
+		t.Fatalf("title = %q", got)
+	}
+	if got := failureTitle(""); got != "MailLens: ошибка сбора" {
+		t.Fatalf("fallback = %q", got)
+	}
+}
+
 func TestSelfcheck(t *testing.T) {
 	f := newFixture(t)
 	startup := filepath.Join(f.dir, "Startup")

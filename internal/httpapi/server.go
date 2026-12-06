@@ -45,7 +45,6 @@ type Check struct {
 // transport layer stays free of IMAP, LLM and file layout details.
 type Deps struct {
 	Version          string
-	DigestURL        string
 	LoadConfig       func() (config.Config, error)
 	SaveConfig       func(config.Config) error
 	SaveSetup        func(config.Config, string, string) error
@@ -61,16 +60,19 @@ type Deps struct {
 	SaveInstructions func(text string) error
 	Contract         string
 	Digest           func() (domain.Digest, error)
-	MarkRead         func(uid string) (digest.MarkResult, error)
-	MarkManyRead     func(uids []string, revision int) (digest.MarkResult, error)
-	RunAsync         func(force bool) error
-	RunActive        func() bool
-	Selfcheck        func(ctx context.Context, includeLLM bool) []Check
-	Favicon          func() []byte
-	CSS              func() string
-	Now              func() time.Time
-	Location         func() *time.Location
-	Logger           func(line string)
+	// DigestWithAccount returns the digest together with the mailbox it was
+	// built for, so the page label and the cards cannot drift apart.
+	DigestWithAccount func() (domain.Digest, string, error)
+	MarkRead          func(uid string) (digest.MarkResult, error)
+	MarkManyRead      func(uids []string, revision int) (digest.MarkResult, error)
+	RunAsync          func(force bool) error
+	RunActive         func() bool
+	Selfcheck         func(ctx context.Context, includeLLM bool) []Check
+	Favicon           func() []byte
+	CSS               func() string
+	Now               func() time.Time
+	Location          func() *time.Location
+	Logger            func(line string)
 }
 
 // Server is the local HTTP server.
@@ -165,6 +167,7 @@ func (s *Server) SetToken(token string) {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.handleIndex)
+	mux.HandleFunc("GET /open/{id}", s.handleOpenAccount)
 	mux.HandleFunc("GET /settings", s.handleSettings)
 	mux.HandleFunc("POST /settings", s.handleSettingsSwitch)
 	mux.HandleFunc("GET /check", s.handleCheck)
@@ -253,14 +256,53 @@ func (s *Server) withLocalGuard(next http.Handler) http.Handler {
 	})
 }
 
+// handleIndex renders the digest of the active mailbox.
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	d, err := s.deps.Digest()
-	if err != nil {
-		http.Error(w, "digest is not available", http.StatusInternalServerError)
+	accountID := ""
+	var d domain.Digest
+	if s.deps.DigestWithAccount != nil {
+		value, id, err := s.deps.DigestWithAccount()
+		if err != nil {
+			http.Error(w, "digest is not available", http.StatusInternalServerError)
+			return
+		}
+		d, accountID = value, id
+	} else {
+		value, err := s.deps.Digest()
+		if err != nil {
+			http.Error(w, "digest is not available", http.StatusInternalServerError)
+			return
+		}
+		d = value
+	}
+	presenter := web.NewPresenter(s.deps.Location(), s.deps.Now())
+	presenter.AccountID = accountID
+	writeHTML(w, renderDigest(d, presenter))
+}
+
+// handleOpenAccount activates a mailbox from a notification link and redirects
+// to the clean digest page.
+//
+// Only top-level navigations are accepted: a cross-site image or prefetch must
+// not rewrite the stored active account. Clients that omit Fetch Metadata
+// (older WebViews, curl) stay supported.
+func (s *Server) handleOpenAccount(w http.ResponseWriter, r *http.Request) {
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "none" && site != "same-origin" {
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	page := renderDigest(d, web.NewPresenter(s.deps.Location(), s.deps.Now()))
-	writeHTML(w, page)
+	if mode := r.Header.Get("Sec-Fetch-Mode"); mode != "" && mode != "navigate" {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id != "" && s.deps.SetActiveAccount != nil {
+		if err := s.deps.SetActiveAccount(id); err != nil && s.deps.Logger != nil {
+			s.deps.Logger("open account: " + err.Error())
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
@@ -555,11 +597,11 @@ func (s *Server) handleAccountSelect(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "accounts are not configured"}, http.StatusNotImplemented)
 		return
 	}
-	var payload struct {
+	payload, err := decodeJSON[struct {
 		ID string `json:"id"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&payload); err != nil {
-		writeJSON(w, map[string]string{"status": "bad request"}, http.StatusBadRequest)
+	}](w, r)
+	if err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if err := s.deps.SetActiveAccount(strings.TrimSpace(payload.ID)); err != nil {
@@ -579,14 +621,14 @@ func (s *Server) handleAccountAdd(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "accounts are not configured"}, http.StatusNotImplemented)
 		return
 	}
-	var payload struct {
+	payload, err := decodeJSON[struct {
 		Email       string `json:"email"`
 		IMAPHost    string `json:"imap_host"`
 		Password    string `json:"password"`
 		PrivateMode bool   `json:"private_mode"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&payload); err != nil {
-		writeJSON(w, map[string]string{"status": "bad request"}, http.StatusBadRequest)
+	}](w, r)
+	if err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	account, err := s.deps.AddAccount(payload.Email, payload.IMAPHost, payload.Password, payload.PrivateMode)
@@ -607,11 +649,11 @@ func (s *Server) handleAccountRemove(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "accounts are not configured"}, http.StatusNotImplemented)
 		return
 	}
-	var payload struct {
+	payload, err := decodeJSON[struct {
 		ID string `json:"id"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&payload); err != nil {
-		writeJSON(w, map[string]string{"status": "bad request"}, http.StatusBadRequest)
+	}](w, r)
+	if err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if err := s.deps.RemoveAccount(strings.TrimSpace(payload.ID)); err != nil {

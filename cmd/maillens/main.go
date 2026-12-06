@@ -60,8 +60,8 @@ func run() error {
 			launchUI(flag.Args())
 			return nil
 		}
-		// The server is gone: fall through and start it. The startup block
-		// below focuses an existing window or opens one.
+		// The server is gone: fall through and start it. The notification
+		// target still selects its mailbox before the window opens.
 	}
 	if *background {
 		detachConsole()
@@ -83,7 +83,7 @@ func run() error {
 			return lockErr
 		}
 		if !acquired {
-			return handleExistingInstance(*port)
+			return handleExistingInstance(*port, target)
 		}
 		defer lock.Release()
 	}
@@ -154,7 +154,7 @@ func run() error {
 		application.Log(err.Error())
 		base := resolveBaseURL(*port)
 		if waitForServer(base, 5*time.Second) {
-			focusMailLens([]string{"maillens://open?url=" + url.QueryEscape(base)})
+			focusMailLens([]string{"maillens://open?url=" + url.QueryEscape(linkWithAccount(base, target))})
 			return nil
 		}
 		return err
@@ -178,9 +178,15 @@ func run() error {
 	}
 	defer func() { _ = uistate.Remove(statePath) }()
 
-	if !*noBrowser && application.Config().OpenBrowser {
+	if account := accountFromLink(target); account != "" {
+		if err := application.SetActiveAccount(account); err != nil {
+			application.Log("open account: " + err.Error())
+		}
+	}
+	if !*noBrowser && (target != "" || application.Config().OpenBrowser) {
 		// A restarted server must focus the window left from the previous
-		// process instead of opening a second one.
+		// process instead of opening a second one. A notification opens the
+		// UI even when the ordinary startup page is disabled.
 		if !focusExistingWindow() {
 			openBrowser(url)
 		}
@@ -217,14 +223,14 @@ func run() error {
 	return listener.Close()
 }
 
-// serverRunning reports whether a MailLens server already owns the local port.
 // serverRunning reports whether a MailLens server already owns base.
 //
 // The body is checked, not just the status: another local service on the same
-// port must not make the launcher focus a random browser window.
+// port must not make the launcher focus a random browser window. A digest link
+// may carry ?account=..., so the health path is built from the origin only.
 func serverRunning(base string) bool {
 	client := http.Client{Timeout: 1500 * time.Millisecond}
-	response, err := client.Get(strings.TrimRight(base, "/") + "/health")
+	response, err := client.Get(healthURL(base))
 	if err != nil {
 		return false
 	}
@@ -239,6 +245,18 @@ func serverRunning(base string) bool {
 		return false
 	}
 	return health.App == "MailLens"
+}
+
+// healthURL points at /health on the same origin, dropping a digest query.
+func healthURL(base string) string {
+	parsed, err := url.Parse(base)
+	if err != nil {
+		return strings.TrimRight(base, "/") + "/health"
+	}
+	parsed.Path = "/health"
+	parsed.RawQuery = ""
+	parsed.Fragment = ""
+	return parsed.String()
 }
 
 // waitForServer polls base until a MailLens server answers or timeout expires.
@@ -290,12 +308,15 @@ func launchUI(args []string) {
 }
 
 // handleExistingInstance focuses the server that already holds the lock.
-func handleExistingInstance(port int) error {
+//
+// A notification target keeps its mailbox; the link is rebuilt on the address
+// the running server actually published, so a restarted port does not lose it.
+func handleExistingInstance(port int, target string) error {
 	base := resolveBaseURL(port)
 	if !waitForServer(base, 10*time.Second) {
 		return fmt.Errorf("maillens: another instance is running but did not answer on %s", base)
 	}
-	focusMailLens([]string{"maillens://open?url=" + url.QueryEscape(base)})
+	focusMailLens([]string{"maillens://open?url=" + url.QueryEscape(linkWithAccount(base, target))})
 	return nil
 }
 

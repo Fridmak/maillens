@@ -551,3 +551,32 @@
     nav.parentNode.insertBefore(wrap, nav);
   }).catch(function () {});
 })();
+
+// A notification activates its mailbox in the server before this window is
+// focused. The digest page reloads when the server reports a different active
+// account; the settings page opens the digest of that account. The timer is a
+// fallback for the case when the window already had focus and gets no focus
+// event.
+(function () {
+  var renderedAccount = document.body ? (document.body.getAttribute('data-account') || '') : '';
+  if (!renderedAccount) return;
+  function syncAccount() {
+    fetch('/api/accounts', { cache: 'no-store' }).then(function (response) {
+      return response.ok ? response.json() : null;
+    }).then(function (next) {
+      if (!next || !next.active || next.active === renderedAccount) return;
+      if (location.pathname === '/') {
+        window.location.reload();
+        return;
+      }
+      window.location.href = '/';
+    }).catch(function () {});
+  }
+  window.addEventListener('focus', syncAccount);
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') syncAccount();
+  });
+  setInterval(function () {
+    if (document.visibilityState === 'visible') syncAccount();
+  }, 5000);
+})();

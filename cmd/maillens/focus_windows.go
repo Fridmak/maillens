@@ -55,6 +55,7 @@ func focusMailLens(args []string) {
 			target = raw
 		}
 	}
+	activateAccount(target)
 	if focusExistingWindow() {
 		return
 	}

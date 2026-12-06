@@ -145,11 +145,17 @@ public final class MainActivity extends Activity {
         if (intent == null || intent.getData() == null || !isLocalUri(intent.getData())) {
             return;
         }
-        pendingUrl = intent.getData().toString();
+        String target = intent.getData().toString();
+        // A notification may outlive a service restart on a new loopback port.
+        // Ignore it instead of loading a dead address into a live WebView.
+        if (webView != null && appOrigin != null && !sameOrigin(target, appOrigin)) {
+            return;
+        }
+        pendingUrl = target;
         if (webView != null && appToken != null) {
-            String target = pendingUrl;
+            String next = pendingUrl;
             pendingUrl = null;
-            webView.loadUrl(target, Collections.singletonMap(TOKEN_HEADER, appToken));
+            webView.loadUrl(next, Collections.singletonMap(TOKEN_HEADER, appToken));
         }
     }
 
