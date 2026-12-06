@@ -60,20 +60,6 @@ func focusMailLens(args []string) {
 	openBrowser(target)
 }
 
-// isLoopbackURL accepts only the local digest URL passed by the toast.
-func isLoopbackURL(raw string) bool {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return false
-	}
-	switch strings.ToLower(parsed.Hostname()) {
-	case "127.0.0.1", "localhost", "::1":
-		return true
-	default:
-		return false
-	}
-}
-
 // legacyTitleSuffix matches windows opened by versions before the marker was
 // unified. A browser tab always appends its own suffix, so an exact legacy
 // suffix still identifies our app window.

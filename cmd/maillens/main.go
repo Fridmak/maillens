@@ -376,3 +376,17 @@ func installAutostart(application *app.App) error {
 	}
 	return platform.EnsureShortcutTarget(commandProcessor, `/c "`+launcher+`"`, installDir, startupDir)
 }
+
+// isLoopbackURL accepts only the local digest URL passed by the toast.
+func isLoopbackURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return false
+	}
+	switch strings.ToLower(parsed.Hostname()) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
