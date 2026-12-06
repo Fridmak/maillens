@@ -173,8 +173,17 @@ func (a *App) RunOnce(ctx context.Context, dryRun, force bool) (digest.Result, e
 	return a.runRuntime(ctx, active, a.configSnapshot(), dryRun, force)
 }
 
-// runRuntime performs one digest run for a single account.
+// runRuntime performs one digest run for a single account with its own model.
 func (a *App) runRuntime(ctx context.Context, runtime *accountRuntime, cfg config.Config, dryRun, force bool) (digest.Result, error) {
+	return a.runRuntimeWithModel(ctx, runtime, cfg, dryRun, force, nil)
+}
+
+// runRuntimeWithModel performs one digest run for a single account.
+//
+// A non-nil sharedModel is reused across accounts in one scheduler pass. Its
+// client keeps the provider pacing and the free-provider guard shared, so the
+// 45-second pause and a 429 cooldown do not reset for every mailbox.
+func (a *App) runRuntimeWithModel(ctx context.Context, runtime *accountRuntime, cfg config.Config, dryRun, force bool, sharedModel digest.Model) (digest.Result, error) {
 	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
 	if !force && interval > 0 && !schedule.Due(runtime.runState.Snapshot(), interval, a.now()) {
 		return digest.Result{}, ErrTooSoon
@@ -223,7 +232,9 @@ func (a *App) runRuntime(ctx context.Context, runtime *accountRuntime, cfg confi
 	}
 
 	deps := a.baseDeps
-	if a.customModel != nil {
+	if sharedModel != nil {
+		deps.Model = sharedModel
+	} else if a.customModel != nil {
 		deps.Model = a.customModel
 	} else {
 		deps.Model = a.modelForProvider(provider)
@@ -491,6 +502,7 @@ func (a *App) Run() error {
 	}()
 
 	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
+	sharedModel := a.modelFor(cfg)
 	for _, account := range cfg.Accounts {
 		if !account.Enabled {
 			continue
@@ -503,7 +515,7 @@ func (a *App) Run() error {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(a.runCtx, 30*time.Minute)
-		_, err := a.runRuntime(ctx, runtime, cfg, false, false)
+		_, err := a.runRuntimeWithModel(ctx, runtime, cfg, false, false, sharedModel)
 		cancel()
 		if err != nil && !errors.Is(err, ErrTooSoon) &&
 			!errors.Is(err, httpapi.ErrBusy) && !errors.Is(err, context.Canceled) {

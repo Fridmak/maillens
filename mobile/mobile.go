@@ -239,16 +239,20 @@ func StartVersioned(dataDir, timeZone string, offsetMinutes int, notifier Notifi
 		}
 	}()
 
-	// Run once when the account is already configured. An incomplete setup
-	// stays quiet until the user fills the settings page and taps refresh.
+	// Run once when at least one mailbox is already configured. An incomplete
+	// active setup must not block another ready mailbox; the all-account pass
+	// handles every due account.
 	if instance.configured() && application.Config().MinIntervalMinutes > 0 {
-		_ = application.RunAsync(false)
+		go func() { _ = application.Run() }()
 	}
 	go instance.schedule()
 	return instance, nil
 }
 
-// configured reports whether a digest run can start with the current config.
+// configured reports whether at least one enabled mailbox can run.
+//
+// The active profile may be incomplete while another mailbox is ready, so the
+// background loop must not be disabled by the selected account alone.
 func (a *App) configured() bool {
 	if a.application == nil {
 		return false
@@ -257,8 +261,7 @@ func (a *App) configured() bool {
 	if cfg.Validate() != nil {
 		return false
 	}
-	passwordSet, _ := a.application.SecretStatus()
-	return passwordSet
+	return a.application.AnyAccountReady()
 }
 
 // schedule starts a digest run when the configured interval has elapsed.
@@ -308,9 +311,13 @@ func (s scheduledApp) WakeCh() <-chan struct{} {
 	return s.app.application.WakeCh()
 }
 
-// Run starts one background run.
+// Run checks every enabled mailbox that is due.
+//
+// It uses the same all-account pass as the desktop scheduler. The previous
+// RunAsync call only ran the selected mailbox, while Due and NextRunDelay
+// already considered every enabled account.
 func (s scheduledApp) Run() error {
-	if err := s.app.application.RunAsync(false); err != nil && !errors.Is(err, httpapi.ErrBusy) {
+	if err := s.app.application.Run(); err != nil && !errors.Is(err, httpapi.ErrBusy) {
 		s.app.application.Log("mobile periodic run: " + err.Error())
 		return err
 	}

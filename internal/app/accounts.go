@@ -201,6 +201,26 @@ func (a *App) mailboxPassword(account config.Account) (string, error) {
 	return secrets.PasswordFor(account)
 }
 
+// AnyAccountReady reports whether at least one enabled mailbox has a password.
+//
+// The mobile scheduler uses it instead of looking only at the active mailbox:
+// an incomplete active profile must not stop another enabled mailbox from
+// running in the background. A decrypt error on one account does not hide a
+// healthy account.
+func (a *App) AnyAccountReady() bool {
+	cfg := a.configSnapshot().Normalized()
+	for _, account := range cfg.Accounts {
+		if !account.Enabled {
+			continue
+		}
+		password, err := a.mailboxPassword(account)
+		if err == nil && strings.TrimSpace(password) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // checkIMAP adds one IMAP row for an account.
 //
 // The dialer is built for the account itself, so a mailbox switched in the
