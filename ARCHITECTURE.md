@@ -8,7 +8,7 @@
 - Один пакет — одна ответственность. Зависимости идут только вниз: `cmd` → `app`/`httpapi` → сервисы → `domain`.
 - Пакеты не знают о `main`, не читают глобальные переменные и не пишут в `stdout` без необходимости.
 - Все внешние эффекты (IMAP, LLM, файлы, уведомления, часы) скрыты за интерфейсами и подменяются в тестах.
-- Секретов в коде нет. Пароль Gmail читается из файла или переменной окружения, ключи модели — из локальной SQLite `secrets.db`, затем из env, затем из старого файла. `config.json`, `maillens.db`, `secrets.db`, `llm-quota.json`, `state.json`, `output/`, логи и `.exe` в `.gitignore`.
+- Секретов в коде нет. Пароли почт и ключи модели шифруются и лежат в локальной SQLite `secrets.db`; env и старые файлы остаются fallback-источниками и читаются при миграции. `config.json`, `maillens.db`, `secrets.db`, `secrets.key`, `llm-quota.json`, `state.json`, `output/`, логи и `.exe` в `.gitignore`.
 - Источник истины — SQLite (`maillens.db`): обработанные письма, UIDVALIDITY, история. `state.json` читается только при миграции, `digest.json`/`digest.html` — производные артефакты для страницы.
 - Ошибки оборачиваются с контекстом: `fmt.Errorf("imap: select inbox: %w", err)`.
 - Документация — по-английски, комментарии к экспортируемым сущностям обязательны.
@@ -30,7 +30,8 @@
 | `internal/state` | Чтение старого `state.json` для миграции |
 | `internal/psrun` | Запуск PowerShell через UTF-16 `-EncodedCommand` |
 | `internal/secrets` | Пароль Gmail; ключ модели: SQLite → env → legacy-файл |
-| `internal/keystore` | Локальная SQLite-база ключей модели `secrets.db` |
+| `internal/keystore` | Зашифрованные секреты в локальной SQLite `secrets.db` |
+| `internal/secretbox` | Платформенный ключ и шифрование одного значения (DPAPI, AES-GCM) |
 | `internal/llmprovider` | Профили поставщиков, пресеты, резолвер и валидация |
 | `internal/llmquota` | Локальный дневной счётчик запросов к бесплатному провайдеру |
 | `internal/prompt` | Инструкция из `prompt.txt`, неизменяемый контракт формата, сборка промпта |
@@ -83,12 +84,20 @@ func Presets() []Preset                       // free и custom
 func Resolve(active string, profiles []Profile) (Resolved, error) // единственная точка выбора и ограничений
 func Validate(profiles []Profile, active string) error            // fail fast до записи
 
+// secretbox
+type Box interface { Seal([]byte) ([]byte, error); Open([]byte) ([]byte, error) }
+func Open(dataDir string) (Box, error) // DPAPI / Linux key file / Android error
+func NewAESGCM(key []byte) (Box, error) // AES-256-GCM, 32-byte key
+
 // keystore
 type Store struct { ... }
-func Open(path string) (*Store, error) // WAL, одно соединение, 0600
-func (s *Store) Get(providerID string) (string, error) // ErrNotFound
+func Open(path string, box secretbox.Box) (*Store, error) // nil box → secretbox.Open(dir)
+func (s *Store) Get(providerID string) (string, error) // namespace llm, ErrNotFound/ErrDecrypt
 func (s *Store) Set(providerID, value string) error
 func (s *Store) Delete(providerID string) error
+func (s *Store) GetPassword(accountID string) (string, error) // namespace gmail
+func (s *Store) SetPassword(accountID, value string) error
+func (s *Store) DeletePassword(accountID string) error
 
 // llmquota
 type State struct { Date string; Requests int; Notified bool; BlockedUntil string }
@@ -261,16 +270,41 @@ summary.
 Пауза сбрасывается на новый день вместе со счётчиком. Признак `notified`
 хранится там же.
 
-Ключи лежат в `secrets.db` в таблице `llm_keys(provider_id, value, updated_at)`.
-`secrets.APIKeyFor` читает SQLite, затем env, затем legacy-файл; `secrets.APIKey`
-остаётся обёрткой для миграции. База не шифрует значения: права 0600 — единственная
-защита, DPAPI/Keystore — отдельный этап.
+Секреты лежат в `secrets.db` в таблице
+`secrets(namespace, id, value BLOB, updated_at)` с первичным ключом
+`(namespace, id)`. `namespace` — `llm` для ключей модели и `gmail` для паролей
+почт. `value` — результат `secretbox.Box.Seal`: один байт версии плюс
+платформенный шифротекст (DPAPI blob на Windows, nonce и AES-GCM на Linux,
+Keystore blob на Android). Значение шифруется до `INSERT`, поэтому ни основная
+база, ни WAL не видят plaintext.
 
-Миграция: если `llm.providers` пуст, а старые `base_url`, `model`, `max_tokens`,
+`secrets.APIKeyFor` читает SQLite, затем env, затем legacy-файл. Отсутствие
+строки — единственный повод для fallback; ошибка расшифровки или базы
+возвращается как есть. `secrets.PasswordForStore` устроен так же для пароля
+почты. Обёртки `Password`/`PasswordFor` и `APIKey` остаются для старых
+установок и тестов.
+
+Порядок открытия `app.Build`: конфиг → каталоги → `keystore.Open` (внутри
+`secretbox.Open`, если box не передан) → миграция legacy-секретов → открытие
+аккаунтов и планировщика. Поэтому ни один фоновый прогон не может прочитать
+старый файл после точки миграции.
+
+Миграция: старые `llm_keys` переносятся в `secrets` с шифрованием, таблица
+удаляется, WAL checkpoint и `VACUUM` убирают plaintext-страницы. Пароли из
+`password_file` и ключи из `api_key_file` читаются один раз, пишутся в
+`secrets`, ссылки очищаются, файлы внутри каталога данных удаляются. Внешний
+файл не удаляется, но приложение на него больше не смотрит. Отсутствующий или
+пустой legacy-файл не фатален: ссылка очищается, запись в keystore не
+создаётся, старт продолжается. Если у профиля задан `api_key_env`, файл не
+импортируется: keystore начал бы побеждать env; ссылка на файл просто
+очищается. Если значение не читается или не шифруется, миграция возвращает
+ошибку; при потере платформенного ключа приложение не пересоздаёт его молча.
+
+Если `llm.providers` пуст, а старые `base_url`, `model`, `max_tokens`,
 `api_key_env` или `api_key_file` заполнены, создаётся профиль `default` с именем
-«Основной»; ключ продолжает читаться из старого источника. Пустой старый раздел
-даёт бесплатный профиль. Файл не перезаписывается при загрузке: новый формат
-появляется при следующем явном сохранении.
+«Основной». Пустой старый раздел даёт бесплатный профиль. Файл не
+перезаписывается при загрузке без миграции: новый формат появляется при
+следующем явном сохранении.
 
 Новая почта при активном публичном профиле получает `private_mode = true`;
 локальный keyless-профиль (Ollama на loopback) публичным не считается.
@@ -279,11 +313,11 @@ summary.
 
 ## Настройки
 
-- `GET /api/settings` отдаёт `email`, `imap_host`, `days_back`, `cutoff_date`, `max_emails`, `body_chars`, `min_interval_minutes`, `daily_email_limit`, `llm`, `providers`, `active_provider`, `presets`, `quota` (включая `blocked` и `blocked_until`), `privacy_warning`, флаги `password_set`, `api_key_set`, `keyless` и `api_key_masked`. Полных значений секретов и путей к их файлам в ответе нет.
+- `GET /api/settings` отдаёт `email`, `imap_host`, `days_back`, `cutoff_date`, `max_emails`, `body_chars`, `min_interval_minutes`, `daily_email_limit`, `llm`, `providers`, `active_provider`, `presets`, `quota` (включая `blocked` и `blocked_until`), `privacy_warning`, флаги `password_set`, `api_key_set`, `keyless`, `api_key_masked` и `secret_problem` — понятное сообщение при ошибке расшифровки. Полных значений секретов и путей к их файлам в ответе нет.
 - `POST /api/settings` принимает частичный набор: `nil` сохраняет текущее значение, пустые `password` и `api_key` оставляют прежние. `llm` из legacy-формы обновляет активный профиль. Обработчик валидирует конфиг до `SaveSetup`, поэтому отклонённая форма не трогает ни конфиг, ни секреты.
 - `POST /api/provider/{add,update,remove,select,test}` управляют профилями: валидация до записи, пустой `api_key` сохраняет текущий, последний профиль удалить нельзя. `test` делает один запрос через выбранный профиль и возвращает модель, ответ и время.
 - `GET /api/update` спрашивает GitHub о последнем релизе через `Deps.UpdateCheck`: 200 отдаёт `current`, `latest`, `url` и `update`, 502 — ошибку сети или ответа. Ничего не скачивается и не устанавливается.
-- `SaveSetup` пишет `credentials/gmail-<id>.password` с правами 0600 и кладёт ключ модели в `secrets.db`; `config.json` хранит только путь к паролю.
+- `SaveSetup` шифрует пароль почты и ключ модели в `secrets.db`, очищает legacy-поля `password_file`/`api_key_file` в `config.json` и удаляет старый файл только внутри каталога данных.
 - `MaskedAPIKey` оставляет первые и последние символы, середину заменяет на `...`; короткие значения скрываются полностью. Страница и JSON получают только эту маску.
 - `GET /api/models` идёт через `Deps.Models`: 200 с `{"models":[...],"supported":true}`, 400 без ключа, 502 при ошибке провайдера с `{"detail":"..."}`. Провайдер без JSON-списка даёт 200 с `supported:false`. Ключ не попадает ни в ответ, ни в текст ошибки.
 - `GET /api/digest` отдаёт `domain.Digest` и транспортное поле `running` из `Deps.RunActive`. Поле не пишется в `output/digest.json`: файл остаётся доменным.
@@ -294,13 +328,14 @@ summary.
 
 ## Android
 
-`mobile.StartVersioned(dataDir, zone, offset, notifier, version)` создаёт `config.json` при первом запуске, поднимает приложение с неполным конфигом (`app.WithLenientConfig`), слушает `127.0.0.1:0` и отдаёт Java-стороне URL, токен и часовой пояс.
+`mobile.StartVersioned(dataDir, zone, offset, notifier, cipher, version)` создаёт `config.json` при первом запуске, поднимает приложение с неполным конфигом (`app.WithLenientConfig`), слушает `127.0.0.1:0` и отдаёт Java-стороне URL, токен и часовой пояс. `cipher` — Java-реализация `mobile.SecretCipher`; Go-адаптер `cipherBox` передаёт её в `app.WithSecretBox`. Без cipher на Android `app.Build` завершается ошибкой `external cipher required`, а не plaintext-режимом.
 
 - `gomobile bind` собирает `mobile/android/app/libs/maillens.aar` для `android/arm64`, Gradle кладёт его в WebView-приложение `com.fridmak.maillens`.
 - Первый запрос WebView несёт `X-Maillens-Token`; сервер ставит HttpOnly-cookie `maillens_session` и проверяет её на каждом маршруте сравнением constant-time.
 - `MainActivity` держит в WebView только origin приложения, остальные http(s)-ссылки открывает через системный обработчик (Gmail для `mail.google.com`), а `file:`, `intent:`, `javascript:` блокирует. `allowBackup=false`, cleartext разрешён только для `127.0.0.1`.
 - `StartAt` получает IANA-зону и запасное смещение из Java: Go на Android считает `time.Local` равным UTC. Пакет `mobile` встраивает `time/tzdata`, а `app.WithLocation` передаёт зону во все расчёты дат и в отображение.
-- `app.SaveSetup` пишет `credentials/gmail-<id>.password` с правами 0600, кладёт ключ модели в `secrets.db` и обновляет `config.json`; `SecretStatus` отдаёт только булевы флаги.
+- `AndroidSecretCipher` реализует `mobile.SecretCipher` через Android Keystore: AES-256-GCM, alias `maillens-secrets-v1`, без user-authentication, формат `version(1) || nonce(12) || ciphertext+tag`. Ключ не экспортируется; копия `secrets.db` на другом устройстве не расшифровывается.
+- `app.SaveSetup` шифрует пароль и ключ в `secrets.db` и обновляет `config.json`; `SecretStatus` отдаёт только булевы флаги, `SecretProblem` — текст ошибки расшифровки без значения.
 - `MailLensService` — foreground-служба с постоянным уведомлением: владеет единственным Go-приложением, переживает закрытие Activity и запускает фоновый сбор. Activity только привязывается к службе. Действие «Остановить» останавливает сервер и службу.
 - Планировщик общий с ПК (`internal/schedule`): интервал и durable-состояние одинаковы, различаются только источник пробуждения и питание. Wake lock берётся на время прогона, а не на всю жизнь службы.
 
@@ -321,8 +356,9 @@ summary.
 
 ## Секреты
 
-- `config.json`, `maillens.db`, `secrets.db`, `llm-quota.json`, `state.json`, `usage.json`, `usage.log`, `dashboard.log`, `output/`, `run.lock`, `*.exe`, `.env` — только локально.
-- Пароль приложения хранится в `credentials/gmail-<id>.password` (0600) или в `GMAIL_APP_PASSWORD`.
-- Ключи модели лежат в `secrets.db` (SQLite, WAL, 0600, таблица `llm_keys`). Значения не шифруются; это локальный файл, доступный процессам пользователя. Старые `llm.api_key_file` и `llm.api_key_env` поддерживаются как источники ниже по приоритету; старый файл при сохранении нового ключа не удаляется, но ссылка на него из профиля очищается.
-- `config.json` не содержит значений ключей и путей к новым ключам: только id, адрес, модель и лимиты.
+- `config.json`, `maillens.db`, `secrets.db`, `secrets.key`, `llm-quota.json`, `state.json`, `usage.json`, `usage.log`, `dashboard.log`, `output/`, `run.lock`, `*.exe`, `.env` — только локально.
+- Пароли почт и ключи модели лежат в `secrets.db` (SQLite, WAL, 0600, таблица `secrets`) и шифруются до записи. Ключ: DPAPI user scope на Windows, Android Keystore на Android, `secrets.key` (0600) на Linux. Копия одной базы без ключа не расшифровывается; на Linux полная копия каталога с `secrets.key` — расшифровывается, это принятое ограничение до libsecret/TPM.
+- При ошибке расшифровки или потере ключа приложение не стирает секрет и не подставляет plaintext: `SecretProblem`, настройки и `Selfcheck` показывают просьбу ввести пароль/ключ заново. Ключ никогда не пересоздаётся молча при наличии зашифрованных строк.
+- `GMAIL_APP_PASSWORD` и `llm.api_key_env` остаются источниками, но на диск не попадают. Старые `password_file`, `llm_keys` и `api_key_file` читаются только при миграции; файлы внутри каталога данных удаляются, внешние остаются, но больше не используются.
+- `config.json` не содержит значений секретов и путей к новым секретам: только id, адрес, модель и лимиты.
 - В тестах и примерах только `example.com` и фиктивные ключи.

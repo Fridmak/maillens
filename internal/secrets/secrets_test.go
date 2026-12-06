@@ -87,12 +87,29 @@ type fakeStore struct {
 	err    error
 }
 
-// Get implements KeyStore.
+// Get implements KeyStore. A missing value reports os.ErrNotExist, like the
+// real keystore.
 func (f fakeStore) Get(providerID string) (string, error) {
 	if f.err != nil {
 		return "", f.err
 	}
-	return f.values[providerID], nil
+	value, ok := f.values[providerID]
+	if !ok {
+		return "", os.ErrNotExist
+	}
+	return value, nil
+}
+
+// GetPassword implements PasswordStore.
+func (f fakeStore) GetPassword(accountID string) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	value, ok := f.values[accountID]
+	if !ok {
+		return "", os.ErrNotExist
+	}
+	return value, nil
 }
 
 func TestAPIKeyForPrefersTheStore(t *testing.T) {
@@ -110,9 +127,14 @@ func TestAPIKeyForPrefersTheStore(t *testing.T) {
 	if err != nil || key != "store-key" {
 		t.Fatalf("store key = %q, %v", key, err)
 	}
-	key, err = APIKeyFor(fakeStore{err: errors.New("boom")}, provider)
+	// A missing row falls back to the environment.
+	key, err = APIKeyFor(fakeStore{values: map[string]string{}}, provider)
 	if err != nil || key != "env-key" {
 		t.Fatalf("env fallback = %q, %v", key, err)
+	}
+	// A decrypt or database error must not fall back to plaintext.
+	if key, err := APIKeyFor(fakeStore{err: errors.New("boom")}, provider); err == nil || key != "" {
+		t.Fatalf("broken store fell back to %q, %v", key, err)
 	}
 	t.Setenv("MAILDIGEST_TEST_KEY", "")
 	key, err = APIKeyFor(nil, provider)
@@ -121,6 +143,27 @@ func TestAPIKeyForPrefersTheStore(t *testing.T) {
 	}
 	if _, err := APIKeyFor(nil, llmprovider.Resolved{ID: "p1", APIKeyEnv: "MAILDIGEST_MISSING"}); !errors.Is(err, ErrEmpty) {
 		t.Fatalf("empty error = %v", err)
+	}
+}
+
+func TestPasswordForStorePrefersTheStore(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "password")
+	if err := os.WriteFile(filePath, []byte("file-password"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	account := config.Account{ID: "acc", PasswordFile: filePath}
+
+	password, err := PasswordForStore(fakeStore{values: map[string]string{"acc": "stored"}}, account)
+	if err != nil || password != "stored" {
+		t.Fatalf("stored password = %q, %v", password, err)
+	}
+	password, err = PasswordForStore(fakeStore{values: map[string]string{}}, account)
+	if err != nil || password != "file-password" {
+		t.Fatalf("legacy fallback = %q, %v", password, err)
+	}
+	if password, err := PasswordForStore(fakeStore{err: errors.New("boom")}, account); err == nil || password != "" {
+		t.Fatalf("broken store fell back to %q, %v", password, err)
 	}
 }
 

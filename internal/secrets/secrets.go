@@ -18,9 +18,20 @@ var ErrEmpty = errors.New("secrets: value is empty")
 // KeyStore is the persistent per-provider key source.
 //
 // internal/keystore implements it. The interface keeps this package free of a
-// database dependency and lets tests pass a small fake.
+// database dependency and lets tests pass a small fake. A missing value must
+// satisfy errors.Is(err, os.ErrNotExist); any other error means the stored
+// value could not be read or decrypted and must not fall back to plaintext.
 type KeyStore interface {
 	Get(providerID string) (string, error)
+}
+
+// PasswordStore is the persistent per-account password source.
+//
+// A missing value follows the same rule as KeyStore: the error satisfies
+// errors.Is(err, os.ErrNotExist). Every other error is a fail-closed condition
+// and is returned to the caller unchanged.
+type PasswordStore interface {
+	GetPassword(accountID string) (string, error)
 }
 
 // Value returns the environment variable when set, otherwise the file content.
@@ -57,25 +68,64 @@ func Password(cfg config.Config) (string, error) {
 	return PasswordFor(account)
 }
 
-// PasswordFor returns the app password of one account.
+// PasswordFor returns the app password of one account from its legacy file.
 //
 // Only the account's own file is read: a shared environment variable would
 // give every mailbox the same password.
+//
+// New callers use PasswordForStore so the encrypted keystore has priority.
+// This wrapper remains for legacy installations and tests.
 func PasswordFor(account config.Account) (string, error) {
 	return Value("", account.PasswordFile)
 }
 
+// PasswordForStore returns the app password of one account.
+//
+// The encrypted keystore wins; a missing row falls back to the legacy file so
+// an un-migrated installation keeps working. A decrypt or database error is
+// returned instead of falling back, because the legacy file may hold a stale
+// plaintext value and using it after a key loss would hide the problem. An
+// empty stored value is ErrEmpty for the same reason.
+func PasswordForStore(store PasswordStore, account config.Account) (string, error) {
+	if store != nil {
+		value, err := store.GetPassword(account.ID)
+		switch {
+		case err == nil:
+			text := strings.TrimSpace(value)
+			if text == "" {
+				return "", ErrEmpty
+			}
+			return text, nil
+		case errors.Is(err, os.ErrNotExist):
+			// No encrypted value: use the legacy file below.
+		default:
+			return "", fmt.Errorf("secrets: password for %s: %w", account.ID, err)
+		}
+	}
+	return PasswordFor(account)
+}
+
 // APIKeyFor returns the LLM key of one provider profile.
 //
-// The lookup order is the SQLite keystore, then the environment variable,
-// then the legacy key file. An empty result returns ErrEmpty. The value must
-// never be logged or returned through the HTTP API.
+// The lookup order is the encrypted keystore, then the environment variable,
+// then the legacy key file. Only a missing keystore row falls back: a decrypt
+// or database error is returned as is, so a lost key fails closed instead of
+// silently using a stale plaintext file. An empty result returns ErrEmpty. The
+// value must never be logged or returned through the HTTP API.
 func APIKeyFor(store KeyStore, provider llmprovider.Resolved) (string, error) {
 	if store != nil {
-		if value, err := store.Get(provider.ID); err == nil {
-			if text := strings.TrimSpace(value); text != "" {
-				return text, nil
+		value, err := store.Get(provider.ID)
+		switch {
+		case err == nil:
+			text := strings.TrimSpace(value)
+			if text == "" {
+				return "", ErrEmpty
 			}
+			return text, nil
+		case errors.Is(err, os.ErrNotExist):
+			// No encrypted value: use the environment or legacy file below.
+		default:
+			return "", fmt.Errorf("secrets: key for %s: %w", provider.ID, err)
 		}
 	}
 	return Value(provider.APIKeyEnv, provider.APIKeyFile)

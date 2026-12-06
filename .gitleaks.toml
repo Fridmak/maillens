@@ -12,4 +12,9 @@ regexes = [
   '''sk-1\.\.\.ghij''',
   '''sk-a\.\.\.9f2c''',
   '''sk-test''',
+  '''sk-test-secret''',
+  '''sk-legacy-api-key''',
+  '''sk-old-keystore-key''',
+  '''sk-raw-file-must-not-contain-this''',
+  '''sk-lost-api-key-value''',
 ]

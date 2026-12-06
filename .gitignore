@@ -3,6 +3,7 @@ config.json
 secrets.db
 secrets.db-wal
 secrets.db-shm
+secrets.key
 llm-quota.json
 state.json
 prompt.txt

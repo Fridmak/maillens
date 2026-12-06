@@ -1,6 +1,7 @@
 package mobile
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -249,6 +250,78 @@ func TestAndroidNotifierWithoutCallback(t *testing.T) {
 	var notifier androidNotifier
 	if err := notifier.Notify("title", "body", ""); err != nil {
 		t.Fatalf("Notify: %v", err)
+	}
+}
+
+// fakeCipher is a deterministic SecretCipher for the adapter tests. It is a
+// test double only: production always binds the Android Keystore class.
+type fakeCipher struct {
+	err error
+}
+
+// Seal implements SecretCipher.
+func (f fakeCipher) Seal(plaintext []byte) ([]byte, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	out := make([]byte, len(plaintext))
+	for index, value := range plaintext {
+		out[index] = value ^ 0x5a
+	}
+	return out, nil
+}
+
+// Open implements SecretCipher.
+func (f fakeCipher) Open(ciphertext []byte) ([]byte, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	out := make([]byte, len(ciphertext))
+	for index, value := range ciphertext {
+		out[index] = value ^ 0x5a
+	}
+	return out, nil
+}
+
+func TestCipherBoxRoundTrip(t *testing.T) {
+	box := cipherBox{cipher: fakeCipher{}}
+	sealed, err := box.Seal([]byte("secret"))
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	opened, err := box.Open(sealed)
+	if err != nil || string(opened) != "secret" {
+		t.Fatalf("open = %q, %v", opened, err)
+	}
+}
+
+func TestCipherBoxErrors(t *testing.T) {
+	if _, err := (cipherBox{}).Seal([]byte("x")); err == nil {
+		t.Fatal("a nil cipher sealed a value")
+	}
+	if _, err := (cipherBox{}).Open([]byte("x")); err == nil {
+		t.Fatal("a nil cipher opened a value")
+	}
+	broken := cipherBox{cipher: fakeCipher{err: errors.New("keystore locked")}}
+	if _, err := broken.Seal([]byte("x")); err == nil {
+		t.Fatal("a broken cipher sealed a value")
+	}
+	if _, err := broken.Open([]byte("x")); err == nil {
+		t.Fatal("a broken cipher opened a value")
+	}
+	if secretBoxForCipher(nil) != nil {
+		t.Fatal("a nil cipher must not produce a box")
+	}
+}
+
+func TestStartVersionedUsesExternalCipher(t *testing.T) {
+	instance, err := StartVersioned(t.TempDir(), "UTC", 0, nil, fakeCipher{}, "1.0")
+	if err != nil {
+		t.Fatalf("StartVersioned: %v", err)
+	}
+	defer instance.Stop()
+	if instance.URL() == "" {
+		t.Fatal("empty URL")
 	}
 }
 

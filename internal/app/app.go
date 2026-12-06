@@ -34,6 +34,7 @@ import (
 	"github.com/Fridmak/maillens/internal/prompt"
 	"github.com/Fridmak/maillens/internal/runstate"
 	"github.com/Fridmak/maillens/internal/schedule"
+	"github.com/Fridmak/maillens/internal/secretbox"
 	"github.com/Fridmak/maillens/internal/secrets"
 	"github.com/Fridmak/maillens/internal/state"
 	"github.com/Fridmak/maillens/internal/timewindow"
@@ -104,6 +105,7 @@ type options struct {
 	listModels   func(ctx context.Context, cfg config.Config) ([]string, error)
 	version      string
 	lenient      bool
+	secretBox    secretbox.Box
 }
 
 // Option customises App construction, mostly for tests.
@@ -171,6 +173,16 @@ func WithLocalClassifier(local digest.LocalClassifier) Option {
 // use it to inspect the configuration without a network request.
 func WithModelLister(lister func(ctx context.Context, cfg config.Config) ([]string, error)) Option {
 	return func(o *options) { o.listModels = lister }
+}
+
+// WithSecretBox replaces the platform secret cipher.
+//
+// Android passes the Keystore-backed adapter from the mobile package, and
+// tests pass a fixed AES box. A nil value keeps the platform default: DPAPI on
+// Windows and the local key file on Linux. The option is never used to inject
+// a plaintext or fake box in production.
+func WithSecretBox(box secretbox.Box) Option {
+	return func(o *options) { o.secretBox = box }
 }
 
 // WithLenientConfig lets the server start with an incomplete configuration.
@@ -290,11 +302,27 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		}
 	}
 
-	keyStore, err := keystore.Open(filepath.Join(dataDir, "secrets.db"))
+	keyStore, err := keystore.Open(filepath.Join(dataDir, "secrets.db"), custom.secretBox)
 	if err != nil {
 		return nil, fmt.Errorf("app: open key store: %w", err)
 	}
 	application.keys = keyStore
+	migrated, changed, err := application.migrateSecrets(cfg)
+	if err != nil {
+		_ = keyStore.Close()
+		return nil, err
+	}
+	if changed {
+		if err := config.Save(absolute, migrated); err != nil {
+			_ = keyStore.Close()
+			return nil, fmt.Errorf("app: save migrated secrets: %w", err)
+		}
+		cfg = migrated
+		application.cfg = cfg
+	}
+	if problem := application.SecretProblem(); problem != "" {
+		application.Log("secrets: " + problem)
+	}
 	application.quota = llmquota.Open(filepath.Join(dataDir, "llm-quota.json"), application.now, application.location)
 
 	cacheStore, cacheErr := itemcache.Open(filepath.Join(dataDir, "classification-cache.json"))
@@ -474,7 +502,7 @@ func (a *App) dialerFor(accountID string, custom digest.MailboxFactory) digest.M
 		if !ok {
 			return nil, fmt.Errorf("app: account %q is not configured", accountID)
 		}
-		password, err := mailboxPassword(current)
+		password, err := a.mailboxPassword(current)
 		if err != nil {
 			return nil, fmt.Errorf("app: password: %w", err)
 		}
@@ -490,14 +518,19 @@ func (a *App) dialerFor(accountID string, custom digest.MailboxFactory) digest.M
 
 // mailboxPassword returns the app password of one account.
 //
-// A single-account installation may keep the password only in the environment
-// variable, so that fallback stays available when the account has no file.
-func mailboxPassword(account config.Account) (string, error) {
-	password, err := secrets.PasswordFor(account)
-	if err != nil && strings.TrimSpace(account.PasswordFile) == "" {
-		return secrets.Value("GMAIL_APP_PASSWORD", "")
+// The encrypted keystore wins. A single-account installation may keep the
+// password only in the environment variable, so that fallback stays available
+// when the account has no legacy file. A decrypt error is returned as is and
+// never falls back to a plaintext source.
+func (a *App) mailboxPassword(account config.Account) (string, error) {
+	if a.keys != nil {
+		password, err := secrets.PasswordForStore(a.keys, account)
+		if err != nil && errors.Is(err, secrets.ErrEmpty) && strings.TrimSpace(account.PasswordFile) == "" {
+			return secrets.Value("GMAIL_APP_PASSWORD", "")
+		}
+		return password, err
 	}
-	return password, err
+	return secrets.PasswordFor(account)
 }
 
 // checkIMAP adds one IMAP row for an account.
@@ -718,19 +751,28 @@ func (a *App) AddAccount(email, host, password string, privateMode bool) (config
 			return config.Account{}, fmt.Errorf("app: почта %q уже добавлена", email)
 		}
 	}
+	stored := false
 	if value := strings.TrimSpace(password); value != "" {
-		path, err := a.saveSecret("gmail-"+account.ID+".password", value)
-		if err != nil {
-			return config.Account{}, err
+		if a.keys == nil {
+			return config.Account{}, errors.New("app: key store is not open")
 		}
-		account.PasswordFile = path
+		if err := a.keys.SetPassword(account.ID, value); err != nil {
+			return config.Account{}, fmt.Errorf("app: save password: %w", err)
+		}
+		stored = true
 	}
 	cfg.Accounts = append(cfg.Accounts, account)
 	cfg.ActiveAccount = account.ID
 	if err := cfg.Validate(); err != nil {
+		if stored {
+			_ = a.keys.DeletePassword(account.ID)
+		}
 		return config.Account{}, err
 	}
 	if err := config.Save(a.cfgPath, cfg); err != nil {
+		if stored {
+			_ = a.keys.DeletePassword(account.ID)
+		}
 		return config.Account{}, fmt.Errorf("app: save account: %w", err)
 	}
 	runtime, err := a.openAccount(account, false, a.customDial)
@@ -770,18 +812,25 @@ func (a *App) UpdateAccount(id, email, host, password string) error {
 	if value := strings.TrimSpace(host); value != "" {
 		cfg.Accounts[index].IMAPHost = value
 	}
+	legacyPasswordFile := ""
 	if value := strings.TrimSpace(password); value != "" {
-		path, err := a.saveSecret("gmail-"+id+".password", value)
-		if err != nil {
-			return err
+		if a.keys == nil {
+			return errors.New("app: key store is not open")
 		}
-		cfg.Accounts[index].PasswordFile = path
+		if err := a.keys.SetPassword(id, value); err != nil {
+			return fmt.Errorf("app: save password: %w", err)
+		}
+		legacyPasswordFile = cfg.Accounts[index].PasswordFile
+		cfg.Accounts[index].PasswordFile = ""
 	}
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
 	if err := config.Save(a.cfgPath, cfg); err != nil {
 		return fmt.Errorf("app: save account: %w", err)
+	}
+	if legacyPasswordFile != "" {
+		a.discardLegacyFile(legacyPasswordFile)
 	}
 	a.cfgMu.Lock()
 	a.cfg = cfg
@@ -826,6 +875,11 @@ func (a *App) RemoveAccount(id string) error {
 	if err := config.Save(a.cfgPath, cfg); err != nil {
 		return fmt.Errorf("app: save account: %w", err)
 	}
+	if a.keys != nil {
+		if err := a.keys.DeletePassword(id); err != nil {
+			a.Log("key store: delete password: " + err.Error())
+		}
+	}
 	a.cfgMu.Lock()
 	a.cfg = cfg
 	a.activeID = cfg.ActiveAccount
@@ -841,7 +895,7 @@ func (a *App) SecretStatusFor(id string) (bool, bool) {
 	account, ok := cfg.AccountByID(id)
 	passwordSet := false
 	if ok {
-		if _, err := secrets.PasswordFor(account); err == nil {
+		if password, err := secrets.PasswordForStore(a.keys, account); err == nil && password != "" {
 			passwordSet = true
 		}
 	}
@@ -936,12 +990,11 @@ func (a *App) WakeCh() <-chan struct{} {
 // SaveSetup validates the configuration, stores non-empty secrets and then
 // persists the configuration atomically.
 //
-// The Gmail password is written to credentials/gmail-<id>.password with mode
-// 0600 and referenced from config.json. A non-empty provider key is stored in
-// the local SQLite keystore (secrets.db), and the profile's legacy key
-// references are cleared. Empty values keep the current password and key.
-// Validation runs before any file is written, so an invalid form leaves the
-// old configuration and the old secrets intact.
+// The Gmail password and the provider key are sealed in the local SQLite
+// keystore (secrets.db); config.json keeps neither a value nor a file path.
+// Empty values keep the current password and key. Validation runs before any
+// secret is written, so an invalid form leaves the old configuration and the
+// old secrets intact.
 func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error {
 	cfg = cfg.Normalized()
 	cfg.LLM.Providers = append([]llmprovider.Profile(nil), cfg.LLM.Providers...)
@@ -952,14 +1005,18 @@ func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error {
 	if !ok {
 		return errors.New("app: no mail account configured")
 	}
+	legacyPasswordFile := ""
 	if value := strings.TrimSpace(password); value != "" {
-		path, err := a.saveSecret("gmail-"+account.ID+".password", value)
-		if err != nil {
-			return err
+		if a.keys == nil {
+			return errors.New("app: key store is not open")
+		}
+		if err := a.keys.SetPassword(account.ID, value); err != nil {
+			return fmt.Errorf("app: save password: %w", err)
 		}
 		for i := range cfg.Accounts {
 			if cfg.Accounts[i].ID == account.ID {
-				cfg.Accounts[i].PasswordFile = path
+				legacyPasswordFile = cfg.Accounts[i].PasswordFile
+				cfg.Accounts[i].PasswordFile = ""
 			}
 		}
 	}
@@ -978,6 +1035,9 @@ func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error {
 	}
 	if err := config.Save(a.cfgPath, cfg); err != nil {
 		return fmt.Errorf("app: save config: %w", err)
+	}
+	if legacyPasswordFile != "" {
+		a.discardLegacyFile(legacyPasswordFile)
 	}
 	if a.runtimeFor(account.ID) == nil {
 		runtime, err := a.openAccount(account, false, a.customDial)
@@ -1005,49 +1065,6 @@ func (a *App) saveProviderKey(providerID, value string) error {
 	return nil
 }
 
-// saveSecret writes one credential file under the data directory and returns
-// its absolute path. The directory and the file are private to the user.
-func (a *App) saveSecret(name, value string) (string, error) {
-	dir := filepath.Join(a.dataDir, "credentials")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", fmt.Errorf("app: create credentials dir: %w", err)
-	}
-	tmp, err := os.CreateTemp(dir, name+".tmp-*")
-	if err != nil {
-		return "", fmt.Errorf("app: create secret file: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		if tmpName != "" {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("app: secure secret file: %w", err)
-	}
-	if _, err := tmp.WriteString(value); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("app: write secret: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("app: sync secret: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return "", fmt.Errorf("app: close secret: %w", err)
-	}
-	path := filepath.Join(dir, name)
-	if err := os.Rename(tmpName, path); err != nil {
-		return "", fmt.Errorf("app: rename secret: %w", err)
-	}
-	tmpName = ""
-	if err := os.Chmod(path, 0o600); err != nil {
-		return "", fmt.Errorf("app: tighten secret: %w", err)
-	}
-	return path, nil
-}
-
 // SecretStatus reports whether the Gmail password and the active provider key
 // are available. It never returns the values.
 //
@@ -1056,13 +1073,39 @@ func (a *App) saveSecret(name, value string) (string, error) {
 // settings page uses the provider's keyless flag to show "не требуется".
 func (a *App) SecretStatus() (passwordSet, apiKeySet bool) {
 	cfg := a.configSnapshot()
-	password, passwordErr := secrets.Password(cfg)
+	password, passwordErr := "", secrets.ErrEmpty
+	if account, ok := cfg.Active(); ok {
+		password, passwordErr = a.mailboxPassword(account)
+	}
 	provider, providerErr := a.resolvedProvider(cfg)
 	if providerErr != nil {
 		return passwordErr == nil && password != "", false
 	}
 	key, keyErr := secrets.APIKeyFor(a.keys, provider)
 	return passwordErr == nil && password != "", keyErr == nil && key != ""
+}
+
+// SecretProblem returns a user-facing reason when a stored secret cannot be
+// decrypted, and an empty string otherwise.
+//
+// The message never contains a value, a path or a ciphertext. It is rendered
+// on the settings page and returned by GET /api/settings so a lost key has a
+// visible recovery action instead of a silent "not set".
+func (a *App) SecretProblem() string {
+	cfg := a.configSnapshot()
+	if account, ok := cfg.Active(); ok {
+		if _, err := a.mailboxPassword(account); err != nil && errors.Is(err, keystore.ErrDecrypt) {
+			return "Пароль почты: " + secretDecryptMessage + "."
+		}
+	}
+	provider, err := a.resolvedProvider(cfg)
+	if err != nil {
+		return ""
+	}
+	if _, keyErr := secrets.APIKeyFor(a.keys, provider); keyErr != nil && errors.Is(keyErr, keystore.ErrDecrypt) {
+		return "Ключ модели: " + secretDecryptMessage + "."
+	}
+	return ""
 }
 
 // MaskedAPIKey returns the active provider key with its middle hidden.
@@ -2094,6 +2137,7 @@ func (a *App) NewServer() *httpapi.Server {
 		SaveSetup:         a.SaveSetup,
 		SecretStatus:      a.SecretStatus,
 		SecretStatusFor:   a.SecretStatusFor,
+		SecretProblem:     a.SecretProblem,
 		AddAccount:        a.AddAccount,
 		UpdateAccount:     a.UpdateAccount,
 		UpdateCheck:       a.UpdateCheck,
@@ -2175,8 +2219,10 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 		if account.PrivateMode {
 			label += ", приватный режим"
 		}
-		password, err := mailboxPassword(account)
+		password, err := a.mailboxPassword(account)
 		switch {
+		case errors.Is(err, keystore.ErrDecrypt):
+			add("Пароль", false, label+": "+secretDecryptMessage)
 		case err != nil:
 			add("Пароль", false, label+": "+err.Error())
 		case password == "":
@@ -2197,6 +2243,8 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 		switch {
 		case provider.Keyless:
 			add("Ключ API", true, "не требуется для "+provider.Name)
+		case errors.Is(keyErr, keystore.ErrDecrypt):
+			add("Ключ API", false, provider.Name+": "+secretDecryptMessage)
 		case keyErr != nil || strings.TrimSpace(apiKey) == "":
 			add("Ключ API", false, provider.Name+": нет ключа")
 		default:

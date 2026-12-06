@@ -27,7 +27,7 @@ import (
 	"github.com/Fridmak/maillens/internal/httpapi"
 	"github.com/Fridmak/maillens/internal/notify"
 	"github.com/Fridmak/maillens/internal/schedule"
-	"github.com/Fridmak/maillens/internal/secrets"
+	"github.com/Fridmak/maillens/internal/secretbox"
 )
 
 // Notifier receives user-facing notifications from background runs.
@@ -39,6 +39,66 @@ type Notifier interface {
 	// Notify shows one notification with a title, a body and an optional
 	// http(s) URL to open.
 	Notify(title, body, url string)
+}
+
+// SecretCipher seals and opens one secret at a time with Android Keystore.
+//
+// The Java app implements this interface; gomobile bind generates the proxy.
+// Go never reaches the Keystore directly, so the key stays non-exportable in
+// the Android security hardware. Seal returns a fresh ciphertext and Open
+// returns a fresh plaintext; both must fail instead of returning partial data.
+type SecretCipher interface {
+	// Seal encrypts plaintext.
+	Seal(plaintext []byte) ([]byte, error)
+	// Open decrypts a value produced by Seal.
+	Open(ciphertext []byte) ([]byte, error)
+}
+
+// errExternalCipher is returned when Android starts without a Java cipher.
+var errExternalCipher = errors.New("mobile: external cipher required")
+
+// cipherBox adapts the bound Java cipher to secretbox.Box.
+type cipherBox struct {
+	cipher SecretCipher
+}
+
+// Seal forwards one plaintext to the Java cipher.
+func (b cipherBox) Seal(plaintext []byte) ([]byte, error) {
+	if b.cipher == nil {
+		return nil, errExternalCipher
+	}
+	sealed, err := b.cipher.Seal(plaintext)
+	if err != nil {
+		return nil, fmt.Errorf("mobile: seal secret: %w", err)
+	}
+	if len(sealed) == 0 {
+		return nil, errors.New("mobile: cipher returned empty ciphertext")
+	}
+	return sealed, nil
+}
+
+// Open forwards one ciphertext to the Java cipher.
+func (b cipherBox) Open(ciphertext []byte) ([]byte, error) {
+	if b.cipher == nil {
+		return nil, errExternalCipher
+	}
+	opened, err := b.cipher.Open(ciphertext)
+	if err != nil {
+		return nil, fmt.Errorf("mobile: open secret: %w", err)
+	}
+	return opened, nil
+}
+
+// secretBoxForCipher returns the adapter for a Java cipher.
+//
+// A nil cipher yields nil so the platform default applies: DPAPI on the
+// Windows test host and the explicit "external cipher required" error on
+// Android. The mobile entry point never substitutes a fake box in production.
+func secretBoxForCipher(cipher SecretCipher) secretbox.Box {
+	if cipher == nil {
+		return nil
+	}
+	return cipherBox{cipher: cipher}
 }
 
 // App is a running MailLens instance bound to the Android application.
@@ -94,7 +154,7 @@ func StartAt(dataDir, timeZone string, offsetMinutes int) (*App, error) {
 // background goroutine, so the Java implementation must be safe to call off
 // the UI thread.
 func StartWithNotifier(dataDir, timeZone string, offsetMinutes int, notifier Notifier) (*App, error) {
-	return StartVersioned(dataDir, timeZone, offsetMinutes, notifier, "1.0")
+	return StartVersioned(dataDir, timeZone, offsetMinutes, notifier, nil, "1.0")
 }
 
 // StartVersioned boots MailLens with the Android version name reported by
@@ -103,7 +163,11 @@ func StartWithNotifier(dataDir, timeZone string, offsetMinutes int, notifier Not
 // The Java side passes BuildConfig.VERSION_NAME, so the health payload names
 // the installed APK rather than a hard-coded placeholder. An empty version
 // falls back to "1.0".
-func StartVersioned(dataDir, timeZone string, offsetMinutes int, notifier Notifier, version string) (*App, error) {
+//
+// cipher is the Android Keystore implementation. A nil cipher is accepted only
+// by non-Android hosts (the Go tests); on Android app.Build fails with
+// "external cipher required" instead of falling back to plaintext.
+func StartVersioned(dataDir, timeZone string, offsetMinutes int, notifier Notifier, cipher SecretCipher, version string) (*App, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("mobile: data dir is empty")
 	}
@@ -129,14 +193,17 @@ func StartVersioned(dataDir, timeZone string, offsetMinutes int, notifier Notifi
 
 	location := loadLocation(timeZone, offsetMinutes)
 	clock := func() time.Time { return time.Now().In(location) }
-	application, err := app.Build(
-		cfgPath,
+	options := []app.Option{
 		app.WithLenientConfig(),
 		app.WithNotifier(androidNotifier{notifier: notifier}),
 		app.WithClock(clock),
 		app.WithLocation(location),
 		app.WithVersion(version),
-	)
+	}
+	if box := secretBoxForCipher(cipher); box != nil {
+		options = append(options, app.WithSecretBox(box))
+	}
+	application, err := app.Build(cfgPath, options...)
 	if err != nil {
 		return nil, err
 	}
@@ -190,8 +257,8 @@ func (a *App) configured() bool {
 	if cfg.Validate() != nil {
 		return false
 	}
-	password, err := secrets.Password(cfg)
-	return err == nil && password != ""
+	passwordSet, _ := a.application.SecretStatus()
+	return passwordSet
 }
 
 // schedule starts a digest run when the configured interval has elapsed.

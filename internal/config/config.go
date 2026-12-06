@@ -128,9 +128,9 @@ type TelegramConfig struct {
 
 // Account is one mailbox profile.
 //
-// Passwords are not stored here: PasswordFile points to a private file, and
-// each account has its own file so changing one password never affects another
-// mailbox.
+// Passwords are not stored here: the encrypted keystore holds them by account
+// ID. PasswordFile exists only for migration from older versions and is
+// cleared once the file has been moved into the keystore.
 type Account struct {
 	// ID is a stable identifier used for the account data directory.
 	ID string `json:"id"`
@@ -138,8 +138,10 @@ type Account struct {
 	Email string `json:"email"`
 	// IMAPHost is the IMAP server host name.
 	IMAPHost string `json:"imap_host"`
-	// PasswordFile is the file that holds the app password.
-	PasswordFile string `json:"password_file"`
+	// PasswordFile is the legacy plaintext password file.
+	//
+	// It is read during migration only; the keystore holds the value.
+	PasswordFile string `json:"password_file,omitempty"`
 	// PrivateMode hides message bodies from the model.
 	//
 	// Only the subject, sender and date are sent; the local classifier may
@@ -152,9 +154,10 @@ type Account struct {
 // Config is the content of config.json.
 //
 // The field names and JSON tags match the Python version. Secrets are not
-// part of the file: the Gmail password lives in a referenced private file and
-// model keys live in the local SQLite keystore; config.json only stores
-// provider profiles without values.
+// part of the file: Gmail passwords and model keys live in the encrypted local
+// SQLite keystore; config.json only stores provider profiles without values.
+// The legacy password_file and api_key_file fields are read once during
+// migration and are not written for new installations.
 type Config struct {
 	// Accounts lists up to MaxAccounts mailbox profiles.
 	Accounts []Account `json:"accounts,omitempty"`

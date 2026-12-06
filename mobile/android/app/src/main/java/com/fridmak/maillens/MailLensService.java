@@ -148,6 +148,7 @@ public final class MailLensService extends Service {
                         TimeZone.getDefault().getID(),
                         TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000,
                         new AndroidNotifier(this),
+                        new AndroidSecretCipher(),
                         BuildConfig.VERSION_NAME);
                 synchronized (lifecycle) {
                     if (destroyed || stopping) {

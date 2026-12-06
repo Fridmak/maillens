@@ -141,6 +141,15 @@ func RenderSettings(cfg config.Config, instructions, contract string, passwordSe
 // RenderSettingsVersion is RenderSettings with the build version shown in the
 // System panel, so an installed APK can be identified without /health.
 func RenderSettingsVersion(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked, version string) string {
+	return RenderSettingsWithProblem(cfg, instructions, contract, passwordSet, apiKeySet, apiKeyMasked, "", version)
+}
+
+// RenderSettingsWithProblem is RenderSettingsVersion plus a decrypt warning.
+//
+// secretProblem is shown as a status line above the forms; an empty value
+// hides it. The caller must pass a user-facing sentence without a secret value
+// or a path.
+func RenderSettingsWithProblem(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked, secretProblem, version string) string {
 	defaults := config.Default()
 	normalized := cfg.Normalized()
 	account, hasAccount := normalized.Active()
@@ -319,6 +328,7 @@ func RenderSettingsVersion(cfg config.Config, instructions, contract string, pas
 		PasswordSet:        passwordSet,
 		APIKeySet:          apiKeySet,
 		APIKeyMasked:       apiKeyMasked,
+		SecretProblem:      strings.TrimSpace(secretProblem),
 		Instructions:       instructions,
 		Contract:           contract,
 		Status:             "",

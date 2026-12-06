@@ -83,6 +83,7 @@ type Deps struct {
 	SaveSetup        func(config.Config, string, string) error
 	SecretStatus     func() (passwordSet, apiKeySet bool)
 	SecretStatusFor  func(accountID string) (passwordSet, apiKeySet bool)
+	SecretProblem    func() string
 	AddAccount       func(email, host, password string, privateMode bool) (config.Account, error)
 	UpdateAccount    func(id, email, host, password string) error
 	RemoveAccount    func(id string) error
@@ -373,7 +374,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	passwordSet, apiKeySet := s.secretStatus()
-	writeHTML(w, renderSettings(cfg, instructions, s.deps.Contract, passwordSet, apiKeySet, s.maskedAPIKey(), s.deps.Version))
+	writeHTML(w, renderSettings(cfg, instructions, s.deps.Contract, passwordSet, apiKeySet, s.maskedAPIKey(), s.secretProblem(), s.deps.Version))
 }
 
 // handleSettingsSwitch applies the mailbox picked in the settings selector and
@@ -503,6 +504,7 @@ type settingsResponse struct {
 	APIKeySet          bool               `json:"api_key_set"`
 	Keyless            bool               `json:"keyless"`
 	APIKeyMasked       string             `json:"api_key_masked"`
+	SecretProblem      string             `json:"secret_problem,omitempty"`
 }
 
 // settingsLLMPayload is the partial model section of a save request.
@@ -539,6 +541,17 @@ func (s *Server) secretStatus() (passwordSet, apiKeySet bool) {
 		return false, false
 	}
 	return s.deps.SecretStatus()
+}
+
+// secretProblem returns the user-facing decrypt failure, if any.
+//
+// A missing callback is treated as no problem so a partial test server still
+// renders. The string never contains a secret value.
+func (s *Server) secretProblem() string {
+	if s.deps.SecretProblem == nil {
+		return ""
+	}
+	return s.deps.SecretProblem()
 }
 
 // maskedAPIKey returns the display-safe key, treating a missing callback as
@@ -660,6 +673,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		APIKeySet:          apiKeySet,
 		Keyless:            keyless,
 		APIKeyMasked:       s.maskedAPIKey(),
+		SecretProblem:      s.secretProblem(),
 	}, http.StatusOK)
 }
 
@@ -735,6 +749,7 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		"keyless":         keyless,
 		"privacy_warning": privacyWarning,
 		"api_key_masked":  s.maskedAPIKey(),
+		"secret_problem":  s.secretProblem(),
 	}, http.StatusOK)
 }
 
@@ -1625,8 +1640,8 @@ func renderDigest(d domain.Digest, p web.Presenter) string {
 	return web.RenderDigestAt(d, nil, p)
 }
 
-func renderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked, version string) string {
-	return web.RenderSettingsVersion(cfg, instructions, contract, passwordSet, apiKeySet, apiKeyMasked, version)
+func renderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked, secretProblem, version string) string {
+	return web.RenderSettingsWithProblem(cfg, instructions, contract, passwordSet, apiKeySet, apiKeyMasked, secretProblem, version)
 }
 
 func renderCheck() string {

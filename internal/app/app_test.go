@@ -497,11 +497,20 @@ func TestSaveConfigValidation(t *testing.T) {
 	}
 }
 
-func TestSaveSetupWritesCredentials(t *testing.T) {
+func TestSaveSetupStoresSecretsInKeystore(t *testing.T) {
 	t.Setenv("GMAIL_APP_PASSWORD", "")
 	t.Setenv("OPENCODE_API_KEY", "")
 	f := newFixture(t)
 	cfg := f.app.Config()
+	accountID := cfg.Accounts[0].ID
+	// The fixture migrated its legacy files during Build; clear both values so
+	// the test starts from an empty keystore.
+	if err := f.app.keys.DeletePassword(accountID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.app.keys.Delete("free"); err != nil {
+		t.Fatal(err)
+	}
 	cfg.Accounts[0].PasswordFile = ""
 	cfg.LLM.Providers[0].APIKeyFile = ""
 	cfg.LLM.Providers[0].APIKeyEnv = "MAILDIGEST_TEST_MISSING"
@@ -515,38 +524,38 @@ func TestSaveSetupWritesCredentials(t *testing.T) {
 	if err := f.app.SaveSetup(cfg, "app-password", "api-key"); err != nil {
 		t.Fatalf("save setup: %v", err)
 	}
-	passwordPath := filepath.Join(f.app.dataDir, "credentials", "gmail-"+f.app.Config().Accounts[0].ID+".password")
-	password, err := os.ReadFile(passwordPath)
-	if err != nil || string(password) != "app-password" {
-		t.Fatalf("password file=%q err=%v", password, err)
+	password, err := f.app.keys.GetPassword(accountID)
+	if err != nil || password != "app-password" {
+		t.Fatalf("stored password=%q err=%v", password, err)
 	}
 	key, err := f.app.keys.Get("free")
 	if err != nil || key != "api-key" {
 		t.Fatalf("stored api key=%q err=%v", key, err)
 	}
+	if _, err := os.Stat(filepath.Join(f.app.dataDir, "credentials")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("SaveSetup created a plaintext credentials directory: %v", err)
+	}
 	// Windows reports a synthesized file mode, so the permission bits are
 	// only meaningful on Unix-like systems.
 	if runtime.GOOS != "windows" {
-		for _, path := range []string{passwordPath, filepath.Join(f.app.dataDir, "secrets.db")} {
-			info, statErr := os.Stat(path)
-			if statErr != nil {
-				t.Fatalf("stat %s: %v", path, statErr)
-			}
-			if perm := info.Mode().Perm(); perm != 0o600 {
-				t.Errorf("%s mode=%o, want 600", path, perm)
-			}
+		info, statErr := os.Stat(filepath.Join(f.app.dataDir, "secrets.db"))
+		if statErr != nil {
+			t.Fatalf("stat secrets.db: %v", statErr)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf("secrets.db mode=%o, want 600", perm)
 		}
 	}
 
 	saved := f.app.Config()
-	if saved.Accounts[0].PasswordFile != passwordPath || saved.LLM.Providers[0].APIKeyFile != "" {
+	if saved.Accounts[0].PasswordFile != "" || saved.LLM.Providers[0].APIKeyFile != "" {
 		t.Fatalf("config paths: %q %q", saved.Accounts[0].PasswordFile, saved.LLM.Providers[0].APIKeyFile)
 	}
 	loaded, err := config.Load(f.cfgPath)
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if loaded.Accounts[0].PasswordFile != passwordPath || loaded.LLM.Providers[0].APIKeyFile != "" {
+	if loaded.Accounts[0].PasswordFile != "" || loaded.LLM.Providers[0].APIKeyFile != "" {
 		t.Fatalf("stored config paths: %q %q", loaded.Accounts[0].PasswordFile, loaded.LLM.Providers[0].APIKeyFile)
 	}
 	passwordSet, apiKeySet := f.app.SecretStatus()
@@ -557,9 +566,9 @@ func TestSaveSetupWritesCredentials(t *testing.T) {
 	if err := f.app.SaveSetup(saved, "", ""); err != nil {
 		t.Fatalf("save setup without secrets: %v", err)
 	}
-	password, err = os.ReadFile(passwordPath)
-	if err != nil || string(password) != "app-password" {
-		t.Fatalf("password file changed to %q: %v", password, err)
+	password, err = f.app.keys.GetPassword(accountID)
+	if err != nil || password != "app-password" {
+		t.Fatalf("empty password changed the stored value to %q: %v", password, err)
 	}
 	if key, err := f.app.keys.Get("free"); err != nil || key != "api-key" {
 		t.Fatalf("empty secrets dropped the key: %q %v", key, err)
@@ -637,8 +646,11 @@ func TestSettingsAndModelsThroughServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if len(reloaded.Accounts) != 1 || reloaded.Accounts[0].PasswordFile == "" || reloaded.LLM.Providers[0].APIKeyFile != "" {
+	if len(reloaded.Accounts) != 1 || reloaded.Accounts[0].PasswordFile != "" || reloaded.LLM.Providers[0].APIKeyFile != "" {
 		t.Fatalf("stored paths: %+v %+v", reloaded.Accounts, reloaded.LLM.Providers)
+	}
+	if password, err := application.keys.GetPassword(config.AccountID("user@example.com")); err != nil || password != "app-password" {
+		t.Fatalf("stored password=%q err=%v", password, err)
 	}
 	if reloaded.LLM.Providers[0].Model != "model-2" {
 		t.Fatalf("stored model=%q", reloaded.LLM.Providers[0].Model)
@@ -1032,13 +1044,19 @@ func TestLegacyProviderMigrationKeepsKey(t *testing.T) {
 	if profile.BaseURL != "https://opencode.ai/inference/go/v1" || profile.Model != "deepseek-v4.1-flash" {
 		t.Fatalf("legacy address or model lost: %+v", profile)
 	}
-	if profile.APIKeyFile != keyPath {
-		t.Fatalf("legacy key file = %q", profile.APIKeyFile)
+	if profile.APIKeyFile != "" {
+		t.Fatalf("legacy key file was not cleared: %q", profile.APIKeyFile)
+	}
+	if _, err := os.Stat(keyPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy key file inside the data dir was not removed: %v", err)
 	}
 	if _, apiKeySet := application.SecretStatus(); !apiKeySet {
 		t.Fatal("the legacy key is not readable after migration")
 	}
-	if key, err := secrets.APIKeyFor(application.keys, llmprovider.Resolved{ID: profile.ID, APIKeyFile: profile.APIKeyFile}); err != nil || key != "legacy-secret" {
+	if key, err := application.keys.Get(profile.ID); err != nil || key != "legacy-secret" {
+		t.Fatalf("stored key = %q err=%v", key, err)
+	}
+	if key, err := secrets.APIKeyFor(application.keys, llmprovider.Resolved{ID: profile.ID}); err != nil || key != "legacy-secret" {
 		t.Fatalf("key = %q err=%v", key, err)
 	}
 }

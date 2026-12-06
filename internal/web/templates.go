@@ -159,6 +159,7 @@ type settingsPage struct {
 	PasswordSet        bool
 	APIKeySet          bool
 	APIKeyMasked       string
+	SecretProblem      string
 	Instructions       string
 	Contract           string
 	Status             string
@@ -326,6 +327,7 @@ const settingsScript = `
   const apiKeyInput = document.getElementById('api-key');
   const passwordState = document.getElementById('password-state');
   const apiKeyState = document.getElementById('api-key-state');
+  const secretProblem = document.getElementById('secret-problem');
   const apiKeyMask = document.getElementById('api-key-masked');
   const apiKeyCurrent = document.getElementById('api-key-current');
   const modelInput = document.getElementById('model');
@@ -665,6 +667,10 @@ const settingsScript = `
       const privacyWarning = document.getElementById('privacy-warning');
       if (privacyWarning && typeof data.privacy_warning === 'boolean') {
         privacyWarning.hidden = !data.privacy_warning;
+      }
+      if (secretProblem && typeof data.secret_problem === 'string') {
+        secretProblem.textContent = data.secret_problem;
+        secretProblem.hidden = !data.secret_problem;
       }
       if (window.MailLensRun && typeof window.MailLensRun.sync === 'function') {
         window.MailLensRun.sync();
@@ -1491,6 +1497,8 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
     <p class="hero-sub">Подключение к почте, модель, лимиты и промпт.</p>
   </section>
 
+  <p class="status" id="secret-problem" role="alert"{{if not .SecretProblem}} hidden{{end}}>{{.SecretProblem}}</p>
+
   <section class="panel">
     <h2>Почта</h2>
     <p class="hint">Выберите ящик или добавьте новый. Поля ниже сохраняются отдельно от модели и лимитов.</p>
@@ -1664,7 +1672,7 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
 
       <label class="field" for="api-key">Ключ API</label>
       <input class="input" id="api-key" type="password" autocomplete="new-password" placeholder="оставьте пустым, чтобы не менять">
-      <p class="hint">Статус: <span id="api-key-state">{{if .Keyless}}не требуется{{else if .APIKeySet}}задан{{else}}не задан{{end}}</span>.<span id="api-key-current"{{if not .APIKeyMasked}} hidden{{end}}> Текущий ключ: <code class="masked-key" id="api-key-masked">{{.APIKeyMasked}}</code>.</span> Пустое поле сохраняет текущий ключ. Ключ хранится в локальной базе <code>secrets.db</code> с правами 0600. <a href="https://github.com/Fridmak/maillens#поставщики-модели" target="_blank" rel="noopener">Как подключить своего поставщика?</a></p>
+      <p class="hint">Статус: <span id="api-key-state">{{if .Keyless}}не требуется{{else if .APIKeySet}}задан{{else}}не задан{{end}}</span>.<span id="api-key-current"{{if not .APIKeyMasked}} hidden{{end}}> Текущий ключ: <code class="masked-key" id="api-key-masked">{{.APIKeyMasked}}</code>.</span> Пустое поле сохраняет текущий ключ. Ключ хранится в локальной базе <code>secrets.db</code> с правами 0600 и шифруется ключом платформы (DPAPI, Android Keystore или <code>secrets.key</code> на Linux). <a href="https://github.com/Fridmak/maillens#поставщики-модели" target="_blank" rel="noopener">Как подключить своего поставщика?</a></p>
 
       <div class="two">
         <div>
