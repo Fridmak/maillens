@@ -226,7 +226,7 @@ func TestSchedulerBacksOffAfterFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f.app.markFailure()
+	f.app.markFailure(errors.New("test failure"))
 	if f.app.Due() {
 		t.Fatal("run repeated right after a failure")
 	}
@@ -371,7 +371,7 @@ func TestMarkReadThroughApp(t *testing.T) {
 		t.Fatalf("mark: %v", err)
 	}
 	second, err := f.app.MarkRead("42")
-	if err != nil || !second.Already {
+	if err != nil || second.Already == 0 {
 		t.Fatalf("second mark: %+v err=%v", second, err)
 	}
 	if _, err := f.app.MarkRead("404"); !errors.Is(err, os.ErrNotExist) {

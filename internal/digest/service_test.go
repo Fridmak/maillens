@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/timewindow"
 )
 
 type fakeJournal struct {
@@ -591,18 +592,18 @@ func TestMarkReadIsIdempotent(t *testing.T) {
 	jr := &fakeJournal{}
 	service := newService(&fakeMailbox{}, &fakeModel{}, &recordingNotifier{}, jr)
 
-	first, err := service.MarkRead(context.Background(), "500", paths, 15)
+	first, err := service.MarkRead(context.Background(), "500", paths, timewindow.Window{}, 15)
 	if err != nil {
 		t.Fatalf("mark: %v", err)
 	}
-	if first.Left != 0 || first.Already {
+	if first.Left != 0 || first.Already != 0 {
 		t.Fatalf("first mark: %+v", first)
 	}
-	second, err := service.MarkRead(context.Background(), "500", paths, 15)
+	second, err := service.MarkRead(context.Background(), "500", paths, timewindow.Window{}, 15)
 	if err != nil {
 		t.Fatalf("second mark: %v", err)
 	}
-	if !second.Already {
+	if second.Already == 0 {
 		t.Fatalf("second mark must be idempotent: %+v", second)
 	}
 	count, _ := jr.Count(context.Background())
@@ -613,7 +614,7 @@ func TestMarkReadIsIdempotent(t *testing.T) {
 	if len(after.Items) != 0 || len(after.History) != 1 {
 		t.Fatalf("items=%d history=%d", len(after.Items), len(after.History))
 	}
-	if _, err := service.MarkRead(context.Background(), "404", paths, 15); err == nil {
+	if _, err := service.MarkRead(context.Background(), "404", paths, timewindow.Window{}, 15); err == nil {
 		t.Fatal("unknown uid must fail")
 	}
 }
@@ -640,7 +641,7 @@ func TestMarkAllReadMovesEveryCard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mark all: %v", err)
 	}
-	if result.Marked != 2 || result.Left != 0 || result.Already {
+	if result.Marked != 2 || result.Left != 0 || result.Already != 0 {
 		t.Fatalf("result = %+v", result)
 	}
 	if count, _ := jr.Count(context.Background()); count != 2 {
@@ -656,7 +657,7 @@ func TestMarkAllReadMovesEveryCard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second mark all: %v", err)
 	}
-	if !second.Already {
+	if second.Already == 0 {
 		t.Fatalf("second call must be idempotent: %+v", second)
 	}
 }
@@ -825,7 +826,7 @@ func TestRunWithoutJournal(t *testing.T) {
 	if _, err := service.Run(context.Background(), RunOptions{}); err == nil {
 		t.Fatal("expected journal error")
 	}
-	if _, err := service.MarkRead(context.Background(), "1", Paths{}, 0); err == nil {
+	if _, err := service.MarkRead(context.Background(), "1", Paths{}, timewindow.Window{}, 0); err == nil {
 		t.Fatal("expected journal error")
 	}
 }

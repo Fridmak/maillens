@@ -25,3 +25,17 @@ updates:
       go-modules:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+
+  # The Android app is a Gradle project with its own dependency graph. It is
+  # only built when mobile/** changes, so its updates are grouped separately
+  # and capped: AGP, Kotlin and the SDK are upgraded deliberately, not weekly.
+  - package-ecosystem: gradle
+    directory: /mobile/android
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      gradle:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]

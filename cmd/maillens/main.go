@@ -3,21 +3,27 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Fridmak/maillens/internal/app"
 	"github.com/Fridmak/maillens/internal/httpapi"
+	"github.com/Fridmak/maillens/internal/instance"
 	"github.com/Fridmak/maillens/internal/platform"
+	"github.com/Fridmak/maillens/internal/schedule"
+	"github.com/Fridmak/maillens/internal/uistate"
 )
 
 func main() {
@@ -48,22 +54,38 @@ func run() error {
 		fmt.Println(versionInfo())
 		return nil
 	}
+	target := focusTarget(flag.Args())
 	if *focus {
-		focusMailLens(flag.Args())
-		return nil
+		if serverRunning(target) {
+			launchUI(flag.Args())
+			return nil
+		}
+		// The server is gone: fall through and start it. The startup block
+		// below focuses an existing window or opens one.
 	}
 	if *background {
 		detachConsole()
 	}
 	if *openOnly {
-		target := fmt.Sprintf("http://127.0.0.1:%d/", *port)
-		if serverRunning(target) {
-			focusMailLens([]string{"maillens://open?url=" + url.QueryEscape(target)})
+		base := resolveBaseURL(*port)
+		if serverRunning(base) {
+			launchUI([]string{"maillens://open?url=" + url.QueryEscape(base)})
 			return nil
 		}
 	}
-	if err := registerProtocol(); err != nil {
+	if err := registerProtocol(*configPath); err != nil {
 		fmt.Fprintln(os.Stderr, "maillens: register protocol:", err)
+	}
+
+	if !*install && !*remove && !*once {
+		lock, acquired, lockErr := instance.Acquire(`Local\MailLens.Server`)
+		if lockErr != nil {
+			return lockErr
+		}
+		if !acquired {
+			return handleExistingInstance(*port)
+		}
+		defer lock.Release()
 	}
 
 	application, err := app.Build(*configPath, app.WithVersion(version))
@@ -77,12 +99,31 @@ func run() error {
 		if err := installAutostart(application); err != nil {
 			return err
 		}
+		if err := installScheduledTask(*configPath); err != nil {
+			fmt.Fprintln(os.Stderr, "maillens: scheduled task:", err)
+			fmt.Println("Автозапуск установлен, задача при разблокировке не создана.")
+			return nil
+		}
+		if err := startMenuShortcut(); err != nil {
+			fmt.Fprintln(os.Stderr, "maillens: start menu shortcut:", err)
+		}
+		// The task covers logon and unlock, so the Startup shortcut would
+		// only start a second copy at logon.
+		if err := platform.RemoveShortcut(startupDir); err != nil {
+			fmt.Fprintln(os.Stderr, "maillens: remove startup shortcut:", err)
+		}
 		fmt.Println("Автозапуск установлен.")
 		return nil
 	}
 	if *remove {
 		if err := platform.RemoveShortcut(startupDir); err != nil {
 			return err
+		}
+		if err := removeScheduledTask(); err != nil {
+			fmt.Fprintln(os.Stderr, "maillens: scheduled task:", err)
+		}
+		if err := removeStartMenuShortcut(); err != nil {
+			fmt.Fprintln(os.Stderr, "maillens: start menu shortcut:", err)
 		}
 		fmt.Println("Автозапуск удалён.")
 		return nil
@@ -111,6 +152,11 @@ func run() error {
 	listener, err := server.Listen(*port)
 	if err != nil {
 		application.Log(err.Error())
+		base := resolveBaseURL(*port)
+		if waitForServer(base, 5*time.Second) {
+			focusMailLens([]string{"maillens://open?url=" + url.QueryEscape(base)})
+			return nil
+		}
 		return err
 	}
 	actualPort := server.Port()
@@ -118,9 +164,30 @@ func run() error {
 	url := fmt.Sprintf("http://127.0.0.1:%d/", actualPort)
 	application.Log("serving " + url)
 	fmt.Println("Открыто:", url)
-	if !*noBrowser && application.Config().OpenBrowser {
-		openBrowser(url)
+
+	statePath := uistate.Path()
+	executable, _ := os.Executable()
+	if writeErr := uistate.Write(statePath, uistate.State{
+		BaseURL: url,
+		PID:     os.Getpid(),
+		Config:  *configPath,
+		Exe:     executable,
+		Version: version,
+	}); writeErr != nil {
+		application.Log("ui state: " + writeErr.Error())
 	}
+	defer func() { _ = uistate.Remove(statePath) }()
+
+	if !*noBrowser && application.Config().OpenBrowser {
+		// A restarted server must focus the window left from the previous
+		// process instead of opening a second one.
+		if !focusExistingWindow() {
+			openBrowser(url)
+		}
+	}
+
+	loopCtx, stopLoop := context.WithCancel(context.Background())
+	defer stopLoop()
 
 	go func() {
 		if _, runErr := application.RunOnce(context.Background(), false, false); runErr != nil &&
@@ -129,34 +196,9 @@ func run() error {
 		}
 	}()
 
-	// Periodic collection follows the configured interval: the scheduler asks
-	// the app how long is left until the next run, so a two minute interval
-	// really runs every two minutes. Settings changes and finished runs wake
-	// the scheduler immediately.
-	go func() {
-		for {
-			wait := application.NextRunDelay()
-			if wait < 0 {
-				wait = time.Hour
-			}
-			if wait < time.Second {
-				wait = time.Second
-			}
-			timer := time.NewTimer(wait)
-			select {
-			case <-timer.C:
-			case <-application.WakeCh():
-				timer.Stop()
-				continue
-			}
-			if !application.Due() {
-				continue
-			}
-			if err := application.RunAsync(false); err != nil && !errors.Is(err, httpapi.ErrBusy) {
-				application.Log("periodic run: " + err.Error())
-			}
-		}
-	}()
+	// One scheduler for the desktop: it asks the app how long is left until
+	// the next run, so the configured interval is honoured exactly.
+	go schedule.Loop(loopCtx, application)
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- server.Serve(listener) }()
@@ -176,14 +218,85 @@ func run() error {
 }
 
 // serverRunning reports whether a MailLens server already owns the local port.
+// serverRunning reports whether a MailLens server already owns base.
+//
+// The body is checked, not just the status: another local service on the same
+// port must not make the launcher focus a random browser window.
 func serverRunning(base string) bool {
-	client := http.Client{Timeout: time.Second}
-	response, err := client.Get(base + "health")
+	client := http.Client{Timeout: 1500 * time.Millisecond}
+	response, err := client.Get(strings.TrimRight(base, "/") + "/health")
 	if err != nil {
 		return false
 	}
 	defer response.Body.Close()
-	return response.StatusCode == http.StatusOK
+	if response.StatusCode != http.StatusOK {
+		return false
+	}
+	var health struct {
+		App string `json:"app"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&health); err != nil {
+		return false
+	}
+	return health.App == "MailLens"
+}
+
+// waitForServer polls base until a MailLens server answers or timeout expires.
+func waitForServer(base string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if serverRunning(base) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+// focusTarget extracts the loopback URL from a maillens:// argument.
+func focusTarget(args []string) string {
+	for _, arg := range args {
+		parsed, err := url.Parse(arg)
+		if err != nil || parsed.Scheme != "maillens" {
+			continue
+		}
+		if raw := parsed.Query().Get("url"); isLoopbackURL(raw) {
+			return raw
+		}
+	}
+	return ""
+}
+
+// resolveBaseURL prefers the address published by the running server.
+func resolveBaseURL(port int) string {
+	if state, err := uistate.Read(uistate.Path()); err == nil && state.BaseURL != "" {
+		return state.BaseURL
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d/", port)
+}
+
+// launchUI serializes focus and open requests.
+//
+// Two quick clicks otherwise both see "no window" and each opens one. The
+// second launcher waits for the first to create its window, then focuses it.
+func launchUI(args []string) {
+	lock, acquired, err := instance.Acquire(`Local\MailLens.Launcher`)
+	if err == nil && acquired {
+		defer lock.Release()
+	}
+	focusMailLens(args)
+}
+
+// handleExistingInstance focuses the server that already holds the lock.
+func handleExistingInstance(port int) error {
+	base := resolveBaseURL(port)
+	if !waitForServer(base, 10*time.Second) {
+		return fmt.Errorf("maillens: another instance is running but did not answer on %s", base)
+	}
+	focusMailLens([]string{"maillens://open?url=" + url.QueryEscape(base)})
+	return nil
 }
 
 // openBrowser opens the digest in a standalone Edge/Chrome window when those

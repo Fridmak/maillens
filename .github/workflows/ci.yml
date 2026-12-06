@@ -1,13 +1,19 @@
 name: CI
 
-# Runs on every change to the protected branches and on pull requests. The
-# release workflow calls this file as a reusable workflow, so a tag is gated by
-# exactly the same checks as a pull request.
+# Runs on every change to the protected branches, on pull requests and once a
+# week on the default branch. The release workflow calls this file as a
+# reusable workflow, so a tag is gated by exactly the same checks as a pull
+# request.
 on:
   push:
     branches: [main, develop, mobile]
   pull_request:
     branches: [main, develop, mobile]
+  # Weekly sweep: the pinned scanners and the module graph age even when
+  # nothing is pushed. A scheduled run reports a broken toolchain or a new
+  # advisory before the next release.
+  schedule:
+    - cron: "17 5 * * 1"
   workflow_dispatch:
   workflow_call:
 
@@ -15,11 +21,11 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same ref cancels an older run. Tags and releases are
-# never cancelled by a branch push because the group includes the ref.
+# A newer push to the same ref cancels an older run. A tag run is never
+# cancelled: it publishes a release, so it must finish or fail on its own.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   # Fail instead of silently downloading a different toolchain than go.mod.
@@ -102,11 +108,11 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
-  # Stage 3: static analysis, vulnerabilities and secret scanning. Findings are
-  # evidence for the quality gate; only tool crashes fail this job. staticcheck
-  # is a lint check, so its findings do fail here.
+  # Stage 3: static analysis, vulnerabilities and secret scanning on Linux.
+  # Findings are evidence for the quality gate; only tool crashes fail this
+  # job. staticcheck is a lint check, so its findings do fail here.
   security:
-    name: Security scans
+    name: Security scans (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     needs: checks
@@ -171,7 +177,8 @@ jobs:
       - name: Run gitleaks
         # --exit-code 0 keeps findings as evidence. The gate parses the SARIF
         # and fails on any leak; a tool crash still fails this step. The config
-        # allowlists test fixtures and masked documentation examples.
+        # allowlists the exact fake credentials used by tests and docs, not
+        # whole files.
         run: |
           gitleaks git --no-banner --redact --exit-code 0 \
             --config .gitleaks.toml \
@@ -179,7 +186,6 @@ jobs:
             --report-path artifacts/security/gitleaks.sarif .
 
       - name: Upload SARIF to code scanning (optional)
-        # Private repositories need GitHub Code Security for code scanning.
         # Leave the repository variable unset to keep the artifact-only mode.
         if: vars.ENABLE_CODE_SCANNING == 'true'
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
@@ -196,14 +202,22 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
-  # Stage 4: the only place that decides whether thresholds are met. It reads
-  # the artifacts produced above and fails closed when anything is missing.
-  quality:
-    name: Quality gate
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: [test, security]
-    if: always()
+  # Stage 3b: the same static analysis on Windows. Files behind the `windows`
+  # build tag (cmd/maillens/focus_windows.go, the toast and autostart code) are
+  # invisible to a Linux run, so a gosec job on ubuntu never sees them. Here the
+  # native GOOS is windows and the Win32 code is analyzed and compiled.
+  #
+  # Unlike the Linux job this one is not advisory: gosec is limited to high
+  # severity findings with at least medium confidence and fails the job on any of
+  # them, so a HIGH finding blocks the quality gate and the release. The
+  # confidence floor is medium, not high, on purpose: G115 in focus_windows.go
+  # is Severity HIGH with Confidence MEDIUM, so `-confidence high` would hide
+  # exactly the finding this job exists for.
+  security-windows:
+    name: Security scans (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    needs: checks
     permissions:
       contents: read
     steps:
@@ -211,6 +225,74 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Install pinned scanners
+        shell: bash
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run go vet
+        shell: bash
+        run: go vet ./...
+
+      - name: Run staticcheck
+        shell: bash
+        run: staticcheck ./...
+
+      - name: Run gosec on the Windows build
+        # No -no-fail here: the step itself fails on a high severity finding,
+        # and the quality gate also reads the report. `-confidence medium`
+        # keeps G115 (HIGH severity, MEDIUM confidence) in scope.
+        shell: bash
+        run: |
+          mkdir -p artifacts/security-windows
+          gosec -tests=false -severity high -confidence medium \
+            -fmt sarif -out artifacts/security-windows/gosec-windows.sarif ./...
+
+      - name: Upload the Windows gosec report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: security-results-windows
+          path: artifacts/security-windows
+          retention-days: 14
+          if-no-files-found: warn
+
+  # Stage 4: the only place that decides whether thresholds are met. It reads
+  # the artifacts produced above and fails closed when anything is missing.
+  quality:
+    name: Quality gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [test, security, security-windows]
+    if: always()
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fail on a broken checkout
+        # Every step below runs with `if: always()` so the summary is written
+        # even when an upstream job failed. Without this guard a failed
+        # checkout would surface as "cannot read profile: ..." and hide the
+        # real cause.
+        if: steps.checkout.outcome != 'success'
+        run: |
+          echo "::error title=Checkout failed::The repository checkout failed, so the quality gate cannot run scripts/ci/quality.py. This is a pipeline failure, not a threshold failure; fix the checkout step above and re-run."
+          exit 1
 
       - name: Download test artifacts
         if: always()
@@ -226,23 +308,33 @@ jobs:
           name: security-results
           path: artifacts/security
 
+      - name: Download Windows security artifacts
+        if: always()
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: security-results-windows
+          path: artifacts/security-windows
+
       - name: Enforce thresholds
         # Always write the summary, even when an upstream job failed.
         if: always()
         env:
           TEST_JOB_RESULT: ${{ needs.test.result }}
           SECURITY_JOB_RESULT: ${{ needs.security.result }}
+          WINDOWS_JOB_RESULT: ${{ needs.security-windows.result }}
         run: >
           python3 scripts/ci/quality.py
           --test-summary artifacts/test/test-summary.json
           --coverage artifacts/test/coverage.out
           --gosec artifacts/security/gosec.sarif
+          --gosec-windows artifacts/security-windows/gosec-windows.sarif
           --govulncheck artifacts/security/govulncheck.json
           --govulncheck-exit artifacts/security/govulncheck.exit
           --gitleaks artifacts/security/gitleaks.sarif
           --min-coverage 80
           --test-job-result "$TEST_JOB_RESULT"
           --security-job-result "$SECURITY_JOB_RESULT"
+          --windows-job-result "$WINDOWS_JOB_RESULT"
           --summary "$GITHUB_STEP_SUMMARY"
 
   # Stage 5: cross-compile the server for Linux and Windows. The build script

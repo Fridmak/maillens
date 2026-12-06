@@ -148,6 +148,7 @@ type State struct {
 // Digest is the content of digest.json consumed by the page.
 type Digest struct {
 	Generated   string         `json:"generated"`
+	Updated     string         `json:"updated,omitempty"`
 	Revision    int            `json:"revision"`
 	Complete    bool           `json:"complete"`
 	Scanned     int            `json:"scanned"`

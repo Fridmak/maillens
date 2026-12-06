@@ -24,8 +24,11 @@ import (
 	"github.com/Fridmak/maillens/internal/notify"
 	"github.com/Fridmak/maillens/internal/platform"
 	"github.com/Fridmak/maillens/internal/prompt"
+	"github.com/Fridmak/maillens/internal/runstate"
+	"github.com/Fridmak/maillens/internal/schedule"
 	"github.com/Fridmak/maillens/internal/secrets"
 	"github.com/Fridmak/maillens/internal/state"
+	"github.com/Fridmak/maillens/internal/timewindow"
 	"github.com/Fridmak/maillens/internal/web"
 )
 
@@ -62,9 +65,8 @@ type App struct {
 	dialMailbox  func(ctx context.Context) (digest.Mailbox, error)
 	logPath      string
 	historyLimit int
-	attemptMu    sync.Mutex
-	lastFailure  time.Time
-	lastAttempt  time.Time
+	location     *time.Location
+	runState     *runstate.Store
 	wake         chan struct{}
 }
 
@@ -73,6 +75,7 @@ type options struct {
 	model        digest.Model
 	notifier     notify.Notifier
 	now          func() time.Time
+	location     *time.Location
 	renderer     digest.Renderer
 	instructions func() (string, error)
 	dialMailbox  func(ctx context.Context) (digest.Mailbox, error)
@@ -104,6 +107,14 @@ func WithNotifier(notifier notify.Notifier) Option {
 // WithClock replaces the clock.
 func WithClock(now func() time.Time) Option {
 	return func(o *options) { o.now = now }
+}
+
+// WithLocation sets the user's time zone.
+//
+// An empty or nil value falls back to the platform zone. Android passes the
+// device zone explicitly because Go reports time.Local as UTC there.
+func WithLocation(location *time.Location) Option {
+	return func(o *options) { o.location = location }
 }
 
 // WithVersion sets the version reported by /health.
@@ -210,6 +221,12 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 			UsageLog:   filepath.Join(dataDir, "usage.log"),
 		},
 	}
+	stateStore, stateErr := runstate.Open(filepath.Join(dataDir, "run-state.json"),
+		func() time.Time { return application.now() })
+	application.runState = stateStore
+	if stateErr != nil {
+		application.Log("run state: " + stateErr.Error())
+	}
 
 	journalStore, err := sqlite.Open(application.dbPath)
 	if err != nil {
@@ -250,6 +267,23 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 	if custom.now != nil {
 		application.now = custom.now
 	}
+	location := custom.location
+	if zone := strings.TrimSpace(cfg.TimeZone); zone != "" {
+		loaded, err := time.LoadLocation(zone)
+		if err != nil {
+			return nil, fmt.Errorf("app: time zone %q: %w", zone, err)
+		}
+		location = loaded
+	}
+	if location == nil {
+		location = time.Local
+	}
+	application.location = location
+	if last := usageLastRun(application.paths.UsageJSON); !last.IsZero() {
+		if err := application.runState.Seed(last); err != nil {
+			application.Log("run state: " + err.Error())
+		}
+	}
 	instructions := custom.instructions
 	if instructions == nil {
 		path := application.promptPath
@@ -257,7 +291,12 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 	}
 	renderer := custom.renderer
 	if renderer == nil {
-		renderer = web.RenderDigest
+		renderer = func(d domain.Digest, history []domain.HistoryEntry) string {
+			return web.RenderDigestAt(d, history, web.Presenter{
+				Location: application.location,
+				Now:      application.now(),
+			})
+		}
 	}
 	parseItems := custom.parseItems
 	if parseItems == nil {
@@ -575,7 +614,11 @@ func (a *App) Digest() (domain.Digest, error) {
 		return domain.Digest{}, err
 	}
 	cutoff := strings.TrimSpace(a.configSnapshot().CutoffDate)
-	items := digest.FilterByCutoff(current.Items, cutoff)
+	window, err := a.Window()
+	if err != nil {
+		return domain.Digest{}, err
+	}
+	items := digest.FilterByWindow(current.Items, window)
 	if cutoff != "" {
 		current.Note = cutoffNote(current.Note, cutoff, len(items))
 	} else {
@@ -627,12 +670,50 @@ func cutoffNote(existing, cutoff string, visible int) string {
 
 // MarkRead moves one card into the processed journal.
 func (a *App) MarkRead(uid string) (digest.MarkResult, error) {
-	return a.service.MarkRead(context.Background(), uid, a.paths, a.historyLimit)
+	window, err := a.Window()
+	if err != nil {
+		return digest.MarkResult{}, err
+	}
+	return a.service.MarkRead(context.Background(), uid, a.paths, window, a.historyLimit)
+}
+
+// MarkManyRead moves the selected cards into the processed journal.
+//
+// The selection comes from the page and is intersected with the visible cards
+// and the current time window, so a stale page cannot hide mail the user did
+// not see.
+func (a *App) MarkManyRead(uids []string, revision int) (digest.MarkResult, error) {
+	window, err := a.Window()
+	if err != nil {
+		return digest.MarkResult{}, err
+	}
+	return a.service.MarkManyRead(context.Background(), a.paths, digest.MarkRequest{
+		UIDs:     uids,
+		Revision: revision,
+		Window:   window,
+	}, a.historyLimit)
 }
 
 // MarkAllRead moves every current card into the processed journal.
+//
+// Deprecated: the page sends an explicit selection to MarkManyRead.
 func (a *App) MarkAllRead() (digest.MarkResult, error) {
-	return a.service.MarkAllRead(context.Background(), a.paths, a.historyLimit)
+	window, err := a.Window()
+	if err != nil {
+		return digest.MarkResult{}, err
+	}
+	current, err := a.Digest()
+	if err != nil {
+		return digest.MarkResult{}, err
+	}
+	uids := make([]string, 0, len(current.Items))
+	for _, item := range current.Items {
+		uids = append(uids, item.UID)
+	}
+	return a.service.MarkManyRead(context.Background(), a.paths, digest.MarkRequest{
+		UIDs:   uids,
+		Window: window,
+	}, a.historyLimit)
 }
 
 // RunOnce performs one digest run guarded by the lock and interval.
@@ -649,7 +730,7 @@ func (a *App) RunOnce(ctx context.Context, dryRun, force bool) (digest.Result, e
 		return digest.Result{}, fmt.Errorf("app: lock: %w", err)
 	}
 	defer func() { _ = lock.Release() }()
-	a.markAttempt(a.now())
+	a.markAttempt()
 
 	stopHeartbeat := make(chan struct{})
 	defer close(stopHeartbeat)
@@ -668,15 +749,22 @@ func (a *App) RunOnce(ctx context.Context, dryRun, force bool) (digest.Result, e
 		}
 	}()
 
+	window, err := a.windowFor(cfg)
+	if err != nil {
+		a.markFailure(err)
+		a.Log(fmt.Sprintf("run failed: %v", err))
+		return digest.Result{}, err
+	}
+
 	deps := a.baseDeps
 	deps.Model = a.modelFor(cfg)
 	service := digest.New(deps)
 
 	result, err := service.Run(ctx, digest.RunOptions{
 		Paths:      a.paths,
-		Since:      a.since(cfg),
+		Window:     window,
 		Limit:      cfg.EffectiveMaxEmails(),
-		Cutoff:     strings.TrimSpace(cfg.CutoffDate),
+		Cutoff:     window.DisplayCutoff(),
 		DailyLimit: cfg.DailyEmailLimit,
 		BodyChars:  cfg.BodyChars,
 		DryRun:     dryRun,
@@ -684,7 +772,7 @@ func (a *App) RunOnce(ctx context.Context, dryRun, force bool) (digest.Result, e
 		DigestURL:  a.DigestURL(),
 	})
 	if err != nil {
-		a.markFailure()
+		a.markFailure(err)
 		a.Log(fmt.Sprintf("run failed: %v", err))
 		return digest.Result{}, err
 	}
@@ -771,19 +859,16 @@ func (a *App) tooSoon(cfg config.Config) bool {
 	if cfg.MinIntervalMinutes <= 0 {
 		return false
 	}
-	last := a.lastAttemptAt()
-	if last.IsZero() {
-		return false
-	}
-	return a.now().Sub(last) < time.Duration(cfg.MinIntervalMinutes)*time.Minute
+	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
+	return !schedule.Due(a.runState.Snapshot(), interval, a.now())
 }
 
 // Due reports whether a periodic run should start now.
 //
 // A non-positive interval disables periodic runs. While a run is active the
-// scheduler waits for it to finish, and after a failed run it waits
-// failureBackoff, so a broken mailbox or API key is not retried on every
-// scheduler tick.
+// scheduler waits for it to finish; after a failed run the schedule package
+// applies its backoff, so a broken mailbox or API key is not retried on every
+// tick.
 func (a *App) Due() bool {
 	cfg := a.configSnapshot()
 	if cfg.MinIntervalMinutes <= 0 {
@@ -792,10 +877,8 @@ func (a *App) Due() bool {
 	if a.RunActive() {
 		return false
 	}
-	if a.failedRecently(failureBackoff) {
-		return false
-	}
-	return !a.tooSoon(cfg)
+	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
+	return schedule.Due(a.runState.Snapshot(), interval, a.now())
 }
 
 // NextRunDelay reports how long the scheduler should wait before asking again.
@@ -810,54 +893,42 @@ func (a *App) NextRunDelay() time.Duration {
 	if a.RunActive() {
 		return 10 * time.Second
 	}
-	if a.failedRecently(failureBackoff) {
-		a.attemptMu.Lock()
-		remaining := failureBackoff - a.now().Sub(a.lastFailure)
-		a.attemptMu.Unlock()
-		if remaining < 0 {
-			remaining = 0
-		}
-		return remaining
-	}
-	last := a.lastAttemptAt()
-	if last.IsZero() {
-		return 0
-	}
-	remaining := time.Duration(cfg.MinIntervalMinutes)*time.Minute - a.now().Sub(last)
-	if remaining < 0 {
-		return 0
-	}
-	return remaining
+	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
+	return schedule.Delay(a.runState.Snapshot(), interval, a.now())
 }
 
-// lastAttemptAt reports when the last digest run started.
+// Run starts one periodic run for schedule.Loop.
+func (a *App) Run() error {
+	return a.RunAsync(false)
+}
+
+// markAttempt records the start of a run in the durable state file.
+func (a *App) markAttempt() {
+	if err := a.runState.Attempt(); err != nil {
+		a.Log("run state: " + err.Error())
+	}
+}
+
+// markFailure records a failed run so the scheduler backs off.
+func (a *App) markFailure(runErr error) {
+	if err := a.runState.Failure(runErr); err != nil {
+		a.Log("run state: " + err.Error())
+	}
+}
+
+// markSuccess records a completed run and clears the failure backoff.
+func (a *App) markSuccess() {
+	if err := a.runState.Success(); err != nil {
+		a.Log("run state: " + err.Error())
+	}
+}
+
+// usageLastRun reports the completion time stored by older versions.
 //
-// The timestamp is kept in memory and seeded from usage.json, because a run
-// that finds no new mail does not rewrite usage and must not be treated as
-// overdue. Without this, an empty mailbox would make the scheduler retry as
-// fast as it can.
-func (a *App) lastAttemptAt() time.Time {
-	a.attemptMu.Lock()
-	defer a.attemptMu.Unlock()
-	if a.lastAttempt.IsZero() {
-		a.lastAttempt = a.lastRunAt()
-	}
-	return a.lastAttempt
-}
-
-// markAttempt records the start of a digest run.
-func (a *App) markAttempt(at time.Time) {
-	a.attemptMu.Lock()
-	a.lastAttempt = at
-	a.attemptMu.Unlock()
-}
-
-// failureBackoff is how long the scheduler waits after a failed run.
-const failureBackoff = 5 * time.Minute
-
-// lastRunAt reports the completion time of the last successful run.
-func (a *App) lastRunAt() time.Time {
-	payload, err := os.ReadFile(a.paths.UsageJSON)
+// It is used once, to seed the durable run state on an upgrade: before
+// run-state.json existed, usage.json was the only record of a check.
+func usageLastRun(path string) time.Time {
+	payload, err := os.ReadFile(path)
 	if err != nil {
 		return time.Time{}
 	}
@@ -874,36 +945,21 @@ func (a *App) lastRunAt() time.Time {
 	return last
 }
 
-// markFailure remembers a failed run so the scheduler backs off.
-func (a *App) markFailure() {
-	a.attemptMu.Lock()
-	a.lastFailure = a.now()
-	a.attemptMu.Unlock()
+// windowFor resolves the configured mail window in the user's location.
+func (a *App) windowFor(cfg config.Config) (timewindow.Window, error) {
+	return timewindow.Resolve(a.now(), a.location, cfg.CutoffDate, cfg.EffectiveDaysBack())
 }
 
-// markSuccess clears the failure backoff after a completed run.
-func (a *App) markSuccess() {
-	a.attemptMu.Lock()
-	a.lastFailure = time.Time{}
-	a.attemptMu.Unlock()
+// Window resolves the current mail window with a fresh config snapshot.
+func (a *App) Window() (timewindow.Window, error) {
+	return a.windowFor(a.configSnapshot())
 }
 
-// failedRecently reports whether the last run failed less than window ago.
-func (a *App) failedRecently(window time.Duration) bool {
-	a.attemptMu.Lock()
-	defer a.attemptMu.Unlock()
-	return !a.lastFailure.IsZero() && a.now().Sub(a.lastFailure) < window
-}
-
-func (a *App) since(cfg config.Config) time.Time {
-	if cutoff, ok, err := cfg.CutoffTime(); err == nil && ok {
-		return cutoff
-	}
-	days := cfg.DaysBack
-	if days <= 0 {
-		days = 7
-	}
-	return a.now().AddDate(0, 0, -days)
+// Location returns the user's time zone used for dates and display.
+func (a *App) Location() *time.Location {
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	return a.location
 }
 
 // Log appends one line to dashboard.log, ignoring write errors.
@@ -935,13 +991,14 @@ func (a *App) NewServer() *httpapi.Server {
 		Contract:         prompt.Contract,
 		Digest:           a.Digest,
 		MarkRead:         a.MarkRead,
-		MarkAllRead:      a.MarkAllRead,
+		MarkManyRead:     a.MarkManyRead,
 		RunAsync:         a.RunAsync,
 		RunActive:        a.RunActive,
 		Selfcheck:        a.Selfcheck,
 		Favicon:          web.FaviconSVG,
 		CSS:              func() string { return web.CSS() },
 		Now:              a.now,
+		Location:         a.Location,
 		Logger:           a.Log,
 	})
 }
@@ -959,12 +1016,16 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 	} else {
 		add("config.json", true, "читается")
 	}
-	if cutoff, ok, err := cfg.CutoffTime(); err != nil {
-		add("Точка отсчёта", false, "не ISO-дата в config.json")
-	} else if !ok {
-		add("Точка отсчёта", true, "без ограничения")
+	if window, err := a.Window(); err != nil {
+		add("Окно поиска", false, err.Error())
 	} else {
-		add("Точка отсчёта", true, cutoff.Format("2006-01-02"))
+		detail := window.From.In(window.Location).Format("02.01.2006 15:04") + ", " + window.ZoneLabel()
+		if window.Mode == timewindow.ModeCutoff {
+			detail = "с " + detail
+		} else {
+			detail = fmt.Sprintf("%d дн., с %s", window.DaysBack, detail)
+		}
+		add("Окно поиска", true, detail)
 	}
 	add("Писем за запуск", true, fmt.Sprintf("лимит %d", cfg.EffectiveMaxEmails()))
 

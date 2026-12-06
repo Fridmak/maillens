@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/maildate"
 )
 
 // CSS level names used by digest.css and digest.js.
@@ -33,24 +34,8 @@ var monthsFull = [...]string{
 // address, matching the expression of the Python version.
 var fromPattern = regexp.MustCompile(`^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$`)
 
-// timeLayouts lists accepted input formats, most specific first.
-//
-// RFC 5322 allows a single-digit day and Gmail adds a trailing zone comment,
-// so several variants are needed around the standard layouts.
-var timeLayouts = []string{
-	time.RFC3339Nano,
-	"2006-01-02T15:04:05",
-	"2006-01-02 15:04:05",
-	"Mon, _2 Jan 2006 15:04:05 -0700",
-	"Mon, _2 Jan 2006 15:04:05 MST",
-	"_2 Jan 2006 15:04:05 -0700",
-	"_2 Jan 2006 15:04:05 MST",
-	time.RFC1123Z,
-	time.RFC1123,
-	time.RFC822Z,
-	time.RFC822,
-	"2006-01-02",
-}
+// timeLayouts is kept for the legacy parser documentation; all formats are
+// handled by internal/maildate.
 
 // sender is a From header split into a display name and an address.
 type sender struct {
@@ -130,49 +115,25 @@ func pluralRU(count int, one, few, many string) string {
 	}
 }
 
-// parseTime parses an RFC 3339, RFC 5322 or date-only value.
-//
-// A trailing timezone comment such as " (MSK)" is dropped first, because Gmail
-// adds it to Date headers. The second result is false when no layout matches.
-func parseTime(value string) (time.Time, bool) {
-	text := strings.TrimSpace(value)
-	if text == "" {
-		return time.Time{}, false
-	}
-	if end := strings.LastIndex(text, " ("); end > 0 && strings.HasSuffix(text, ")") {
-		text = strings.TrimSpace(text[:end])
-	}
-	for _, layout := range timeLayouts {
-		moment, err := time.Parse(layout, text)
-		if err == nil {
-			return moment, true
-		}
-	}
-	return time.Time{}, false
+// parseTimeAt parses a stored date, interpreting zone-less values in loc.
+func parseTimeAt(value string, loc *time.Location) (time.Time, bool) {
+	return maildate.Parse(value, loc)
 }
 
-// shortDate formats a message date for the collapsed card row.
-//
-// Formats: "сегодня 14:32", "вчера 09:10", "4 дек" within the current year and
-// "04.12.2025" otherwise. Unparseable values are returned trimmed to 16 runes,
-// matching the behavior of the Python version.
-func shortDate(value string) string {
-	return shortDateAt(value, time.Now())
-}
-
-// shortDateAt is shortDate with an explicit reference moment for the tests.
+// shortDateAt is shortDate with an explicit reference moment and zone.
 func shortDateAt(value string, now time.Time) string {
 	text := strings.TrimSpace(value)
 	if text == "" {
 		return ""
 	}
-	moment, ok := parseTime(text)
+	moment, ok := parseTimeAt(text, now.Location())
 	if !ok {
 		return truncateRunes(text, 16)
 	}
-	moment = moment.Local()
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	day := time.Date(moment.Year(), moment.Month(), moment.Day(), 0, 0, 0, 0, now.Location())
+	location := now.Location()
+	moment = moment.In(location)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, location)
+	day := time.Date(moment.Year(), moment.Month(), moment.Day(), 0, 0, 0, 0, location)
 	switch {
 	case day.Equal(today):
 		return "сегодня " + moment.Format("15:04")
@@ -190,38 +151,60 @@ func shortDateAt(value string, now time.Time) string {
 // The result looks like "4 декабря 2026, 09:10". Unparseable values are
 // returned trimmed to 16 runes, and empty values yield an empty string.
 func fullDateTime(value string) string {
+	return fullDateTimeAt(value, time.Local)
+}
+
+// fullDateTimeAt is fullDateTime in an explicit zone.
+func fullDateTimeAt(value string, loc *time.Location) string {
 	text := strings.TrimSpace(value)
 	if text == "" {
 		return ""
 	}
-	moment, ok := parseTime(text)
+	moment, ok := parseTimeAt(text, loc)
 	if !ok {
 		return truncateRunes(text, 16)
 	}
-	moment = moment.Local()
+	if loc == nil {
+		loc = time.Local
+	}
+	moment = moment.In(loc)
 	return fmt.Sprintf("%d %s %d, %s",
 		moment.Day(), monthsFull[moment.Month()-1], moment.Year(), moment.Format("15:04"))
 }
 
-// isoDate returns an RFC 3339 timestamp for the time element, or an empty
-// string when the value cannot be parsed.
-func isoDate(value string) string {
-	moment, ok := parseTime(value)
+// isoDateAt returns an RFC 3339 timestamp in UTC for the time element.
+//
+// The attribute is machine-readable, so it is always UTC regardless of the
+// user's zone. An unparseable value yields an empty string.
+func isoDateAt(value string, loc *time.Location) string {
+	moment, ok := parseTimeAt(value, loc)
 	if !ok {
 		return ""
 	}
-	return moment.Format(time.RFC3339)
+	return moment.UTC().Format(time.RFC3339)
 }
 
-// formatGenerated formats the digest generation timestamp for the hero line.
+// isoDate is isoDateAt in the platform zone.
+func isoDate(value string) string {
+	return isoDateAt(value, time.Local)
+}
+
+// formatGeneratedAt formats the digest generation timestamp for the hero line.
 //
-// An unparseable or empty value falls back to the current local time, because
-// the line always tells the user when the page was built.
-func formatGenerated(value string) string {
-	if moment, ok := parseTime(value); ok {
-		return moment.Local().Format("02.01.2006 15:04")
+// An empty value yields an empty string. A non-empty but unparseable value
+// yields an em dash: the line must not claim the page was built just now.
+func formatGeneratedAt(value string, loc *time.Location) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
 	}
-	return time.Now().Format("02.01.2006 15:04")
+	moment, ok := parseTimeAt(value, loc)
+	if !ok {
+		return "—"
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	return moment.In(loc).Format("02.01.2006 15:04")
 }
 
 // truncateRunes cuts value to at most limit runes without splitting UTF-8.

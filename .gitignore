@@ -50,3 +50,10 @@ mobile/android/app/libs/*.jar
 *.jks
 *.keystore
 credentials/
+
+# Generated Windows resource objects and temporary icon build output
+cmd/maillens/*.syso
+build/windows/*.syso
+
+# Scheduler state written next to config.json
+run-state.json

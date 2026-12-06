@@ -7,6 +7,7 @@
 package mobile
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -18,11 +19,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	// Android may not ship the IANA database, so embed it for LoadLocation.
+	_ "time/tzdata"
 
 	"github.com/Fridmak/maillens/internal/app"
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/httpapi"
 	"github.com/Fridmak/maillens/internal/notify"
+	"github.com/Fridmak/maillens/internal/schedule"
 	"github.com/Fridmak/maillens/internal/secrets"
 )
 
@@ -129,6 +133,7 @@ func StartVersioned(dataDir, timeZone string, offsetMinutes int, notifier Notifi
 		app.WithLenientConfig(),
 		app.WithNotifier(androidNotifier{notifier: notifier}),
 		app.WithClock(clock),
+		app.WithLocation(location),
 		app.WithVersion(version),
 	)
 	if err != nil {
@@ -188,38 +193,58 @@ func (a *App) configured() bool {
 
 // schedule starts a digest run when the configured interval has elapsed.
 //
-// The loop asks the app how long is left until the next run, so a two minute
-// interval is honoured instead of waiting for a fixed five minute tick. The
-// wake channel makes settings changes and finished runs take effect at once,
-// so the goroutine does not poll on a timer. A zero or negative interval
-// disables automatic runs. The goroutine stops when Stop closes the channel.
+// The shared loop asks the app how long is left until the next run, so a two
+// minute interval is honoured instead of waiting for a fixed tick. Settings
+// changes and finished runs wake it through the app channel, and a missing
+// configuration keeps it idle until the user fills the settings page.
 func (a *App) schedule() {
 	defer close(a.scheduleDone)
-	for {
-		wait := a.application.NextRunDelay()
-		if wait < 0 {
-			wait = time.Hour
-		}
-		if wait < time.Second {
-			wait = time.Second
-		}
-		timer := time.NewTimer(wait)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
 		select {
 		case <-a.stop:
-			timer.Stop()
-			return
-		case <-a.application.WakeCh():
-			timer.Stop()
-			continue
-		case <-timer.C:
+			cancel()
+		case <-ctx.Done():
 		}
-		if !a.configured() || !a.application.Due() {
-			continue
-		}
-		if err := a.application.RunAsync(false); err != nil && !errors.Is(err, httpapi.ErrBusy) {
-			a.application.Log("mobile periodic run: " + err.Error())
-		}
+	}()
+	schedule.Loop(ctx, scheduledApp{app: a})
+}
+
+// scheduledApp adapts the mobile instance to schedule.Controller.
+type scheduledApp struct {
+	app *App
+}
+
+// Due reports whether a run can start with the current configuration.
+func (s scheduledApp) Due() bool {
+	return s.app.configured() && s.app.application.Due()
+}
+
+// NextRunDelay reports the wait before the next check.
+//
+// An unconfigured instance retries in thirty seconds: saving the settings
+// also wakes the loop, and the short delay covers a password file that was
+// fixed outside the app.
+func (s scheduledApp) NextRunDelay() time.Duration {
+	if !s.app.configured() {
+		return 30 * time.Second
 	}
+	return s.app.application.NextRunDelay()
+}
+
+// WakeCh forwards the application wake-ups.
+func (s scheduledApp) WakeCh() <-chan struct{} {
+	return s.app.application.WakeCh()
+}
+
+// Run starts one background run.
+func (s scheduledApp) Run() error {
+	if err := s.app.application.RunAsync(false); err != nil && !errors.Is(err, httpapi.ErrBusy) {
+		s.app.application.Log("mobile periodic run: " + err.Error())
+		return err
+	}
+	return nil
 }
 
 // androidNotifier adapts the bound Java callback to the app notifier.

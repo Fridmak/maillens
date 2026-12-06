@@ -3,34 +3,29 @@
 package main
 
 import (
+	"context"
+	_ "embed"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
-	"unsafe"
+	"unicode/utf16"
+
+	"github.com/Fridmak/maillens/internal/psrun"
+	"github.com/Fridmak/maillens/internal/winwindow"
 )
 
+//go:embed maillens.ico
+var appIcon []byte
+
 var (
-	user32              = syscall.NewLazyDLL("user32.dll")
-	procEnumWindows     = user32.NewProc("EnumWindows")
-	procGetWindowTextW  = user32.NewProc("GetWindowTextW")
-	procIsWindowVisible = user32.NewProc("IsWindowVisible")
-	procSetForeground   = user32.NewProc("SetForegroundWindow")
-	procShowWindow      = user32.NewProc("ShowWindow")
-	procBringToTop      = user32.NewProc("BringWindowToTop")
-	procSwitchToWindow  = user32.NewProc("SwitchToThisWindow")
-	procGetForeground   = user32.NewProc("GetForegroundWindow")
-	procAttachInput     = user32.NewProc("AttachThreadInput")
-	procWindowPID       = user32.NewProc("GetWindowThreadProcessId")
-	kernel32            = syscall.NewLazyDLL("kernel32.dll")
-	procOpenProcess     = kernel32.NewProc("OpenProcess")
-	procProcessImage    = kernel32.NewProc("QueryFullProcessImageNameW")
-	procCloseHandle     = kernel32.NewProc("CloseHandle")
-	procFreeConsole     = kernel32.NewProc("FreeConsole")
-	focusFound          uintptr
+	kernel32        = syscall.NewLazyDLL("kernel32.dll")
+	procFreeConsole = kernel32.NewProc("FreeConsole")
 )
 
 // detachConsole releases the console window so the server keeps running
@@ -39,8 +34,12 @@ func detachConsole() {
 	procFreeConsole.Call()
 }
 
-// focusMailLens focuses the existing MailLens app window, or opens a new
-// app-mode window when none is visible.
+// focusMailLens raises an existing app window or opens one when none exists.
+//
+// A window is never opened merely because activation was refused: Windows can
+// block SetForegroundWindow for a background process, and opening a second
+// window in that case is the duplicate the user complained about. The window
+// flashes in the taskbar instead.
 func focusMailLens(args []string) {
 	// The protocol handler is a console binary; detach immediately so its
 	// console window does not steal focus from the app window.
@@ -75,94 +74,227 @@ func isLoopbackURL(raw string) bool {
 	}
 }
 
-// focusExistingWindow restores and raises the first visible window whose title
-// contains MailLens.
+// legacyTitleSuffix matches windows opened by versions before the marker was
+// unified. A browser tab always appends its own suffix, so an exact legacy
+// suffix still identifies our app window.
+const legacyTitleSuffix = " - MailLens"
+
+// focusExistingWindow restores and raises the MailLens app window.
+//
+// It reports true when a window was found, even if Windows refused to put it
+// in front: the caller must not open another window in that case.
 func focusExistingWindow() bool {
-	focusFound = 0
-	procEnumWindows.Call(focusWindowCallback, 0)
-	if focusFound == 0 {
+	windows, err := winwindow.Enumerate()
+	if err != nil {
 		return false
 	}
-	foreground, _, _ := procGetForeground.Call()
-	foregroundThread, _, _ := procWindowPID.Call(foreground, 0)
-	targetThread, _, _ := procWindowPID.Call(focusFound, 0)
-	attached := foregroundThread != 0 && targetThread != 0 && foregroundThread != targetThread
-	if attached {
-		procAttachInput.Call(foregroundThread, targetThread, 1)
+	target, ok := pickWindow(windows, winwindow.DefaultPolicy())
+	if !ok {
+		target, ok = pickWindow(windows, winwindow.Policy{TitleSuffix: legacyTitleSuffix})
 	}
-	procShowWindow.Call(focusFound, 9) // SW_RESTORE
-	procBringToTop.Call(focusFound)
-	procSetForeground.Call(focusFound)
-	procSwitchToWindow.Call(focusFound, 1)
-	if attached {
-		procAttachInput.Call(foregroundThread, targetThread, 0)
+	if !ok {
+		return false
 	}
-	// Windows may still refuse the foreground switch. If it did, the caller
-	// opens an app-mode window instead of silently doing nothing.
-	time.Sleep(80 * time.Millisecond)
-	current, _, _ := procGetForeground.Call()
-	return current == focusFound
+	switch winwindow.Activate(target) {
+	case winwindow.Focused, winwindow.Refused:
+		return true
+	default:
+		return false
+	}
 }
 
-var focusWindowCallback = syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
-	visible, _, _ := procIsWindowVisible.Call(hwnd)
-	if visible == 0 {
-		return 1
+// pickWindow filters and ranks the candidates of one policy.
+func pickWindow(windows []winwindow.Info, policy winwindow.Policy) (winwindow.Info, bool) {
+	candidates := make([]winwindow.Info, 0, len(windows))
+	for _, window := range windows {
+		if policy.Match(window) {
+			candidates = append(candidates, window)
+		}
 	}
-	buf := make([]uint16, 512)
-	length, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-	if length == 0 {
-		return 1
-	}
-	title := syscall.UTF16ToString(buf)
-	if !strings.Contains(title, "MailLens") && !strings.Contains(title, "Дайджест почты") {
-		return 1
-	}
-	if !isBrowserWindow(hwnd) {
-		return 1
-	}
-	focusFound = hwnd
-	return 0
-})
-
-// isBrowserWindow checks the window process so a console or editor titled
-// MailLens is never raised instead of the app window.
-func isBrowserWindow(hwnd uintptr) bool {
-	var pid uint32
-	procWindowPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-	if pid == 0 {
-		return false
-	}
-	handle, _, _ := procOpenProcess.Call(0x1000, 0, uintptr(pid)) // PROCESS_QUERY_LIMITED_INFORMATION
-	if handle == 0 {
-		return false
-	}
-	defer procCloseHandle.Call(handle)
-	buf := make([]uint16, 1024)
-	size := uint32(len(buf))
-	ok, _, _ := procProcessImage.Call(handle, 0,
-		uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
-	if ok == 0 {
-		return false
-	}
-	name := strings.ToLower(syscall.UTF16ToString(buf[:size]))
-	return strings.HasSuffix(name, `\msedge.exe`) || strings.HasSuffix(name, `\chrome.exe`)
+	return winwindow.Rank(candidates)
 }
 
-// registerProtocol adds a per-user maillens:// handler used by toast clicks.
-func registerProtocol() error {
+// scheduledTaskName is the per-user task that restarts MailLens after logon
+// and after the workstation is unlocked.
+const scheduledTaskName = "MailLens"
+
+// installScheduledTask registers the logon and unlock triggers.
+//
+// Creating a task for the current user usually works without elevation; when
+// Windows refuses it, the caller keeps the Startup shortcut and reports the
+// problem instead of failing the whole installation.
+func installScheduledTask(configPath string) error {
 	executable, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve executable: %w", err)
 	}
-	command := fmt.Sprintf(`"%s" --focus "%%1"`, executable)
+	absolute, err := filepath.Abs(configPath)
+	if err != nil {
+		return fmt.Errorf("resolve config path: %w", err)
+	}
+	configPath = absolute
+	if strings.TrimSpace(configPath) == "" {
+		return fmt.Errorf("config path is empty")
+	}
+	xml, err := scheduledTaskXML(executable, configPath)
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "maillens-task-*")
+	if err != nil {
+		return fmt.Errorf("create temp dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	path := filepath.Join(dir, "task.xml")
+	if err := os.WriteFile(path, encodeUTF16(xml), 0o600); err != nil {
+		return fmt.Errorf("write task xml: %w", err)
+	}
+	output, err := exec.Command("schtasks.exe", "/Create", "/TN", scheduledTaskName, "/XML", path, "/F").CombinedOutput() // #nosec G204 -- fixed binary, task name is a constant
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+// removeScheduledTask deletes the task, ignoring a missing one.
+func removeScheduledTask() error {
+	output, err := exec.Command("schtasks.exe", "/Delete", "/TN", scheduledTaskName, "/F").CombinedOutput() // #nosec G204 -- fixed binary, task name is a constant
+	if err != nil {
+		text := strings.ToLower(string(output))
+		if strings.Contains(text, "cannot find") || strings.Contains(text, "не удается найти") {
+			return nil
+		}
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+// scheduledTaskXML builds the task definition with logon and unlock triggers.
+func scheduledTaskXML(executable, configPath string) (string, error) {
+	user := os.Getenv("USERDOMAIN") + `\` + os.Getenv("USERNAME")
+	if strings.TrimSpace(os.Getenv("USERNAME")) == "" {
+		return "", fmt.Errorf("USERNAME is not set")
+	}
+	escape := func(value string) string {
+		replacer := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
+		return replacer.Replace(value)
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>MailLens background mail check</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>%s</UserId></LogonTrigger>
+    <SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>SessionUnlock</StateChange><UserId>%s</UserId></SessionStateChangeTrigger>
+  </Triggers>
+  <Principals><Principal id="Author"><UserId>%s</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>%s</Command><Arguments>--open --background --config "%s"</Arguments></Exec></Actions>
+</Task>
+`, escape(user), escape(user), escape(user), escape(executable), escape(configPath)), nil
+}
+
+// encodeUTF16 returns the XML as UTF-16LE with a byte order mark, which is what
+// schtasks expects for the /XML form.
+func encodeUTF16(text string) []byte {
+	runes := utf16.Encode([]rune(text))
+	out := make([]byte, 2+len(runes)*2)
+	out[0] = 0xFF
+	out[1] = 0xFE
+	for i, value := range runes {
+		binary.LittleEndian.PutUint16(out[2+i*2:], value)
+	}
+	return out
+}
+
+// The config path is recorded so a toast can start the server after a reboot
+// instead of opening a dead page.
+// startMenuShortcut registers MailLens in the Start menu.
+//
+// Flow Launcher and the Windows app list only show Start menu shortcuts, not
+// arbitrary executables. The shortcut points at the ASCII launcher and copies
+// the executable icon next to it, so neither the shortcut nor its icon depends
+// on a Cyrillic project path.
+func startMenuShortcut() error {
+	launcher, iconPath, err := launcherPaths()
+	if err != nil {
+		return err
+	}
+	programs := filepath.Join(os.Getenv("APPDATA"), `Microsoft\Windows\Start Menu\Programs`)
+	if strings.TrimSpace(os.Getenv("APPDATA")) == "" {
+		return fmt.Errorf("APPDATA is not set")
+	}
+	if err := os.MkdirAll(programs, 0o750); err != nil { // #nosec G703 -- per-user Start menu directory from APPDATA
+		return fmt.Errorf("create Start menu directory: %w", err)
+	}
+	shortcut := filepath.Join(programs, "MailLens.lnk")
+	if err := os.MkdirAll(filepath.Dir(iconPath), 0o750); err != nil {
+		return fmt.Errorf("create icon directory: %w", err)
+	}
+	if err := os.WriteFile(iconPath, appIcon, 0o644); err != nil {
+		return fmt.Errorf("write icon: %w", err)
+	}
+	script := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject WScript.Shell
+$link = $shell.CreateShortcut(%s)
+$link.TargetPath = "$env:SystemRoot\System32\cmd.exe"
+$link.Arguments = '/c "%s"'
+$link.WorkingDirectory = %s
+$link.IconLocation = %s
+$link.Description = 'MailLens'
+$link.WindowStyle = 7
+$link.Save()
+`,
+		psQuote(shortcut), launcher, psQuote(filepath.Dir(launcher)), psQuote(iconPath+",0"))
+	return psrun.Run(context.Background(), "powershell.exe", script)
+}
+
+// removeStartMenuShortcut deletes the Start menu entry.
+func removeStartMenuShortcut() error {
+	programs := filepath.Join(os.Getenv("APPDATA"), `Microsoft\Windows\Start Menu\Programs`)
+	path := filepath.Join(programs, "MailLens.lnk")
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) { // #nosec G703 -- fixed shortcut name under the user's Start menu
+		return fmt.Errorf("remove Start menu shortcut: %w", err)
+	}
+	return nil
+}
+
+// launcherPaths returns the ASCII launcher and icon locations.
+func launcherPaths() (launcher, icon string, err error) {
+	base := filepath.Join(os.Getenv("LOCALAPPDATA"), "MailLens")
+	if strings.TrimSpace(os.Getenv("LOCALAPPDATA")) == "" {
+		return "", "", fmt.Errorf("LOCALAPPDATA is not set")
+	}
+	return filepath.Join(base, "start.cmd"), filepath.Join(base, "maillens.ico"), nil
+}
+
+// psQuote wraps a value in a PowerShell single-quoted string.
+func psQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+// registerProtocol points the toast handler at this executable.
+//
+// The config path is recorded so a toast can start the server after a reboot
+// instead of opening a dead page.
+func registerProtocol(configPath string) error {
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable: %w", err)
+	}
+	command := fmt.Sprintf(`"%s" --focus --config "%s" "%%1"`, executable, configPath)
 	steps := [][]string{
 		{"add", `HKCU\Software\Classes\maillens`, "/ve", "/d", "URL:MailLens", "/f"},
 		{"add", `HKCU\Software\Classes\maillens`, "/v", "URL Protocol", "/d", "", "/f"},
 		{"add", `HKCU\Software\Classes\maillens\shell\open\command`, "/ve", "/d", command, "/f"},
 	}
 	for _, step := range steps {
-		output, err := exec.Command("reg.exe", step...).CombinedOutput()
+		output, err := exec.Command("reg.exe", step...).CombinedOutput() // #nosec G204 -- fixed binary, args are built from the executable path
 		if err != nil {
 			return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
 		}

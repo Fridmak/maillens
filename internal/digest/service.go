@@ -17,6 +17,8 @@ import (
 
 	"github.com/Fridmak/maillens/internal/domain"
 	"github.com/Fridmak/maillens/internal/journal"
+	"github.com/Fridmak/maillens/internal/maildate"
+	"github.com/Fridmak/maillens/internal/timewindow"
 )
 
 // Mailbox is the subset of the IMAP client used by the digest run.
@@ -107,7 +109,13 @@ func New(deps Deps) *Service {
 
 // RunOptions are the per-run settings resolved from config.
 type RunOptions struct {
-	Paths      Paths
+	Paths Paths
+	// Window is the resolved mail window in the user's time zone.
+	Window timewindow.Window
+	// Since is a legacy lower bound used when Window is not resolved.
+	//
+	// Deprecated: callers must set Window. The field stays for older tests
+	// and command-line callers that pass an explicit moment.
 	Since      time.Time
 	Limit      int
 	Cutoff     string
@@ -118,6 +126,24 @@ type RunOptions struct {
 	PageSize   int
 	BatchSize  int
 	DigestURL  string
+}
+
+// effectiveWindow prefers the resolved window and falls back to legacy fields.
+func (o RunOptions) effectiveWindow() timewindow.Window {
+	if o.Window.Valid() {
+		return o.Window
+	}
+	if o.Since.IsZero() && strings.TrimSpace(o.Cutoff) == "" {
+		return timewindow.Window{}
+	}
+	if !o.Since.IsZero() {
+		return timewindow.Window{From: o.Since, Location: time.Local, Mode: timewindow.ModeDays}
+	}
+	window, err := timewindow.Resolve(time.Now(), time.Local, o.Cutoff, 7)
+	if err != nil {
+		return timewindow.Window{}
+	}
+	return window
 }
 
 // Result summarises a finished run.
@@ -133,10 +159,12 @@ type Result struct {
 
 // MarkResult reports the outcome of a mark-as-read request.
 type MarkResult struct {
-	Left    int
-	Marked  int
-	Already bool
-	Item    domain.Item
+	Left     int
+	Marked   int
+	Already  int
+	Skipped  int
+	Revision int
+	Item     domain.Item
 }
 
 const (
@@ -162,6 +190,11 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		return Result{}, errors.New("digest: journal is not configured")
 	}
 	journalStore := s.deps.Journal
+	window := opts.effectiveWindow()
+	cutoff := window.DisplayCutoff()
+	if cutoff == "" {
+		cutoff = strings.TrimSpace(opts.Cutoff)
+	}
 
 	previous, err := readDigest(opts.Paths.DigestJSON)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -182,11 +215,14 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	if opts.Window.Valid() {
+		messages = selectWindow(messages, window)
+	}
 	pending := candidates - len(messages)
 	if pending < 0 {
 		pending = 0
 	}
-	previousVisible := filterByCutoff(previous.Items, opts.Cutoff)
+	previousVisible := filterWindow(previous.Items, window)
 	if opts.BodyChars > 0 {
 		for i := range messages {
 			messages[i].Body = truncateRunes(messages[i].Body, opts.BodyChars)
@@ -206,15 +242,15 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	if len(messages) == 0 {
 		note := "Новых писем нет."
 		if len(previous.Items) > 0 {
-			note += " Показан прошлый дайджест от " + formatShort(previous.Generated) + "."
+			note += " Показан прошлый дайджест от " + formatShort(previous.Generated, window.Location) + "."
 		}
 		history, err := s.history(ctx, journalStore, previous.Items)
 		if err != nil {
 			return Result{}, err
 		}
-		view := filterByCutoff(previous.Items, opts.Cutoff)
+		view := filterWindow(previous.Items, window)
 		d := domain.Digest{
-			Generated:   s.deps.Now().Format(time.RFC3339),
+			Generated:   s.deps.Now().UTC().Format(time.RFC3339),
 			Revision:    revision + 1,
 			Complete:    true,
 			Scanned:     previous.Scanned,
@@ -222,7 +258,7 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 			Total:       len(previous.Items),
 			Mode:        previous.Mode,
 			Source:      previous.Source,
-			Cutoff:      opts.Cutoff,
+			Cutoff:      cutoff,
 			Note:        note,
 			History:     history,
 			UIDValidity: uidValidity,
@@ -248,7 +284,7 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		}
 	}
 
-	generated := s.deps.Now()
+	generated := s.deps.Now().UTC()
 	result := Result{}
 	var all []domain.Item
 	pages := chunk(messages, opts.PageSize)
@@ -285,7 +321,7 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		view := filterByCutoff(merged, opts.Cutoff)
+		view := filterWindow(merged, window)
 		mode := s.modeLabel(source, opts, localOnly)
 		d := domain.Digest{
 			Generated:   generated.Format(time.RFC3339),
@@ -297,7 +333,7 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 			Total:       len(merged),
 			Mode:        mode,
 			Source:      source,
-			Cutoff:      opts.Cutoff,
+			Cutoff:      cutoff,
 			History:     history,
 			UIDValidity: uidValidity,
 			Items:       merged,
@@ -320,7 +356,7 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	view := filterByCutoff(all, opts.Cutoff)
+	view := filterWindow(all, window)
 	mode := s.modeLabel(source, opts, localOnly)
 	final := domain.Digest{
 		Generated:   generated.Format(time.RFC3339),
@@ -332,7 +368,7 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		Total:       len(all),
 		Mode:        mode,
 		Source:      source,
-		Cutoff:      opts.Cutoff,
+		Cutoff:      cutoff,
 		History:     history,
 		UIDValidity: uidValidity,
 		Items:       all,
@@ -366,13 +402,28 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	return result, nil
 }
 
-// MarkAllRead moves every current card into the processed journal in one
-// transaction and leaves an empty digest.
+// ErrStaleRevision means the digest changed between rendering and marking.
+var ErrStaleRevision = errors.New("digest: digest changed during the request")
+
+// MarkRequest selects cards to move into the processed journal.
+type MarkRequest struct {
+	// UIDs is the explicit selection sent by the page.
+	UIDs []string
+	// Revision guards against a digest rewritten after the page rendered.
+	//
+	// Zero disables the check, which keeps older callers working.
+	Revision int
+	// Window hides cards the user cannot see.
+	Window timewindow.Window
+}
+
+// MarkManyRead moves the selected cards into the processed journal.
 //
-// The journal write happens before the digest rewrite, so a failed transaction
-// keeps the cards visible. The operation is idempotent: an empty digest returns
-// Already with zero marked rows.
-func (s *Service) MarkAllRead(ctx context.Context, paths Paths, historyLimit int) (MarkResult, error) {
+// The selection is intersected with the cards visible in window, so a stale
+// page cannot mark mail hidden by the cutoff. Cards without a UID are skipped
+// instead of failing the whole transaction. The operation is idempotent:
+// repeating it reports Already and leaves the file untouched.
+func (s *Service) MarkManyRead(ctx context.Context, paths Paths, req MarkRequest, historyLimit int) (MarkResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.deps.Journal == nil {
@@ -382,47 +433,127 @@ func (s *Service) MarkAllRead(ctx context.Context, paths Paths, historyLimit int
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return MarkResult{}, fmt.Errorf("digest: read digest: %w", err)
 	}
-	if len(currentDigest.Items) == 0 {
-		return MarkResult{Left: 0, Already: true}, nil
+	if req.Revision != 0 && req.Revision != currentDigest.Revision {
+		return MarkResult{}, ErrStaleRevision
 	}
 
-	entries := make([]domain.HistoryEntry, 0, len(currentDigest.Items))
-	for _, item := range currentDigest.Items {
+	visible := filterWindow(currentDigest.Items, req.Window)
+	byUID := make(map[string]domain.Item, len(visible))
+	for _, item := range visible {
+		if uid := strings.TrimSpace(item.UID); uid != "" {
+			byUID[uid] = item
+		}
+	}
+	seen, err := s.deps.Journal.SeenUIDs(ctx)
+	if err != nil {
+		return MarkResult{}, fmt.Errorf("digest: seen uids: %w", err)
+	}
+
+	selected := make([]domain.Item, 0, len(req.UIDs))
+	visited := make(map[string]bool, len(req.UIDs))
+	already, skipped := 0, 0
+	for _, raw := range req.UIDs {
+		uid := strings.TrimSpace(raw)
+		if uid == "" || visited[uid] {
+			continue
+		}
+		visited[uid] = true
+		if seen[uid] {
+			already++
+			continue
+		}
+		item, ok := byUID[uid]
+		if !ok {
+			skipped++
+			continue
+		}
+		selected = append(selected, item)
+	}
+	result := MarkResult{
+		Left:     len(visible),
+		Already:  already,
+		Skipped:  skipped,
+		Revision: currentDigest.Revision,
+	}
+	if len(selected) == 0 {
+		return result, nil
+	}
+
+	entries := make([]domain.HistoryEntry, 0, len(selected))
+	for _, item := range selected {
 		entries = append(entries, item.ToHistory(s.deps.Now()))
 	}
 	marked, err := s.deps.Journal.AddProcessed(ctx, entries)
 	if err != nil {
-		return MarkResult{}, fmt.Errorf("digest: mark all: %w", err)
+		return MarkResult{}, fmt.Errorf("digest: mark selected: %w", err)
 	}
+	result.Marked = marked
+	result.Already += len(selected) - marked
 
-	history, err := s.history(ctx, s.deps.Journal, nil)
+	drop := make(map[string]bool, len(selected))
+	for _, item := range selected {
+		drop[item.UID] = true
+	}
+	remaining := make([]domain.Item, 0, len(currentDigest.Items))
+	for _, item := range currentDigest.Items {
+		if drop[item.UID] {
+			continue
+		}
+		remaining = append(remaining, item)
+	}
+	history, err := s.history(ctx, s.deps.Journal, remaining)
 	if err != nil {
 		return MarkResult{}, err
 	}
 	if historyLimit > 0 && len(history) > historyLimit {
 		history = history[:historyLimit]
 	}
-	currentDigest.Items = nil
+	currentDigest.Items = remaining
 	currentDigest.History = history
-	currentDigest.Total = 0
-	currentDigest.Scanned = 0
-	currentDigest.Target = 0
-	currentDigest.Note = ""
-	currentDigest.Complete = true
+	currentDigest.Total = len(remaining)
 	currentDigest.Revision++
-	currentDigest.Generated = s.deps.Now().Format(time.RFC3339)
-	if err := s.write(ctx, currentDigest, nil, history, RunOptions{
+	currentDigest.Updated = s.deps.Now().UTC().Format(time.RFC3339)
+	if len(remaining) == 0 {
+		currentDigest.Scanned = 0
+		currentDigest.Target = 0
+		currentDigest.Note = ""
+		currentDigest.Complete = true
+	}
+	view := filterWindow(remaining, req.Window)
+	if err := s.write(ctx, currentDigest, view, history, RunOptions{
 		Paths:  paths,
-		Cutoff: currentDigest.Cutoff,
+		Window: req.Window,
+		Cutoff: req.Window.DisplayCutoff(),
 	}, false); err != nil {
 		return MarkResult{}, err
 	}
-	return MarkResult{Left: 0, Marked: marked}, nil
+	result.Left = len(remaining)
+	result.Revision = currentDigest.Revision
+	return result, nil
+}
+
+// MarkAllRead moves every stored card into the processed journal.
+//
+// Deprecated: the page marks an explicit selection through MarkManyRead. This
+// wrapper stays for callers that intentionally clear the whole digest.
+func (s *Service) MarkAllRead(ctx context.Context, paths Paths, historyLimit int) (MarkResult, error) {
+	currentDigest, err := readDigest(paths.DigestJSON)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return MarkResult{}, fmt.Errorf("digest: read digest: %w", err)
+	}
+	uids := make([]string, 0, len(currentDigest.Items))
+	for _, item := range currentDigest.Items {
+		uids = append(uids, item.UID)
+	}
+	if len(uids) == 0 {
+		return MarkResult{Already: 1}, nil
+	}
+	return s.MarkManyRead(ctx, paths, MarkRequest{UIDs: uids}, historyLimit)
 }
 
 // MarkRead moves one card into the processed journal and rewrites the digest.
-// It is idempotent: a repeated call returns Already without duplicating the row.
-func (s *Service) MarkRead(ctx context.Context, uid string, paths Paths, historyLimit int) (MarkResult, error) {
+// It is idempotent: a repeated call reports Already without duplicating a row.
+func (s *Service) MarkRead(ctx context.Context, uid string, paths Paths, window timewindow.Window, historyLimit int) (MarkResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.deps.Journal == nil {
@@ -444,7 +575,7 @@ func (s *Service) MarkRead(ctx context.Context, uid string, paths Paths, history
 		if found, err := s.deps.Journal.Contains(ctx, uid); err != nil {
 			return MarkResult{}, err
 		} else if found {
-			return MarkResult{Left: len(currentDigest.Items), Already: true}, nil
+			return MarkResult{Left: len(currentDigest.Items), Already: 1}, nil
 		}
 		return MarkResult{}, fmt.Errorf("digest: mark %s: %w", uid, os.ErrNotExist)
 	}
@@ -467,11 +598,12 @@ func (s *Service) MarkRead(ctx context.Context, uid string, paths Paths, history
 	currentDigest.History = history
 	currentDigest.Total = len(remaining)
 	currentDigest.Revision++
-	currentDigest.Generated = s.deps.Now().Format(time.RFC3339)
-	view := filterByCutoff(remaining, currentDigest.Cutoff)
+	currentDigest.Updated = s.deps.Now().UTC().Format(time.RFC3339)
+	view := filterWindow(remaining, window)
 	if err := s.write(ctx, currentDigest, view, history, RunOptions{
 		Paths:  paths,
-		Cutoff: currentDigest.Cutoff,
+		Window: window,
+		Cutoff: window.DisplayCutoff(),
 	}, false); err != nil {
 		return MarkResult{}, err
 	}
@@ -539,7 +671,11 @@ func (s *Service) fetch(
 	if err != nil {
 		return nil, "", 0, fmt.Errorf("digest: select inbox: %w", err)
 	}
-	uids, err := mailbox.SearchUnseenSince(ctx, opts.Since)
+	since := opts.Since
+	if window := opts.effectiveWindow(); window.Valid() {
+		since = window.SearchFrom()
+	}
+	uids, err := mailbox.SearchUnseenSince(ctx, since)
 	if err != nil {
 		return nil, "", 0, fmt.Errorf("digest: search: %w", err)
 	}
@@ -728,22 +864,64 @@ func (s *Service) mustDaily(path string) int {
 	return count
 }
 
-func filterByCutoff(items []domain.Item, cutoff string) []domain.Item {
-	if cutoff == "" {
-		return append([]domain.Item{}, items...)
-	}
-	boundary, err := time.ParseInLocation("2006-01-02", cutoff, time.Local)
-	if err != nil {
+// FilterByWindow keeps the cards whose date falls inside window.
+//
+// Cards with an unparseable date stay visible: losing mail because a Date
+// header is broken would be worse than showing it.
+func FilterByWindow(items []domain.Item, window timewindow.Window) []domain.Item {
+	if !window.Valid() {
 		return append([]domain.Item{}, items...)
 	}
 	visible := make([]domain.Item, 0, len(items))
 	for _, item := range items {
-		moment, err := parseMailDate(item.Date)
-		if err != nil || !moment.Before(boundary) {
+		moment, ok := maildate.Parse(item.Date, window.Location)
+		if !ok || window.Contains(moment) {
 			visible = append(visible, item)
 		}
 	}
 	return visible
+}
+
+// filterWindow applies the window only when it hides stored cards.
+//
+// A rolling lookback limits fetching, not display: cards collected earlier
+// stay until the user marks them as read.
+func filterWindow(items []domain.Item, window timewindow.Window) []domain.Item {
+	if !window.FiltersDisplay() {
+		return append([]domain.Item{}, items...)
+	}
+	return FilterByWindow(items, window)
+}
+
+// selectWindow drops fetched messages outside the window before they reach
+// the model or the journal.
+func selectWindow(messages []domain.Message, window timewindow.Window) []domain.Message {
+	if !window.Valid() {
+		return messages
+	}
+	kept := make([]domain.Message, 0, len(messages))
+	for _, message := range messages {
+		if !window.Contains(message.Date) {
+			continue
+		}
+		kept = append(kept, message)
+	}
+	return kept
+}
+
+// filterByCutoff is the legacy string-based filter used by mark operations.
+//
+// Deprecated: callers should resolve a timewindow.Window and use
+// FilterByWindow, so the cutoff is interpreted in the user's zone.
+func filterByCutoff(items []domain.Item, cutoff string) []domain.Item {
+	if strings.TrimSpace(cutoff) == "" {
+		return append([]domain.Item{}, items...)
+	}
+	window, err := timewindow.Resolve(time.Now(), time.Local, cutoff, 7)
+	if err != nil {
+		return append([]domain.Item{}, items...)
+	}
+	return FilterByWindow(items, window)
 }
 
 // mergeItems keeps the fresh cards first and appends older cards that are
@@ -825,10 +1003,13 @@ func chunk[T any](values []T, size int) [][]T {
 	return result
 }
 
-func formatShort(value string) string {
+func formatShort(value string, location *time.Location) string {
 	moment, err := time.Parse(time.RFC3339, value)
 	if err != nil {
 		return value
+	}
+	if location != nil {
+		moment = moment.In(location)
 	}
 	return moment.Format("02.01.2006 15:04")
 }

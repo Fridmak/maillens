@@ -4,10 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/mail"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/Fridmak/maillens/internal/domain"
 )
@@ -96,17 +94,4 @@ func writeFile(path string, payload []byte) error {
 		return fmt.Errorf("digest: replace %s: %w", path, err)
 	}
 	return nil
-}
-
-// parseMailDate parses an RFC 5322 date with a few practical fallbacks.
-func parseMailDate(value string) (time.Time, error) {
-	if parsed, err := mail.ParseDate(value); err == nil {
-		return parsed, nil
-	}
-	for _, layout := range []string{time.RFC1123Z, time.RFC1123, time.RFC3339, "2 Jan 2006 15:04:05 -0700"} {
-		if parsed, err := time.Parse(layout, value); err == nil {
-			return parsed, nil
-		}
-	}
-	return time.Time{}, fmt.Errorf("digest: parse date %q", value)
 }

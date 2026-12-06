@@ -5,6 +5,10 @@ name: Android APK
 # to a tag, and it can also be started by hand. It probes for the Gradle
 # project first: before the mobile merge it reports "not present" and stays
 # green; after the merge the APK is built automatically on mobile changes.
+#
+# A pull request builds a debug APK only and receives no signing secrets. The
+# release keystore is passed only when the release workflow calls this file
+# with release: true.
 on:
   workflow_call:
     inputs:
@@ -14,7 +18,7 @@ on:
         type: string
         default: ""
       version_code:
-        description: "Android versionCode, a monotonically increasing integer"
+        description: "Android versionCode, derived from the release tag"
         required: false
         type: string
         default: ""
@@ -40,6 +44,7 @@ on:
       - scripts/android/**
       - .github/workflows/android.yml
   pull_request:
+    branches: [main, develop, mobile]
     paths:
       - mobile/**
       - scripts/android/**
@@ -48,17 +53,23 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch cancels an older build. A tag build is part
+# of a release and is never cancelled.
 concurrency:
   group: android-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 env:
   GOTOOLCHAIN: local
   NDK_VERSION: 27.2.12479018
+  BUILD_TOOLS_VERSION: "35.0.0"
+  # SHA-256 of the permanent release certificate. A release APK signed with any
+  # other key cannot update an existing installation, so the build fails.
+  RELEASE_CERT_SHA256: 069b46322676f59ea05bee61488d0d15b85bc35711c5f5ebc2d741e2cb88132f
 
 jobs:
   apk:
-    name: Build arm64 debug APK
+    name: Build arm64 APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -105,7 +116,7 @@ jobs:
         if: steps.probe.outputs.present == 'true'
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          packages: "platforms;android-35 build-tools;35.0.0 ndk;${{ env.NDK_VERSION }}"
+          packages: "platforms;android-35 build-tools;${{ env.BUILD_TOOLS_VERSION }} ndk;${{ env.NDK_VERSION }}"
           accept-android-sdk-licenses: true
 
       - name: Install gomobile
@@ -138,13 +149,15 @@ jobs:
 
       - name: Build the APK
         if: steps.probe.outputs.present == 'true'
+        # The signing values are empty unless this is a release build, so a
+        # debug build cannot pick up the release keystore by accident.
         env:
           VERSION_NAME: ${{ inputs.version_name }}
           VERSION_CODE: ${{ inputs.version_code }}
           ANDROID_KEYSTORE_PATH: ${{ inputs.release && format('{0}/maillens-release.jks', runner.temp) || '' }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ inputs.release && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ inputs.release && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ inputs.release && secrets.ANDROID_KEY_PASSWORD || '' }}
           MAILLENS_REQUIRE_RELEASE_SIGNING: ${{ inputs.release }}
         run: |
           echo "sdk.dir=$ANDROID_HOME" > mobile/android/local.properties
@@ -159,7 +172,7 @@ jobs:
             ./gradlew assembleDebug --no-daemon "${args[@]}"
           fi
 
-      - name: Collect the APK and checksum
+      - name: Collect the APK
         if: steps.probe.outputs.present == 'true'
         run: |
           if [ "${{ inputs.release }}" = "true" ]; then
@@ -175,11 +188,60 @@ jobs:
           fi
           mkdir -p dist
           cp "$apk" "dist/$name"
-          (
-            cd dist
-            sha256sum "$name" > "$name.sha256"
-          )
           echo "APK: $(du -h "dist/$name" | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify the signature and the manifest versions
+        # Only a release APK is checked: the debug key is regenerated on every
+        # runner, so its fingerprint is not stable.
+        if: steps.probe.outputs.present == 'true' && inputs.release
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          apk="dist/maillens-release.apk"
+          build_tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
+          apksigner="$build_tools/apksigner"
+          aapt2="$build_tools/aapt2"
+          for tool in "$apksigner" "$aapt2"; do
+            if [ ! -x "$tool" ]; then
+              echo "::error::$tool is missing; the Android build tools are not installed"
+              exit 1
+            fi
+          done
+
+          certs="$("$apksigner" verify --print-certs "$apk")"
+          printf '%s\n' "$certs"
+          digests=()
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then digests+=("$line"); fi
+          done < <(printf '%s\n' "$certs" | sed -n 's/^.*certificate SHA-256 digest: *//p')
+          if [ "${#digests[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one signing certificate, found ${#digests[@]}"
+            exit 1
+          fi
+          if [ "${digests[0]}" != "$RELEASE_CERT_SHA256" ]; then
+            echo "::error::The APK is signed with ${digests[0]}, expected $RELEASE_CERT_SHA256. An update signed with another key would be rejected by Android."
+            exit 1
+          fi
+
+          badging="$("$aapt2" dump badging "$apk")"
+          package_line="$(printf '%s\n' "$badging" | head -n 1)"
+          got_code="$(printf '%s\n' "$package_line" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")"
+          got_name="$(printf '%s\n' "$package_line" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
+          expected_name="${VERSION_NAME#v}"
+          if [ "$got_code" != "$VERSION_CODE" ] || [ "$got_name" != "$expected_name" ]; then
+            echo "::error::The APK reports versionName='$got_name' versionCode='$got_code', expected versionName='$expected_name' versionCode='$VERSION_CODE'"
+            exit 1
+          fi
+
+          {
+            echo "### Android release APK"
+            echo
+            echo "- versionName: \`$got_name\`"
+            echo "- versionCode: \`$got_code\`"
+            echo "- signer SHA-256: \`${digests[0]}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the APK
         if: steps.probe.outputs.present == 'true'

@@ -57,13 +57,14 @@ type Deps struct {
 	Contract         string
 	Digest           func() (domain.Digest, error)
 	MarkRead         func(uid string) (digest.MarkResult, error)
-	MarkAllRead      func() (digest.MarkResult, error)
+	MarkManyRead     func(uids []string, revision int) (digest.MarkResult, error)
 	RunAsync         func(force bool) error
 	RunActive        func() bool
 	Selfcheck        func(ctx context.Context, includeLLM bool) []Check
 	Favicon          func() []byte
 	CSS              func() string
 	Now              func() time.Time
+	Location         func() *time.Location
 	Logger           func(line string)
 }
 
@@ -80,6 +81,9 @@ type Server struct {
 func New(deps Deps) *Server {
 	if deps.Now == nil {
 		deps.Now = time.Now
+	}
+	if deps.Location == nil {
+		deps.Location = func() *time.Location { return time.Local }
 	}
 	if deps.Version == "" {
 		deps.Version = "1.0"
@@ -215,7 +219,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "digest is not available", http.StatusInternalServerError)
 		return
 	}
-	page := renderDigest(d)
+	page := renderDigest(d, web.NewPresenter(s.deps.Location(), s.deps.Now()))
 	writeHTML(w, page)
 }
 
@@ -620,25 +624,68 @@ func (s *Server) handleMarkAll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
-	if s.deps.MarkAllRead == nil {
+	if s.deps.MarkManyRead == nil {
 		writeJSON(w, map[string]string{"status": "mark is not configured"}, http.StatusNotImplemented)
+		return
+	}
+	var payload struct {
+		UIDs     []string `json:"uids"`
+		Revision int      `json:"revision"`
+	}
+	body := http.MaxBytesReader(w, r.Body, 256*1024)
+	if err := json.NewDecoder(body).Decode(&payload); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, map[string]string{"status": "bad request"}, http.StatusBadRequest)
+		return
+	}
+	uids := normalizeUIDs(payload.UIDs)
+	if len(uids) == 0 {
+		writeJSON(w, map[string]string{"status": "no uids"}, http.StatusBadRequest)
+		return
+	}
+	if len(uids) > maxMarkUIDs {
+		writeJSON(w, map[string]string{"status": "too many uids"}, http.StatusBadRequest)
 		return
 	}
 	if s.deps.RunActive != nil && s.deps.RunActive() {
 		writeJSON(w, map[string]string{"status": "busy"}, http.StatusConflict)
 		return
 	}
-	result, err := s.deps.MarkAllRead()
+	result, err := s.deps.MarkManyRead(uids, payload.Revision)
 	if err != nil {
+		if errors.Is(err, digest.ErrStaleRevision) {
+			writeJSON(w, map[string]string{"status": "stale"}, http.StatusConflict)
+			return
+		}
 		writeJSON(w, map[string]string{"status": "mark failed"}, http.StatusInternalServerError)
 		return
 	}
 	writeJSON(w, map[string]any{
-		"status":  "ok",
-		"left":    result.Left,
-		"marked":  result.Marked,
-		"already": result.Already,
+		"status":   "ok",
+		"left":     result.Left,
+		"marked":   result.Marked,
+		"already":  result.Already,
+		"skipped":  result.Skipped,
+		"revision": result.Revision,
 	}, http.StatusOK)
+}
+
+// maxMarkUIDs bounds one selection so a malformed page cannot send a large
+// body that makes the journal transaction expensive.
+const maxMarkUIDs = 500
+
+// normalizeUIDs trims and deduplicates the selection, preserving its order.
+func normalizeUIDs(raw []string) []string {
+	seen := make(map[string]bool, len(raw))
+	uids := make([]string, 0, len(raw))
+	for _, value := range raw {
+		uid := strings.TrimSpace(value)
+		if uid == "" || seen[uid] {
+			continue
+		}
+		seen[uid] = true
+		uids = append(uids, uid)
+	}
+	return uids
 }
 
 func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
@@ -873,8 +920,8 @@ func writeDecodeError(w http.ResponseWriter, err error) {
 	writeJSON(w, map[string]string{"status": "bad request"}, http.StatusBadRequest)
 }
 
-func renderDigest(d domain.Digest) string {
-	return web.RenderDigest(d, nil)
+func renderDigest(d domain.Digest, p web.Presenter) string {
+	return web.RenderDigestAt(d, nil, p)
 }
 
 func renderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked, version string) string {

@@ -1,8 +1,8 @@
-# MailLens
+﻿# MailLens
 
 [![CI](https://github.com/Fridmak/maillens/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Fridmak/maillens/actions/workflows/ci.yml)
 [![Android APK](https://github.com/Fridmak/maillens/actions/workflows/android.yml/badge.svg?branch=main)](https://github.com/Fridmak/maillens/actions/workflows/android.yml)
-[![Release](https://img.shields.io/badge/release-1.0.6-blue)](https://github.com/Fridmak/maillens/releases)
+[![Release](https://img.shields.io/badge/release-1.1.0-blue)](https://github.com/Fridmak/maillens/releases)
 [![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android%20%7C%20Linux-informational)](#установка)
 
@@ -110,10 +110,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\install-au
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows\remove-autostart.ps1
 ```
 
-Автозапуск создаёт `%LOCALAPPDATA%\MailLens\start.cmd` и ярлык в Startup. При входе
-в Windows сервер стартует без окна консоли и открывает отдельное окно MailLens.
-Повторный запуск ярлыка при живом сервере просто возвращает окно. После переноса
-папки автозапуск нужно установить заново: в ярлыке сохраняются абсолютные пути.
+Автозапуск создаёт задачу Планировщика Windows `MailLens`: она запускает сервер
+при входе в систему и при разблокировке, без окна консоли. Повторный запуск при
+живом сервере просто возвращает существующее окно и не открывает второе. Если
+Windows не разрешила создать задачу, остаётся ярлык в Startup и скрипт
+`%LOCALAPPDATA%\MailLens\start.cmd`. После переноса папки автозапуск нужно
+установить заново: в задаче и ярлыке сохраняются абсолютные пути.
+
+Установка также кладёт ярлык `MailLens` в меню «Пуск» с иконкой приложения.
+Поэтому MailLens виден в списке приложений Windows, в поиске Start и в
+Flow Launcher; отдельный exe в папке OneDrive приложением не считается.
 
 **PWA:** в Edge или Chrome откройте MailLens и выберите
 «Приложения → Установить этот сайт как приложение». Установленный ярлык открывает
@@ -177,8 +183,9 @@ go install golang.org/x/mobile/cmd/gobind@latest
 | Максимум писем за запуск | `max_emails` | 1–100; остальное ждёт следующего запуска |
 | Символов письма | `body_chars` | минимум 200 |
 | Фоновая проверка | `min_interval_minutes` | минуты между запусками, `0` — выключено |
+| Часовой пояс | `time_zone` | IANA-зона, пусто — зона платформы |
 | Писем в день через модель | `daily_email_limit` | после лимита работает локальный классификатор |
-| Точка отсчёта | `cutoff_date` | `YYYY-MM-DD`, пусто — без ограничения |
+| Точка отсчёта | `cutoff_date` | `YYYY-MM-DD`, начало местных суток, пусто — без ограничения |
 
 `POST /api/settings` принимает частичное обновление: отсутствующее поле сохраняет
 текущее значение, пустой пароль или ключ оставляет прежний файл. Конфиг проверяется
@@ -189,8 +196,9 @@ go install golang.org/x/mobile/cmd/gobind@latest
 
 `GET /api/digest` добавляет `running` (активный сбор) и `pending` (сколько
 непрочитанных не попало в текущий запуск). `POST /api/refresh` при повторе раньше
-минуты отвечает 429 и `Retry-After`. `POST /api/mark-all` одной транзакцией
-переносит все карточки в историю.
+минуты отвечает 429 и `Retry-After`. `POST /api/mark-all` принимает
+`{"uids": [...], "revision": N}` и переносит в историю только выбранные карточки,
+видимые при текущей точке отсчёта; при устаревшей ревизии отвечает 409 `stale`.
 
 ## Как это работает
 
@@ -201,9 +209,32 @@ go install golang.org/x/mobile/cmd/gobind@latest
    обработанные UID и Message-ID.
 5. Следующий запуск добавляет новые карточки к старым и убирает дубликаты.
 
-Обработанные письма больше не попадают в дайджест. «Прочитать все» убирает
-карточки в историю, но **не** помечает их прочитанными в Gmail. Если письмо
-прочитано в Gmail, но не в MailLens, оно может остаться в дайджесте до очистки.
+Обработанные письма больше не попадают в дайджест. «Прочитать все» убирает в
+историю только карточки текущего фильтра: страница отправляет список UID и
+ревизию дайджеста, а сервер дополнительно отбрасывает всё, что скрыто точкой
+отсчёта. Скрытые письма остаются в файле. Действие **не** помечает письма
+прочитанными в Gmail. Если письмо прочитано в Gmail, но не в MailLens, оно может
+остаться в дайджесте до очистки.
+
+### Даты и часовой пояс
+
+`cutoff_date` — это календарная дата, а не момент времени. Начало окна всегда
+считается как **00:00 в часовом поясе пользователя**: на ПК берётся зона ОС, на
+Android — зона телефона. Поэтому одна и та же дата даёт одинаковый набор писем на
+всех устройствах. Необязательное поле `time_zone` в `config.json` задаёт IANA-зону
+явно, если ОС настроена на другую.
+
+`days_back` — окно выборки, а не фильтр отображения: уже собранные карточки
+остаются, пока их не отметят прочитанными. `cutoff_date` фильтрует и выборку, и
+список новых писем.
+
+IMAP ищет письма с запасом в один день, потому что `SINCE` сравнивает дату
+получения, а карточка показывает дату из заголовка письма. Точную границу
+проверяет приложение в зоне пользователя.
+
+Моменты (`generated`, `processed`, `usage.last_run`) хранятся в UTC и
+показываются в зоне пользователя. `generated` — время последнего завершённого
+сбора, а `updated` — последнего изменения содержимого.
 
 ## Разработка
 
@@ -222,12 +253,20 @@ go test ./...
 | `cmd/maillens` | точка входа, флаги, запуск сервера или одного прогона |
 | `internal/app` | сборка зависимостей и сценарий запуска |
 | `internal/config` | `config.json`: дефолты, загрузка, сохранение, валидация |
+| `internal/timewindow` | окно дат: `cutoff_date` в зоне пользователя, `days_back`, IMAP-запас |
+| `internal/maildate` | единый разбор дат писем и старых файлов |
+| `internal/runstate` | durable-состояние проверок: попытка, успех, ошибка |
+| `internal/schedule` | политика интервала, бэкофф и общий цикл планировщика |
 | `internal/imap` | минимальный IMAP-клиент Gmail |
 | `internal/llm` | клиент OpenAI-совместимого API |
 | `internal/digest` | сборка дайджеста, cutoff, история, слияние карточек |
 | `internal/journal/sqlite` | SQLite-журнал и миграция из `state.json` |
 | `internal/httpapi` | маршруты, CSRF, самопроверка |
 | `internal/web` | встроенные CSS/JS и HTML-страницы |
+| `internal/uimark` | маркер заголовка окна приложения |
+| `internal/winwindow` | поиск, ранжирование и активация окна Windows |
+| `internal/uistate` | `ui.json`: адрес и PID работающего сервера |
+| `internal/instance` | именованный мьютекс одного экземпляра |
 | `mobile` | вход для Android: сервер, токен, часовой пояс |
 | `mobile/android` | Gradle-проект WebView-приложения |
 | `internal/notify` | Windows-тосты |
@@ -249,15 +288,20 @@ go tool cover -func coverage.out
 [Android APK](https://github.com/Fridmak/maillens/actions/workflows/android.yml) во
 вкладке Actions.
 
-Покрытие — около 82% при пороге 80%. В CI также выполняются:
+Покрытие библиотечных пакетов — около 83% при пороге 80%. Пакет
+`cmd/maillens` из расчёта исключён: это разбор флагов, проводка и Win32-клей,
+которые проверяются сборкой, smoke-тестом и ручным прогоном, а не юнит-тестами.
+В CI также выполняются:
 
 - `go test -race` (локально может требовать cgo);
-- `staticcheck`, `gosec`, `govulncheck`, `gitleaks`;
+- `staticcheck`, `gosec`, `govulncheck`, `gitleaks` на Linux и отдельный
+  `go vet`/`staticcheck`/`gosec` на Windows, чтобы сканировался Win32-код;
 - сборка Windows/Linux-бинарников и Android APK;
 - quality gate по покрытию и high/critical находкам.
 
 `go test -race` локально на Windows без cgo недоступен; race-прогон выполняется в
-CI.
+CI. Подробности пайплайна, порядок релиза и состав секретов — в
+[`docs/ci.md`](docs/ci.md).
 
 ## Безопасность
 
@@ -315,6 +359,6 @@ docs/                  документация по CI
 
 ## Лицензия
 
-Файл лицензии в репозитории пока не добавлен. Проект личный; если планируете
-переиспользовать код, свяжитесь с автором или добавьте выбранную лицензию
-(`MIT`, `Apache-2.0` и т.п.) отдельным PR.
+Проект распространяется по лицензии [MIT](LICENSE): Copyright (c) 2026 Andrey
+Batin. Код можно использовать, изменять и распространять при сохранении текста
+лицензии и уведомления об авторских правах; гарантий не предоставляется.

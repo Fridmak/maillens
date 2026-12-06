@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Fridmak/maillens/internal/timewindow"
 )
 
 const (
@@ -72,6 +74,11 @@ type Config struct {
 	DaysBack int `json:"days_back"`
 	// CutoffDate is an optional YYYY-MM-DD start date that replaces DaysBack.
 	CutoffDate string `json:"cutoff_date"`
+	// TimeZone is an optional IANA zone name used to interpret CutoffDate.
+	//
+	// An empty value means the platform zone: the OS zone on the desktop and
+	// the device zone on Android.
+	TimeZone string `json:"time_zone,omitempty"`
 	// MaxEmails is the per-run message limit, 1..100.
 	MaxEmails int `json:"max_emails"`
 	// BodyChars is the maximum number of body characters sent to the model.
@@ -193,8 +200,13 @@ func (c Config) Validate() error {
 			maxMinIntervalMinutes, c.MinIntervalMinutes)
 	}
 	if text := strings.TrimSpace(c.CutoffDate); text != "" {
-		if _, err := time.Parse(cutoffLayout, text); err != nil {
+		if _, err := timewindow.ParseDate(text, time.UTC); err != nil {
 			return fmt.Errorf("cutoff_date: ожидается формат YYYY-MM-DD, получено %q: %w", c.CutoffDate, err)
+		}
+	}
+	if zone := strings.TrimSpace(c.TimeZone); zone != "" {
+		if _, err := time.LoadLocation(zone); err != nil {
+			return fmt.Errorf("time_zone: неизвестный часовой пояс %q: %w", c.TimeZone, err)
 		}
 	}
 	if strings.TrimSpace(c.LLM.BaseURL) == "" {
@@ -238,7 +250,22 @@ func (c Config) EffectiveMaxEmails() int {
 	}
 }
 
+// EffectiveDaysBack returns the lookback used when no cutoff is set.
+//
+// Zero or negative values mean an old or hand-written config never had the
+// field; seven days matches the Python version and the settings default.
+func (c Config) EffectiveDaysBack() int {
+	if c.DaysBack > 0 {
+		return c.DaysBack
+	}
+	return 7
+}
+
 // CutoffTime parses CutoffDate as a UTC midnight date.
+//
+// Deprecated: the cutoff is a calendar date, not a moment. Use
+// timewindow.Resolve with the user's location so the day starts at local
+// midnight on every platform.
 //
 // The second result is false when the setting is empty. A non-empty value
 // that is not YYYY-MM-DD returns a wrapped time.Parse error and an invalid

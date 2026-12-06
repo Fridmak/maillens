@@ -247,6 +247,25 @@
     return items;
   }
 
+  // actionableItems is the current selection that can actually be marked:
+  // the visible cards that still carry a UID.
+  function actionableItems() {
+    return visibleItems().filter(function (item) { return item.uid; });
+  }
+
+  // filterSuffix names the active importance filter for the confirmation text.
+  function filterSuffix() {
+    return state.filter === 'all' ? '' : ' «' + LEVELS[state.filter] + '»';
+  }
+
+  // updateReadAll keeps the button badge and label on the current selection.
+  function updateReadAll() {
+    var count = actionableItems().length;
+    if (readAllCount) readAllCount.textContent = String(count);
+    if (readAllButton) readAllButton.disabled = count === 0;
+    if (readAllLabel && !readAllArmed) readAllLabel.textContent = 'Прочитать все';
+  }
+
   function renderFilters() {
     var buttons = document.querySelectorAll('#filters .seg-btn');
     for (var i = 0; i < buttons.length; i += 1) {
@@ -286,6 +305,7 @@
         ? 'Показано ' + shown.length + ' ' + plural(shown.length, 'письмо', 'письма', 'писем')
         : 'Список пуст';
     }
+    updateReadAll();
     return shown.length;
   }
 
@@ -314,7 +334,7 @@
     toolbar.hidden = empty;
     list.hidden = empty;
     if (readAllWrap) readAllWrap.hidden = empty;
-    if (readAllCount) readAllCount.textContent = String(data.items.length);
+    updateReadAll();
     if (pendingChip) {
       pendingChip.hidden = !data.pending;
       if (pendingCount) pendingCount.textContent = String(data.pending);
@@ -526,23 +546,45 @@
 
   if (readAllButton) {
     readAllButton.addEventListener('click', async function () {
+      var targets = actionableItems();
+      if (!targets.length) {
+        toast('В этом фильтре нечего убирать.');
+        return;
+      }
       if (!readAllArmed) {
         readAllArmed = true;
-        readAllLabel.textContent = 'Точно убрать ' + data.items.length + '?';
+        readAllLabel.textContent = 'Точно убрать ' + targets.length + filterSuffix() + '?';
         readAllTimer = setTimeout(disarmReadAll, 5000);
         return;
       }
       disarmReadAll();
       readAllButton.disabled = true;
       try {
-        var response = await fetch('/api/mark-all', { method: 'POST' });
+        var response = await fetch('/api/mark-all', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uids: targets.map(function (item) { return item.uid; }),
+            revision: data.revision
+          })
+        });
+        var payload = {};
+        try { payload = await response.json(); } catch (parseError) { payload = {}; }
         if (response.status === 409) {
-          toast('Идёт сбор дайджеста, попробуй через минуту.');
-          readAllButton.disabled = false;
+          if (payload.status === 'stale') {
+            toast('Список обновился. Показываю актуальные письма.');
+            await refresh(true);
+          } else {
+            toast('Идёт сбор дайджеста, попробуй через минуту.');
+            readAllButton.disabled = false;
+          }
           return;
         }
         if (!response.ok) throw new Error('status ' + response.status);
-        toast('Все письма убраны в историю.');
+        var message = 'Убрано ' + (payload.marked || 0);
+        if (payload.already) message += ', уже было ' + payload.already;
+        if (payload.skipped) message += ', пропущено ' + payload.skipped;
+        toast(message + '.');
         await refresh(true);
       } catch (error) {
         toast('Не удалось убрать письма. Попробуй ещё раз.');

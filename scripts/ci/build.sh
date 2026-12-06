@@ -16,6 +16,30 @@ build_date="${BUILD_DATE:-$(git show -s --format=%cI HEAD 2>/dev/null || date -u
 mkdir -p "$out"
 rm -f "$out"/maillens_* "$out/SHA256SUMS"
 
+# The Windows executable carries the MailLens icon and version information.
+# Resource objects are generated per build so the version follows the tag; the
+# committed files must stay hidden because two resource sections break the link.
+cleanup_resources() {
+  rm -f cmd/maillens/resource_windows_*.syso
+}
+trap cleanup_resources EXIT
+cleanup_resources
+windows_version="${version#v}"
+if ! [[ "$windows_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  windows_version="0.0.0"
+fi
+IFS=. read -r version_major version_minor version_patch <<<"$windows_version"
+(
+  cd build/windows
+  go run github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.4.0 \
+    -platform-specific -icon maillens.ico \
+    -product-version "$windows_version" -file-version "$windows_version" \
+    -product-ver-major "$version_major" -product-ver-minor "$version_minor" \
+    -product-ver-patch "$version_patch" versioninfo.json >/dev/null
+)
+cp build/windows/resource_windows_amd64.syso cmd/maillens/
+cp build/windows/resource_windows_arm64.syso cmd/maillens/
+
 ldflags=(
   "-buildid="
   "-X" "main.version=$version"

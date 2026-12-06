@@ -1,9 +1,17 @@
 name: Release
 
-# A release is created only from a v* tag. It reuses the CI workflow, so a tag
-# cannot bypass any gate. To retry a failed release, re-run the workflow run
-# from the Actions tab: the tag ref is preserved, unlike a workflow_dispatch
-# run, which would build the branch tip instead of the tag.
+# A release is created only from a vMAJOR.MINOR.PATCH tag. It reuses the CI
+# workflow, so a tag cannot bypass any gate.
+#
+# The preflight job runs before CI and rejects a tag that was moved: a tag push
+# carries created=true and forced=false, an annotated tag must resolve to the
+# commit that triggered the run, and the commit must be on main. A published
+# release is also bound to its commit.txt, so a tag that was moved after the
+# publication is detected instead of overwriting the assets.
+#
+# To retry a failed release, re-run the workflow run from the Actions tab: the
+# tag ref and the event payload are preserved, unlike a workflow_dispatch run,
+# which would build the branch tip instead of the tag.
 on:
   push:
     tags: ["v*"]
@@ -19,8 +27,109 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
+  # Stage 0: prove that this tag may become a release before spending CI time.
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version_code: ${{ steps.version.outputs.code }}
+      version_name: ${{ steps.version.outputs.name }}
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Reject a moved or deleted tag
+        env:
+          CREATED: ${{ github.event.created }}
+          FORCED: ${{ github.event.forced }}
+        run: |
+          if [ "$CREATED" != "true" ]; then
+            echo "::error title=Tag moved or deleted::This push did not create the tag. Either the tag already existed and was moved to another commit, or it was deleted. A release tag is immutable: publish a new patch version instead."
+            exit 1
+          fi
+          if [ "$FORCED" = "true" ]; then
+            echo "::error title=Tag force-pushed::The tag push was forced. A release tag must be pushed once, without --force."
+            exit 1
+          fi
+
+      - name: Validate the tag and derive versionCode
+        id: version
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          if ! [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error title=Invalid tag::Tag $tag is not a release version. Use vMAJOR.MINOR.PATCH, for example v1.0.7."
+            exit 1
+          fi
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          patch="${BASH_REMATCH[3]}"
+          if (( minor > 99 || patch > 99 )); then
+            echo "::error title=Invalid tag::Minor and patch must be below 100 so that major * 10000 + minor * 100 + patch stays unambiguous."
+            exit 1
+          fi
+          code=$(( major * 10000 + minor * 100 + patch ))
+          if (( code > 2100000000 )); then
+            echo "::error title=Invalid tag::versionCode $code exceeds the Android maximum of 2100000000."
+            exit 1
+          fi
+          echo "name=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Preflight $tag"
+            echo
+            echo "- versionName: \`${tag#v}\`"
+            echo "- versionCode: \`$code\` (major * 10000 + minor * 100 + patch)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Require an annotated tag on this commit
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          object_type="$(git cat-file -t "refs/tags/$tag")"
+          if [ "$object_type" != "tag" ]; then
+            echo "::error title=Lightweight tag::Tag $tag is not annotated. Create release tags with scripts/ci/tag-release.sh."
+            exit 1
+          fi
+          tag_commit="$(git rev-parse "refs/tags/$tag^{commit}")"
+          if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+            echo "::error title=Tag moved::Tag $tag points at $tag_commit but this run was triggered for $GITHUB_SHA. The tag was moved after the push. A release tag is immutable: publish a new patch version instead."
+            exit 1
+          fi
+          echo "tag $tag is annotated and resolves to $GITHUB_SHA"
+
+      - name: Require the tag commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          status="$(gh api "repos/$GH_REPO/compare/main...$GITHUB_SHA" --jq .status)"
+          case "$status" in
+            behind|identical)
+              echo "main is $status of $GITHUB_SHA: the tag commit is on main"
+              ;;
+            *)
+              echo "::error title=Tag not on main::main is $status of $GITHUB_SHA, so the tag commit is not on main. Release only from main."
+              exit 1
+              ;;
+          esac
+
+      - name: Refuse to reuse a release for another commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash scripts/ci/release-guard.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"
+
   ci:
     name: CI gates
+    needs: preflight
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
@@ -30,46 +139,40 @@ jobs:
 
   android:
     name: Android APK
+    needs: preflight
     uses: ./.github/workflows/android.yml
     permissions:
       contents: read
     with:
       release: true
       version_name: ${{ github.ref_name }}
-      version_code: ${{ github.run_number }}
-    secrets: inherit
+      version_code: ${{ needs.preflight.outputs.version_code }}
+    # The four signing secrets are the only secrets in the repository. They are
+    # passed explicitly: a reusable workflow must never receive `inherit`, so a
+    # secret added later is not forwarded by accident.
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
 
   release:
     name: Publish release
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [ci, android]
+    needs: [preflight, ci, android]
     permissions:
       contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
       TAG: ${{ github.ref_name }}
     steps:
-      - name: Check the tag
-        run: |
-          case "$TAG" in
-            v*) ;;
-            *) echo "Tag $TAG does not start with v"; exit 1 ;;
-          esac
-
       - name: Check out the tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The tag object and the full history are needed to prove that the
+          # tag still resolves to this commit.
           fetch-depth: 0
-
-      - name: Verify the tag is on main
-        run: |
-          git fetch origin main
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "Tag $TAG is not on main. Release only from main." >&2
-            exit 1
-          fi
+          persist-credentials: false
 
       - name: Download artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -77,38 +180,116 @@ jobs:
           path: artifacts
 
       - name: Collect release assets
+        # Everything is flat in dist/: `sha256sum -c SHA256SUMS` must work in the
+        # directory a user downloads the assets into, so the checksum file
+        # contains bare file names and no dist/ prefix. The checksum file never
+        # lists itself, and the APK does not carry a second, redundant
+        # checksum file.
         run: |
+          set -euo pipefail
           mkdir -p dist
-          cp artifacts/binaries/* dist/
-          if [ ! -f artifacts/android-apk/maillens-release.apk ]; then
-            echo "Signed Android release APK is missing" >&2
+          cp artifacts/binaries/maillens_* dist/
+          apk="artifacts/android-apk/maillens-release.apk"
+          if [ ! -f "$apk" ]; then
+            echo "::error::The signed Android release APK is missing"
             exit 1
           fi
-          mkdir -p dist/android
-          cp artifacts/android-apk/* dist/android/
-          echo "Signed Android APK is included in this release." >> "$GITHUB_STEP_SUMMARY"
-          find dist -type f ! -name SHA256SUMS -print0 \
-            | sort -z \
-            | xargs -0 sha256sum > dist/SHA256SUMS
-          cat dist/SHA256SUMS
+          cp "$apk" dist/maillens-release.apk
+          printf '%s\n' "$GITHUB_SHA" > dist/commit.txt
+          (
+            cd dist
+            find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' \
+              | sort \
+              | xargs -r sha256sum > SHA256SUMS
+          )
+          ( cd dist && sha256sum -c SHA256SUMS )
+          {
+            echo "### Release assets"
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Create or update the GitHub Release
+      - name: Verify the embedded version and commit
+        # A reproducible build is only useful if the binary says what it is.
+        # The Linux binary is executed here; the other three are cross-compiled
+        # and are checked for the embedded tag and commit instead.
         run: |
-          mapfile -t files < <(find dist -maxdepth 2 -type f | sort)
+          set -euo pipefail
+          short="$(git rev-parse --short=12 "$GITHUB_SHA")"
+          chmod +x dist/maillens_linux_amd64
+          reported="$(dist/maillens_linux_amd64 --version)"
+          echo "$reported"
+          case "$reported" in
+            *"$TAG"*) ;;
+            *)
+              echo "::error title=Wrong version::The binary reports \"$reported\", which does not contain the tag $TAG"
+              exit 1
+              ;;
+          esac
+          case "$reported" in
+            *"$short"*) ;;
+            *)
+              echo "::error title=Wrong commit::The binary reports \"$reported\", which does not contain the commit $short"
+              exit 1
+              ;;
+          esac
+          for binary in dist/maillens_*; do
+            if ! grep -aqF -- "$TAG" "$binary" || ! grep -aqF -- "$short" "$binary"; then
+              echo "::error title=Wrong build identity::$binary does not embed the tag $TAG and the commit $short"
+              exit 1
+            fi
+          done
+          echo "every binary embeds $TAG and $short"
+
+      - name: Re-verify the tag before publishing
+        run: |
+          set -euo pipefail
+          tag_commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+            echo "::error title=Tag moved::Tag $TAG now points at $tag_commit, not $GITHUB_SHA. Refusing to publish assets that do not belong to the tag."
+            exit 1
+          fi
+          echo "tag $TAG still resolves to $GITHUB_SHA"
+
+      - name: Refuse to reuse a release for another commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash scripts/ci/release-guard.sh "$TAG" "$GITHUB_SHA"
+
+      - name: Publish the draft
+        # The release is created as a draft, the assets are uploaded and
+        # verified, and only then the draft is published. A failure halfway
+        # leaves a draft that the next run updates, never a broken published
+        # release.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find dist -maxdepth 1 -type f -printf '%p\n' | sort)
           if [ "${#files[@]}" -eq 0 ]; then
-            echo "No release assets were produced"
+            echo "::error::No release assets were produced"
             exit 1
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${files[@]}" --clobber
+            if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+              echo "::error title=Already published::Release $TAG is already published from this commit. It is never overwritten: publish a new patch version if the assets are wrong."
+              exit 1
+            fi
+            echo "updating the existing draft $TAG"
           else
-            gh release create "$TAG" "${files[@]}" \
-              --verify-tag \
+            gh release create "$TAG" --draft --verify-tag \
               --title "MailLens $TAG" \
               --generate-notes
           fi
+          gh release upload "$TAG" "${files[@]}" --clobber
+          gh release edit "$TAG" --draft=false
+          gh release view "$TAG" --json url,isDraft
 
-      - name: Report release assets
+      - name: Report the release
         run: |
           {
             echo "### Release $TAG"
@@ -116,4 +297,6 @@ jobs:
             echo '```'
             cat dist/SHA256SUMS
             echo '```'
+            echo
+            echo "The release is published at https://github.com/${{ github.repository }}/releases/tag/$TAG"
           } >> "$GITHUB_STEP_SUMMARY"

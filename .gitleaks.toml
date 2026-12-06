@@ -1,14 +1,15 @@
-# Test fixtures contain fake keys such as sk-1234567890abcdefghij, and the
-# documentation shows a masked example. Neither is a real credential, so the
-# secret scanner should not fail the pipeline on them. Real leaks are still
-# reported.
+# Tests and documentation contain fake credentials such as
+# sk-1234567890abcdefghij. They are fixtures, not secrets, so the scanner must
+# not fail the pipeline on them.
+#
+# The allowlist matches those exact literals instead of whole files or
+# directories. A real key that is committed to a test file, a mobile module or
+# the documentation is still reported, because no path is exempt.
 [allowlist]
-description = "Fake test keys and masked documentation examples"
-paths = [
-  '''internal/.*_test\.go''',
-  '''\.gitleaks\.toml''',
-]
+description = "Fake credentials used by tests and documentation examples"
 regexes = [
   '''sk-1234567890abcdefghij''',
+  '''sk-1\.\.\.ghij''',
   '''sk-a\.\.\.9f2c''',
+  '''sk-test''',
 ]

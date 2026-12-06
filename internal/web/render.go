@@ -5,12 +5,21 @@ import (
 	"fmt"
 	"html/template"
 	"strings"
+	"time"
 
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/uimark"
 )
 
-// RenderDigest returns the self-contained digest page.
+// RenderDigest returns the self-contained digest page in the platform zone.
+//
+// Deprecated: callers that know the user's zone must use RenderDigestAt.
+func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
+	return RenderDigestAt(d, history, NewPresenter(time.Local, time.Now()))
+}
+
+// RenderDigestAt returns the self-contained digest page for one presenter.
 //
 // The output includes the embedded stylesheet and script, so it can be written
 // to output/digest.html and opened without the server. Items are rendered in
@@ -18,7 +27,7 @@ import (
 //
 // A nil history falls back to d.History, which lets a caller pass the full
 // journal from state.json without copying it into the digest first.
-func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
+func RenderDigestAt(d domain.Digest, history []domain.HistoryEntry, p Presenter) string {
 	if history == nil {
 		history = d.History
 	}
@@ -29,7 +38,7 @@ func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
 	cards := make([]cardView, 0, len(d.Items))
 	high, medium := 0, 0
 	for _, item := range d.Items {
-		card := newCardView(item)
+		card := newCardViewAt(item, p)
 		switch card.Level {
 		case levelHigh:
 			high++
@@ -40,7 +49,7 @@ func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
 	}
 	rows := make([]historyView, 0, len(history))
 	for _, entry := range history {
-		rows = append(rows, newHistoryView(entry))
+		rows = append(rows, newHistoryViewAt(entry, p))
 	}
 	target := d.Target
 	if target <= 0 {
@@ -84,8 +93,8 @@ func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
 		runTitle = "Дайджест пока пуст"
 	}
 	page := digestPage{
-		pageHead:     newHead("Дайджест почты - MailLens", digestNav(), bannerNoteCSS),
-		Generated:    formatGenerated(d.Generated),
+		pageHead:     newHead(uimark.Title("Дайджест почты"), digestNav(), bannerNoteCSS),
+		Generated:    formatGeneratedAt(d.Generated, p.Location),
 		HasGenerated: hasGenerated,
 		Mode:         strings.TrimSpace(mode),
 		CountText:    fmt.Sprintf("%d %s", len(cards), pluralRU(len(cards), "письмо", "письма", "писем")),
@@ -169,7 +178,7 @@ func RenderSettingsVersion(cfg config.Config, instructions, contract string, pas
 		status = "Точка отсчёта: всё раньше " + cutoff + " не попадает в дайджест."
 	}
 	page := settingsPage{
-		pageHead:           newHead("Настройки - MailLens", settingsNav(), settingsCSS),
+		pageHead:           newHead(uimark.Title("Настройки"), settingsNav(), settingsCSS),
 		Email:              strings.TrimSpace(cfg.Email),
 		IMAPHost:           imapHost,
 		BaseURL:            baseURL,
@@ -202,7 +211,7 @@ func RenderSettingsVersion(cfg config.Config, instructions, contract string, pas
 // or "Проверить модель", and the script posts to /api/selfcheck.
 func RenderCheck() string {
 	page := checkPage{
-		pageHead: newHead("Проверка — MailLens", checkNav(), checkCSS),
+		pageHead: newHead(uimark.Title("Проверка"), checkNav(), checkCSS),
 		JS:       template.JS(checkScript),
 	}
 	return executePage("check", page)
@@ -219,8 +228,32 @@ func newHead(title string, nav []navLink, extraCSS string) pageHead {
 	}
 }
 
-// newCardView converts one digest item into template fields.
-func newCardView(item domain.Item) cardView {
+// Presenter carries the time zone and the reference moment used to render
+// dates. Passing them explicitly keeps the page independent of time.Local,
+// which Android reports as UTC even when the device is in another zone.
+type Presenter struct {
+	// Location is the user's time zone.
+	Location *time.Location
+	// Now is the moment used for "today" and "yesterday".
+	Now time.Time
+}
+
+// NewPresenter builds a presenter and fills missing values from the platform.
+func NewPresenter(location *time.Location, now time.Time) Presenter {
+	if location == nil {
+		location = time.Local
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return Presenter{Location: location, Now: now}
+}
+
+// newCardViewAt is newCardView with an explicit presenter.
+//
+// The stored DateShort field is ignored: it freezes "today" on the day of
+// classification, so the label is always recomputed from the item date.
+func newCardViewAt(item domain.Item, p Presenter) cardView {
 	level := levelOf(item.Importance)
 	from := parseFrom(item.From)
 	subject := strings.TrimSpace(item.Subject)
@@ -231,10 +264,6 @@ func newCardView(item domain.Item) cardView {
 	link := strings.TrimSpace(item.Link)
 	if link == "" {
 		link = "#"
-	}
-	dateHuman := strings.TrimSpace(item.DateShort)
-	if dateHuman == "" {
-		dateHuman = shortDate(item.Date)
 	}
 	return cardView{
 		UID:         item.UID,
@@ -247,16 +276,16 @@ func newCardView(item domain.Item) cardView {
 		Summary:     strings.TrimSpace(item.Summary),
 		Action:      action,
 		HasAction:   action != "",
-		DateHuman:   dateHuman,
-		DateFull:    fullDateTime(item.Date),
-		DateTimeISO: isoDate(item.Date),
+		DateHuman:   shortDateAt(item.Date, p.Now),
+		DateFull:    fullDateTimeAt(item.Date, p.Location),
+		DateTimeISO: isoDateAt(item.Date, p.Location),
 		Link:        link,
 		HasUID:      strings.TrimSpace(item.UID) != "",
 	}
 }
 
-// newHistoryView converts one processed message into template fields.
-func newHistoryView(entry domain.HistoryEntry) historyView {
+// newHistoryViewAt is newHistoryView with an explicit presenter.
+func newHistoryViewAt(entry domain.HistoryEntry, p Presenter) historyView {
 	level := levelOf(entry.Importance)
 	subject := strings.TrimSpace(entry.Subject)
 	if subject == "" {
@@ -265,8 +294,8 @@ func newHistoryView(entry domain.HistoryEntry) historyView {
 	category := string(entry.Category)
 	summary := strings.TrimSpace(entry.Summary)
 	action := strings.TrimSpace(entry.Action)
-	received := fullDateTime(entry.Date)
-	processed := fullDateTime(entry.Processed)
+	received := fullDateTimeAt(entry.Date, p.Location)
+	processed := fullDateTimeAt(entry.Processed, p.Location)
 	link := strings.TrimSpace(entry.Link)
 	if link == "" {
 		link = gmailLink(entry.MessageID, subject)
@@ -277,8 +306,8 @@ func newHistoryView(entry domain.HistoryEntry) historyView {
 		Subject:      subject,
 		Category:     category,
 		HasCategory:  category != "",
-		DateHuman:    shortDate(entry.Date),
-		DateTimeISO:  isoDate(entry.Date),
+		DateHuman:    shortDateAt(entry.Date, p.Now),
+		DateTimeISO:  isoDateAt(entry.Date, p.Location),
 		Received:     received,
 		HasReceived:  received != "",
 		Processed:    processed,

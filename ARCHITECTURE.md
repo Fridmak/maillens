@@ -20,6 +20,10 @@
 |---|---|
 | `internal/domain` | Общие типы: Message, Item, HistoryEntry, State, Digest, Importance, Category |
 | `internal/config` | `config.json`: загрузка, сохранение, дефолты, валидация |
+| `internal/timewindow` | Окно дат: `cutoff_date` в зоне пользователя, `days_back`, запас для IMAP |
+| `internal/maildate` | Единый разбор дат писем, заголовков и старых файлов |
+| `internal/runstate` | Durable-состояние проверок: попытка, успех, ошибка |
+| `internal/schedule` | Политика интервала, бэкофф и общий цикл планировщика |
 | `internal/journal` | Интерфейс журнала: UIDVALIDITY, дедупликация, история |
 | `internal/journal/sqlite` | SQLite-журнал: схема, транзакции, импорт `state.json` |
 | `internal/state` | Чтение старого `state.json` для миграции |
@@ -34,6 +38,10 @@
 | `internal/httpapi` | Локальный HTTP-сервер: маршруты, CSRF, самопроверка |
 | `internal/notify` | Уведомление Windows за интерфейсом |
 | `internal/platform` | Блокировка запуска, автозапуск |
+| `internal/uimark` | Маркер заголовка окна приложения |
+| `internal/winwindow` | Поиск, ранжирование и активация окна Windows |
+| `internal/uistate` | `ui.json`: адрес и PID работающего сервера |
+| `internal/instance` | Именованный мьютекс одного экземпляра |
 | `internal/app` | Сборка зависимостей и сценарий одного запуска |
 | `cmd/maillens` | Точка входа: флаги, конфиг, запуск сервера или одиночного прогона |
 
@@ -82,17 +90,55 @@ type Journal interface {
     Count(ctx) (int, error)
 }
 
+// timewindow: one calendar date means the same thing everywhere.
+type Window struct { From time.Time; Location *time.Location; Mode Mode; Cutoff string; DaysBack int }
+func Resolve(now time.Time, loc *time.Location, cutoff string, daysBack int) (Window, error)
+func (w Window) Contains(time.Time) bool      // zero dates are kept
+func (w Window) SearchFrom() time.Time        // one local day earlier for IMAP
+func (w Window) FiltersDisplay() bool         // true only for cutoff
+func (w Window) DisplayCutoff() string
+func (w Window) ZoneLabel() string
+
+// runstate: durable scheduler state, survives a restart and an empty run.
+type State struct { LastAttempt, LastSuccess time.Time; LastError string; LastErrorAt time.Time }
+func Open(path string, now func() time.Time) (*Store, error)
+func (s *Store) Attempt() error
+func (s *Store) Success() error
+func (s *Store) Failure(error) error
+func (s *Store) LastAttempt() time.Time
+func (s *Store) Snapshot() State
+
+// schedule: the desktop and Android share one loop and one policy.
+func Due(state runstate.State, interval time.Duration, now time.Time) bool
+func Delay(state runstate.State, interval time.Duration, now time.Time) time.Duration
+func Loop(ctx context.Context, controller Controller)   // Due, NextRunDelay, WakeCh, Run
+
+// uimark / winwindow: the app window is identified by an exact title suffix,
+// Chromium's window class and the browser process, then activated with a
+// correct AttachThreadInput sequence.
+const uimark.TitleSuffix = " — MailLens"
+func winwindow.Enumerate() ([]Info, error)
+func (Policy) Match(Info) bool
+func Rank([]Info) (Info, bool)
+func Activate(Info) Result   // Focused, Refused, Gone
+
+// uistate / instance: one server per user and one focus request at a time.
+type uistate.State struct { BaseURL string; PID int; Config, Exe, Version, Started string }
+func instance.Acquire(name string) (*Lock, bool, error)
+
 // config
-type Config struct { Email, IMAPHost, PasswordFile string; DaysBack, MaxEmails, BodyChars, MinIntervalMinutes, DailyEmailLimit int; CutoffDate string; OpenBrowser, OpenOnNewMail bool; LLM LLMConfig; Telegram TelegramConfig }
+type Config struct { Email, IMAPHost, PasswordFile string; DaysBack, MaxEmails, BodyChars, MinIntervalMinutes, DailyEmailLimit int; CutoffDate, TimeZone string; OpenBrowser, OpenOnNewMail bool; LLM LLMConfig; Telegram TelegramConfig }
 func Load(path string) (Config, error)
 func Save(path string, cfg Config) error
 func Default() Config
 func (c Config) Validate() error // требует https для llm.base_url, кроме loopback
 
 // digest
-type Service struct { ... } // зависимости через интерфейсы; Run и MarkRead сериализованы мьютексом
+type Service struct { ... } // зависимости через интерфейсы; Run и отметки сериализованы мьютексом
 func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error)
-func (s *Service) MarkRead(ctx context.Context, uid string, paths Paths, historyLimit int) (MarkResult, error)
+func (s *Service) MarkRead(ctx context.Context, uid string, paths Paths, window timewindow.Window, historyLimit int) (MarkResult, error)
+func (s *Service) MarkManyRead(ctx context.Context, paths Paths, req MarkRequest, historyLimit int) (MarkResult, error)
+// MarkRequest{UIDs, Revision, Window}; ErrStaleRevision -> 409 stale
 
 // httpapi
 func New(deps Deps) *Server
@@ -124,14 +170,28 @@ func (a *App) Models(ctx context.Context) ([]string, error) // текущий с
 
 ## Android
 
-`mobile.Start(dataDir)` создаёт `config.json` при первом запуске, поднимает приложение с неполным конфигом (`app.WithLenientConfig`), слушает `127.0.0.1:0` и отдаёт Java-стороне URL, токен и часовой пояс.
+`mobile.StartVersioned(dataDir, zone, offset, notifier, version)` создаёт `config.json` при первом запуске, поднимает приложение с неполным конфигом (`app.WithLenientConfig`), слушает `127.0.0.1:0` и отдаёт Java-стороне URL, токен и часовой пояс.
 
 - `gomobile bind` собирает `mobile/android/app/libs/maillens.aar` для `android/arm64`, Gradle кладёт его в WebView-приложение `com.fridmak.maillens`.
 - Первый запрос WebView несёт `X-Maillens-Token`; сервер ставит HttpOnly-cookie `maillens_session` и проверяет её на каждом маршруте сравнением constant-time.
 - `MainActivity` держит в WebView только origin приложения, остальные http(s)-ссылки открывает через системный обработчик (Gmail для `mail.google.com`), а `file:`, `intent:`, `javascript:` блокирует. `allowBackup=false`, cleartext разрешён только для `127.0.0.1`.
-- `StartAt` получает IANA-зону и запасное смещение из Java: Go на Android считает `time.Local` равным UTC, а встроенный tzdata может быть недоступен.
+- `StartAt` получает IANA-зону и запасное смещение из Java: Go на Android считает `time.Local` равным UTC. Пакет `mobile` встраивает `time/tzdata`, а `app.WithLocation` передаёт зону во все расчёты дат и в отображение.
 - `app.SaveSetup` пишет `credentials/gmail.password` и `credentials/api.key` с правами 0600 и обновляет `config.json`; `SecretStatus` отдаёт только булевы флаги.
 - `MailLensService` — foreground-служба с постоянным уведомлением: владеет единственным Go-приложением, переживает закрытие Activity и запускает фоновый сбор. Activity только привязывается к службе. Действие «Остановить» останавливает сервер и службу.
+- Планировщик общий с ПК (`internal/schedule`): интервал и durable-состояние одинаковы, различаются только источник пробуждения и питание. Wake lock берётся на время прогона, а не на всю жизнь службы.
+
+## Фоновые проверки
+
+| Платформа | Когда запускается |
+|---|---|
+| ПК | старт процесса, задача Планировщика Windows при входе и разблокировке, периодический цикл по `min_interval_minutes`, кнопка в интерфейсе |
+| Android | старт foreground-службы, периодический цикл по `min_interval_minutes`, кнопка в интерфейсе |
+
+Периодический цикл один и тот же: `schedule.Loop` спрашивает `App.Due` и `App.NextRunDelay`. Время попытки хранится в `run-state.json` (`internal/runstate`), поэтому пустой прогон и перезапуск процесса не сбивают расписание. После ошибки действует пауза `schedule.Backoff` (5 минут). На ПК цикл живёт только пока запущен процесс: во время сна или выключения проверок нет, и это явно описано в README.
+
+## Окно приложения
+
+Страницы ставят заголовок `uimark.Title`, то есть текст с суффиксом ` — MailLens`. Launcher (`cmd/maillens`) перечисляет окна через `winwindow`, принимает только видимые окна Chromium (`Chrome_WidgetWin_1`, `msedge.exe`/`chrome.exe`) с этим суффиксом и активирует лучшее: `LockOSThread`, attach своего потока к foreground, `SetForegroundWindow`, опрос до 600 мс, при отказе — `FlashWindowEx`. Найденное окно никогда не дублируется: отказ фокуса не считается отсутствием окна. `ui.json` (`internal/uistate`) публикует адрес и PID сервера, а два именованных мьютекса (`internal/instance`) сериализуют запуск сервера и запросы фокуса.
 
 ## Секреты
 

@@ -18,34 +18,36 @@ import (
 )
 
 type depsFixture struct {
-	savedPrompt     string
-	savedConfig     config.Config
-	savedPassword   string
-	savedAPIKey     string
-	setupCalls      int
-	setupErr        error
-	configSaves     int
-	passwordSet     bool
-	apiKeySet       bool
-	apiKeyMasked    string
-	loadConfigErr   error
-	instructionsErr error
-	models          []string
-	modelsErr       error
-	modelsCalls     int
-	markUID         string
-	runCalls        int
-	runForce        bool
-	runBusy         bool
-	runErr          error
-	selfcheckLLM    bool
-	digestValue     domain.Digest
-	digestErr       error
-	markErr         error
-	markResult      digest.MarkResult
-	markAllCalls    int
-	markAllErr      error
-	markAllResult   digest.MarkResult
+	savedPrompt      string
+	savedConfig      config.Config
+	savedPassword    string
+	savedAPIKey      string
+	setupCalls       int
+	setupErr         error
+	configSaves      int
+	passwordSet      bool
+	apiKeySet        bool
+	apiKeyMasked     string
+	loadConfigErr    error
+	instructionsErr  error
+	models           []string
+	modelsErr        error
+	modelsCalls      int
+	markUID          string
+	runCalls         int
+	runForce         bool
+	runBusy          bool
+	runErr           error
+	selfcheckLLM     bool
+	digestValue      domain.Digest
+	digestErr        error
+	markErr          error
+	markResult       digest.MarkResult
+	markManyCalls    int
+	markManyErr      error
+	markManyResult   digest.MarkResult
+	markManyUIDs     []string
+	markManyRevision int
 }
 
 func newServer(t *testing.T) (*Server, *depsFixture) {
@@ -115,9 +117,11 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 			fixture.markUID = uid
 			return fixture.markResult, fixture.markErr
 		},
-		MarkAllRead: func() (digest.MarkResult, error) {
-			fixture.markAllCalls++
-			return fixture.markAllResult, fixture.markAllErr
+		MarkManyRead: func(uids []string, revision int) (digest.MarkResult, error) {
+			fixture.markManyCalls++
+			fixture.markManyUIDs = uids
+			fixture.markManyRevision = revision
+			return fixture.markManyResult, fixture.markManyErr
 		},
 		RunAsync: func(force bool) error {
 			fixture.runCalls++
@@ -628,25 +632,54 @@ func TestMarkRead(t *testing.T) {
 
 func TestMarkAllRead(t *testing.T) {
 	server, fixture := newServer(t)
-	fixture.markAllResult = digest.MarkResult{Left: 0, Marked: 3}
-	response := do(t, server, http.MethodPost, "/api/mark-all", ``, nil)
+	fixture.markManyResult = digest.MarkResult{Left: 0, Marked: 3}
+	body := `{"uids":["1","2","2","3"],"revision":7}`
+	response := do(t, server, http.MethodPost, "/api/mark-all", body, nil)
 	if response.Code != http.StatusOK {
 		t.Fatalf("mark all: %d %s", response.Code, response.Body.String())
 	}
-	if fixture.markAllCalls != 1 {
-		t.Fatalf("calls=%d", fixture.markAllCalls)
+	if fixture.markManyCalls != 1 {
+		t.Fatalf("calls=%d", fixture.markManyCalls)
+	}
+	if len(fixture.markManyUIDs) != 3 {
+		t.Fatalf("uids=%v, want deduplicated selection", fixture.markManyUIDs)
+	}
+	if fixture.markManyRevision != 7 {
+		t.Fatalf("revision=%d", fixture.markManyRevision)
 	}
 	if body := response.Body.String(); !strings.Contains(body, `"marked":3`) {
 		t.Fatalf("body=%s", body)
 	}
-	fixture.markAllErr = errors.New("boom")
-	if response := do(t, server, http.MethodPost, "/api/mark-all", ``, nil); response.Code != http.StatusInternalServerError {
+
+	fixture.markManyErr = errors.New("boom")
+	if response := do(t, server, http.MethodPost, "/api/mark-all", `{"uids":["1"]}`, nil); response.Code != http.StatusInternalServerError {
 		t.Fatalf("failed mark all: %d", response.Code)
 	}
-	fixture.markAllErr = nil
+	fixture.markManyErr = nil
 	fixture.runBusy = true
-	if response := do(t, server, http.MethodPost, "/api/mark-all", ``, nil); response.Code != http.StatusConflict {
+	if response := do(t, server, http.MethodPost, "/api/mark-all", `{"uids":["1"]}`, nil); response.Code != http.StatusConflict {
 		t.Fatalf("busy: %d", response.Code)
+	}
+}
+
+func TestMarkAllRequiresUIDs(t *testing.T) {
+	server, _ := newServer(t)
+	for _, body := range []string{"", `{}`, `{"uids":[]}`, `{"uids":["  "]}`, `not json`} {
+		if response := do(t, server, http.MethodPost, "/api/mark-all", body, nil); response.Code != http.StatusBadRequest {
+			t.Fatalf("body %q: %d, want 400", body, response.Code)
+		}
+	}
+}
+
+func TestMarkAllStaleRevision(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.markManyErr = digest.ErrStaleRevision
+	response := do(t, server, http.MethodPost, "/api/mark-all", `{"uids":["1"],"revision":2}`, nil)
+	if response.Code != http.StatusConflict {
+		t.Fatalf("stale: %d", response.Code)
+	}
+	if body := response.Body.String(); !strings.Contains(body, `"stale"`) {
+		t.Fatalf("body=%s", body)
 	}
 }
 
