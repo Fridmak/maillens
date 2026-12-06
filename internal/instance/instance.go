@@ -6,7 +6,7 @@ package instance
 
 // Lock represents a held single-instance lock.
 type Lock struct {
-	handle uintptr
+	state lockState
 }
 
 // Acquire tries to take the named lock.

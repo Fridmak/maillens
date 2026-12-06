@@ -16,6 +16,11 @@ var (
 	errorAlreadyExists syscall.Errno = 183
 )
 
+// lockState holds the Windows mutex handle.
+type lockState struct {
+	handle uintptr
+}
+
 // acquire creates a named mutex and reports whether it already existed.
 //
 // The name lives in the current session, so two users can each run their own
@@ -39,13 +44,13 @@ func acquire(name string) (*Lock, bool, error) {
 		procCloseHandle.Call(handle)
 		return nil, false, nil
 	}
-	return &Lock{handle: handle}, true, nil
+	return &Lock{state: lockState{handle: handle}}, true, nil
 }
 
 // release closes the mutex handle, which frees the name.
 func (l *Lock) release() {
-	if l.handle != 0 {
-		procCloseHandle.Call(l.handle)
-		l.handle = 0
+	if l.state.handle != 0 {
+		procCloseHandle.Call(l.state.handle)
+		l.state.handle = 0
 	}
 }
