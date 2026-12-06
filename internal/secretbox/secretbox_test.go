@@ -152,6 +152,17 @@ func TestLoadOrCreateKeyRejectsBrokenFile(t *testing.T) {
 	}
 }
 
+func TestWrapVersion(t *testing.T) {
+	wrapped := wrapVersion([]byte{1, 2})
+	if len(wrapped) != 3 || wrapped[0] != formatVersion {
+		t.Fatalf("wrapped = %v", wrapped)
+	}
+	payload, err := unwrapVersion(wrapped)
+	if err != nil || !bytes.Equal(payload, []byte{1, 2}) {
+		t.Fatalf("round trip = %v, %v", payload, err)
+	}
+}
+
 func TestUnwrapVersion(t *testing.T) {
 	if _, err := unwrapVersion(nil); !errors.Is(err, ErrInvalidCiphertext) {
 		t.Fatalf("nil error = %v", err)
