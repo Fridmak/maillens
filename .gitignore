@@ -57,3 +57,6 @@ build/windows/*.syso
 
 # Scheduler state written next to config.json
 run-state.json
+
+# Model classification cache
+classification-cache.json
