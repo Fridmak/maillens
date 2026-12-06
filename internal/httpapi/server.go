@@ -166,6 +166,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	mux.HandleFunc("GET /settings", s.handleSettings)
+	mux.HandleFunc("POST /settings", s.handleSettingsSwitch)
 	mux.HandleFunc("GET /check", s.handleCheck)
 	mux.HandleFunc("GET /api/digest", s.handleDigest)
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
@@ -275,6 +276,33 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	passwordSet, apiKeySet := s.secretStatus()
 	writeHTML(w, renderSettings(cfg, instructions, s.deps.Contract, passwordSet, apiKeySet, s.maskedAPIKey(), s.deps.Version))
+}
+
+// handleSettingsSwitch applies the mailbox picked in the settings selector and
+// redirects back to the page.
+//
+// The selector is a plain form, so switching accounts works before any script
+// runs. A missing or unknown identifier is rejected without touching the
+// stored config.
+func (s *Server) handleSettingsSwitch(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	id := strings.TrimSpace(r.PostFormValue("account"))
+	if id == "" || s.deps.SetActiveAccount == nil {
+		http.Error(w, "account is not available", http.StatusBadRequest)
+		return
+	}
+	if err := s.deps.SetActiveAccount(id); err != nil {
+		http.Error(w, "account is not available", http.StatusBadRequest)
+		return
+	}
+	http.Redirect(w, r, "/settings", http.StatusSeeOther)
 }
 
 func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {

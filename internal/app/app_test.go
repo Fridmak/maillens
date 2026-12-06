@@ -403,7 +403,7 @@ func TestSelfcheck(t *testing.T) {
 	for _, check := range checks {
 		found[check.Name] = check.OK
 	}
-	for _, name := range []string{"config.json", "Пароль Gmail", "IMAP", "Ключ API", "Промпт", "Дайджест", "Журнал SQLite", "Запись в output"} {
+	for _, name := range []string{"config.json", "Почты", "Пароль", "IMAP", "Ключ API", "Промпт", "Активный аккаунт", "Дайджест", "Журнал SQLite", "Запись в output"} {
 		ok, exists := found[name]
 		if !exists {
 			t.Fatalf("missing check %q", name)

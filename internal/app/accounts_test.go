@@ -57,6 +57,37 @@ func TestAccountsAreIsolated(t *testing.T) {
 	}
 }
 
+func TestSelfcheckCoversEveryAccount(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.app.AddAccount("second@example.com", "imap.example.com", "secret", true); err != nil {
+		t.Fatalf("add account: %v", err)
+	}
+	passwordRows, imapRows, privateRows := 0, 0, 0
+	for _, check := range f.app.Selfcheck(context.Background(), false) {
+		switch check.Name {
+		case "Пароль":
+			passwordRows++
+			if !check.OK {
+				t.Fatalf("password: %s", check.Detail)
+			}
+			if strings.Contains(check.Detail, "приватный режим") {
+				privateRows++
+			}
+		case "IMAP":
+			imapRows++
+			if !check.OK {
+				t.Fatalf("imap: %s", check.Detail)
+			}
+		}
+	}
+	if passwordRows != 2 || imapRows != 2 {
+		t.Fatalf("password=%d imap=%d, want two rows each", passwordRows, imapRows)
+	}
+	if privateRows != 1 {
+		t.Fatalf("private mode rows = %d, want one", privateRows)
+	}
+}
+
 func TestAccountAPIThroughServer(t *testing.T) {
 	f := newFixture(t)
 	handler := f.app.NewServer().Handler()

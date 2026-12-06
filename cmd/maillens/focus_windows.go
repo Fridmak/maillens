@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"unicode/utf16"
 
+	"github.com/Fridmak/maillens/internal/autostart"
 	"github.com/Fridmak/maillens/internal/psrun"
 	"github.com/Fridmak/maillens/internal/winwindow"
 )
@@ -100,10 +101,6 @@ func pickWindow(windows []winwindow.Info, policy winwindow.Policy) (winwindow.In
 	return winwindow.Rank(candidates)
 }
 
-// scheduledTaskName is the per-user task that restarts MailLens after logon
-// and after the workstation is unlocked.
-const scheduledTaskName = "MailLens"
-
 // installScheduledTask registers the logon and unlock triggers.
 //
 // Creating a task for the current user usually works without elevation; when
@@ -135,7 +132,7 @@ func installScheduledTask(configPath string) error {
 	if err := os.WriteFile(path, encodeUTF16(xml), 0o600); err != nil {
 		return fmt.Errorf("write task xml: %w", err)
 	}
-	output, err := exec.Command("schtasks.exe", "/Create", "/TN", scheduledTaskName, "/XML", path, "/F").CombinedOutput() // #nosec G204 -- fixed binary, task name is a constant
+	output, err := exec.Command("schtasks.exe", "/Create", "/TN", autostart.TaskName, "/XML", path, "/F").CombinedOutput() // #nosec G204 -- fixed binary and constant task name
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
 	}
@@ -144,7 +141,7 @@ func installScheduledTask(configPath string) error {
 
 // removeScheduledTask deletes the task, ignoring a missing one.
 func removeScheduledTask() error {
-	output, err := exec.Command("schtasks.exe", "/Delete", "/TN", scheduledTaskName, "/F").CombinedOutput() // #nosec G204 -- fixed binary, task name is a constant
+	output, err := exec.Command("schtasks.exe", "/Delete", "/TN", autostart.TaskName, "/F").CombinedOutput() // #nosec G204 -- fixed binary and constant task name
 	if err != nil {
 		text := strings.ToLower(string(output))
 		if strings.Contains(text, "cannot find") || strings.Contains(text, "не удается найти") {

@@ -9,6 +9,28 @@ import (
 	"github.com/Fridmak/maillens/internal/uimark"
 )
 
+func TestSettingsPageRendersAccountOptions(t *testing.T) {
+	cfg := config.Default()
+	cfg.Accounts = []config.Account{
+		{ID: "acc-one", Email: "one@example.com", Enabled: true},
+		{ID: "acc-two", Email: "two@example.com", Enabled: true},
+	}
+	cfg.ActiveAccount = "acc-two"
+	page := RenderSettingsVersion(cfg, "", "", false, false, "", "")
+	for _, want := range []string{
+		`<option value="acc-one">one@example.com</option>`,
+		`<option value="acc-two" selected>two@example.com</option>`,
+		`value="two@example.com"`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("settings page misses %q", want)
+		}
+	}
+	if strings.Contains(page, "loadAccounts") {
+		t.Fatal("settings page still fills the account selector with a script")
+	}
+}
+
 func TestPageTitlesCarryTheWindowMarker(t *testing.T) {
 	presenter := NewPresenter(time.UTC, time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
 	pages := map[string]string{

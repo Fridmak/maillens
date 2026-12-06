@@ -184,8 +184,17 @@ func RenderSettingsVersion(cfg config.Config, instructions, contract string, pas
 	if cutoff != "" {
 		status = "Точка отсчёта: всё раньше " + cutoff + " не попадает в дайджест."
 	}
+	accountOptions := make([]settingsAccountOption, 0, len(normalized.Accounts))
+	for _, item := range normalized.Accounts {
+		accountOptions = append(accountOptions, settingsAccountOption{
+			ID:     item.ID,
+			Email:  item.Email,
+			Active: item.ID == normalized.ActiveAccount,
+		})
+	}
 	page := settingsPage{
 		pageHead:           newHead(uimark.Title("Настройки"), settingsNav(), settingsCSS+accountSwitchCSS),
+		Accounts:           accountOptions,
 		Email:              email,
 		IMAPHost:           imapHost,
 		BaseURL:            baseURL,

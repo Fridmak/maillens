@@ -86,9 +86,17 @@ type digestPage struct {
 	JS           template.JS
 }
 
+// settingsAccountOption is one mailbox in the settings selector.
+type settingsAccountOption struct {
+	ID     string
+	Email  string
+	Active bool
+}
+
 // settingsPage is the data of the settings page.
 type settingsPage struct {
 	pageHead
+	Accounts           []settingsAccountOption
 	Email              string
 	IMAPHost           string
 	BaseURL            string
@@ -278,26 +286,6 @@ const settingsScript = `
     return document.getElementById(id);
   }
 
-  async function loadAccounts() {
-    if (!accountSelect) return;
-    try {
-      const response = await fetch('/api/settings');
-      const data = await response.json();
-      const list = data.accounts || [];
-      accountSelect.innerHTML = '';
-      list.forEach(function (account) {
-        const option = document.createElement('option');
-        option.value = account.id;
-        option.textContent = account.email + (account.password_set ? '' : ' (нет пароля)');
-        if (account.active) option.selected = true;
-        accountSelect.appendChild(option);
-      });
-      if (accountRemove) accountRemove.disabled = list.length <= 1;
-    } catch (error) {
-      status.textContent = 'Не удалось загрузить список почт.';
-    }
-  }
-
   async function postAccount(path, payload) {
     const response = await fetch(path, {
       method: 'POST',
@@ -311,15 +299,10 @@ const settingsScript = `
     return data;
   }
 
-  if (accountSelect) {
-    accountSelect.addEventListener('change', async function () {
-      try {
-        await postAccount('/api/account/select', { id: accountSelect.value });
-        window.location.reload();
-      } catch (error) {
-        status.textContent = error.message;
-        await loadAccounts();
-      }
+  const accountForm = document.getElementById('account-form');
+  if (accountForm) {
+    accountForm.addEventListener('change', function () {
+      accountForm.submit();
     });
   }
   if (accountAddOpen && accountAddForm) {
@@ -1133,43 +1116,48 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
   <section class="panel">
     <h2>Подключение</h2>
     <p class="hint">Почта, пароль приложения и доступ к API. Секреты хранятся в отдельных файлах и не показываются на странице.</p>
-    <form id="connection-form" autocomplete="off">
-      <div class="account-bar">
-        <div class="account-pick">
-          <label class="field" for="account-select">Почта</label>
-          <select class="input" id="account-select"></select>
-        </div>
-        <div class="account-actions">
-          <button class="btn btn-ghost" id="account-add-open" type="button">Добавить почту</button>
-          <button class="btn btn-ghost" id="account-remove" type="button">Удалить</button>
-        </div>
+    <div class="account-bar">
+      <form class="account-pick" id="account-form" method="post" action="/settings">
+        <label class="field" for="account-select">Аккаунт</label>
+        <select class="input" id="account-select" name="account">
+          {{range .Accounts}}<option value="{{.ID}}"{{if .Active}} selected{{end}}>{{.Email}}</option>
+          {{end}}
+        </select>
+        <noscript><button class="btn btn-ghost" type="submit">Переключить</button></noscript>
+      </form>
+      <div class="account-actions">
+        <button class="btn btn-ghost" id="account-add-open" type="button">Добавить почту</button>
+        <button class="btn btn-ghost" id="account-remove" type="button"{{if le (len .Accounts) 1}} disabled{{end}}>Удалить</button>
       </div>
-      <div id="account-add-form" hidden>
-        <div class="two">
-          <div>
-            <label class="field" for="new-email">Новая почта</label>
-            <input class="input" id="new-email" type="email" placeholder="you@gmail.com" autocapitalize="off" autocorrect="off">
-          </div>
-          <div>
-            <label class="field" for="new-imap">Сервер IMAP</label>
-            <input class="input" id="new-imap" type="text" value="imap.gmail.com" autocapitalize="off" autocorrect="off" spellcheck="false">
-          </div>
-        </div>
-        <label class="field" for="new-password">Пароль приложения</label>
-        <input class="input" id="new-password" type="password" autocomplete="new-password" placeholder="пароль приложения Gmail">
-        <label class="toggle-row" for="new-private">
-          <input id="new-private" type="checkbox">
-          <span><b>Приватный режим</b> для этой почты</span>
-        </label>
-        <div class="row">
-          <button class="btn btn-primary" id="account-add" type="button">Добавить</button>
-          <button class="btn btn-ghost" id="account-add-cancel" type="button">Отмена</button>
-        </div>
-        <p class="hint">До 5 почт. У каждой свой журнал, дайджест и история.</p>
-      </div>
+    </div>
+    <p class="hint">Поля ниже относятся к выбранной почте. «Добавить почту» создаёт ещё один ящик, «Удалить» убирает выбранный.</p>
+    <div id="account-add-form" hidden>
       <div class="two">
         <div>
-          <label class="field" for="email">Почта</label>
+          <label class="field" for="new-email">Новая почта</label>
+          <input class="input" id="new-email" type="email" placeholder="you@gmail.com" autocapitalize="off" autocorrect="off">
+        </div>
+        <div>
+          <label class="field" for="new-imap">Сервер IMAP</label>
+          <input class="input" id="new-imap" type="text" value="imap.gmail.com" autocapitalize="off" autocorrect="off" spellcheck="false">
+        </div>
+      </div>
+      <label class="field" for="new-password">Пароль приложения</label>
+      <input class="input" id="new-password" type="password" autocomplete="new-password" placeholder="пароль приложения Gmail">
+      <label class="toggle-row" for="new-private">
+        <input id="new-private" type="checkbox">
+        <span><b>Приватный режим</b> для этой почты</span>
+      </label>
+      <div class="row">
+        <button class="btn btn-primary" id="account-add" type="button">Добавить</button>
+        <button class="btn btn-ghost" id="account-add-cancel" type="button">Отмена</button>
+      </div>
+      <p class="hint">До 5 почт. У каждой свой журнал, дайджест и история.</p>
+    </div>
+    <form id="connection-form" autocomplete="off">
+      <div class="two">
+        <div>
+          <label class="field" for="email">Адрес почты</label>
           <input class="input" id="email" type="email" required placeholder="you@gmail.com" value="{{.Email}}">
           <p class="hint">Адрес, с которого MailLens читает письма.</p>
         </div>
@@ -1342,7 +1330,7 @@ const checkTemplate = `{{define "check"}}<!doctype html>
 <main class="page">
   <section class="hero">
     <h1>Проверка</h1>
-    <p class="hero-sub">Конфиг, IMAP, ключ, промпт, state и автозапуск.</p>
+    <p class="hero-sub">Конфиг, почты, пароль, IMAP, ключ, промпт, дайджест, журнал и автозапуск.</p>
   </section>
 
   <div class="toolbar">

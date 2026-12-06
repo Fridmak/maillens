@@ -1001,6 +1001,25 @@ func TestServerListenAndServe(t *testing.T) {
 	_ = listener.Close()
 }
 
+func TestSettingsSwitchUsesTheSelectedAccount(t *testing.T) {
+	server, fixture := newServer(t)
+	form := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
+	response := do(t, server, http.MethodPost, "/settings", "account=acc-test", form)
+	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/settings" {
+		t.Fatalf("switch: status=%d location=%q", response.Code, response.Header().Get("Location"))
+	}
+	if fixture.accountCalls != 1 {
+		t.Fatalf("account calls = %d, want 1", fixture.accountCalls)
+	}
+	fixture.accountErr = errors.New("account problem")
+	if failed := do(t, server, http.MethodPost, "/settings", "account=acc-test", form); failed.Code != http.StatusBadRequest {
+		t.Fatalf("failed switch: status=%d", failed.Code)
+	}
+	if empty := do(t, server, http.MethodPost, "/settings", "", form); empty.Code != http.StatusBadRequest {
+		t.Fatalf("empty switch: status=%d", empty.Code)
+	}
+}
+
 func TestAccountEndpointsRejectBadRequests(t *testing.T) {
 	server, fixture := newServer(t)
 	fixture.accountErr = errors.New("account problem")

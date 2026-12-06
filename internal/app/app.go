@@ -10,11 +10,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Fridmak/maillens/internal/autostart"
 	"github.com/Fridmak/maillens/internal/classify"
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/digest"
@@ -75,7 +75,6 @@ type App struct {
 	digestURL    string
 	version      string
 	now          func() time.Time
-	dialMailbox  func(ctx context.Context) (digest.Mailbox, error)
 	customDial   digest.MailboxFactory
 	logPath      string
 	historyLimit int
@@ -316,7 +315,6 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 			break
 		}
 	}
-	application.dialMailbox = application.dialerFor(application.activeID, customDial)
 	return application, nil
 }
 
@@ -460,12 +458,7 @@ func (a *App) dialerFor(accountID string, custom digest.MailboxFactory) digest.M
 		if !ok {
 			return nil, fmt.Errorf("app: account %q is not configured", accountID)
 		}
-		password, err := secrets.PasswordFor(current)
-		if err != nil && strings.TrimSpace(current.PasswordFile) == "" {
-			// Single-account installations may keep the password only in the
-			// environment variable; keep that path working after the upgrade.
-			password, err = secrets.Value("GMAIL_APP_PASSWORD", "")
-		}
+		password, err := mailboxPassword(current)
 		if err != nil {
 			return nil, fmt.Errorf("app: password: %w", err)
 		}
@@ -477,6 +470,43 @@ func (a *App) dialerFor(accountID string, custom digest.MailboxFactory) digest.M
 			Timeout:  30 * time.Second,
 		})
 	}
+}
+
+// mailboxPassword returns the app password of one account.
+//
+// A single-account installation may keep the password only in the environment
+// variable, so that fallback stays available when the account has no file.
+func mailboxPassword(account config.Account) (string, error) {
+	password, err := secrets.PasswordFor(account)
+	if err != nil && strings.TrimSpace(account.PasswordFile) == "" {
+		return secrets.Value("GMAIL_APP_PASSWORD", "")
+	}
+	return password, err
+}
+
+// checkIMAP adds one IMAP row for an account.
+//
+// The dialer is built for the account itself, so a mailbox switched in the
+// interface is checked with its own host and password.
+func (a *App) checkIMAP(ctx context.Context, account config.Account, add func(name string, ok bool, detail string)) {
+	mailbox, err := a.dialerFor(account.ID, a.customDial)(ctx)
+	if err != nil {
+		add("IMAP", false, account.Email+": "+err.Error())
+		return
+	}
+	defer mailbox.Close()
+	uidv, err := mailbox.SelectINBOX(ctx)
+	if err != nil {
+		add("IMAP", false, account.Email+": "+err.Error())
+		return
+	}
+	uids, err := mailbox.SearchUnseenSince(ctx, a.now().AddDate(0, 0, -7))
+	if err != nil {
+		add("IMAP", false, account.Email+": "+err.Error())
+		return
+	}
+	add("IMAP", true, fmt.Sprintf("%s: вход выполнен, непрочитанных за 7 дней: %d, uidvalidity %s",
+		account.Email, len(uids), uidv))
 }
 
 // importStateInto copies state.json into an empty SQLite journal once.
@@ -1610,27 +1640,37 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 	}
 	add("Писем за запуск", true, fmt.Sprintf("лимит %d", cfg.EffectiveMaxEmails()))
 
-	if password, err := secrets.Password(cfg); err != nil {
-		add("Пароль Gmail", false, err.Error())
-	} else if password == "" {
-		add("Пароль Gmail", false, "пустой пароль")
-	} else {
-		add("Пароль Gmail", true, "найден")
-		if mailbox, err := a.dialMailbox(ctx); err != nil {
-			add("IMAP", false, err.Error())
-		} else {
-			defer mailbox.Close()
-			uidv, err := mailbox.SelectINBOX(ctx)
-			if err != nil {
-				add("IMAP", false, err.Error())
-			} else {
-				uids, err := mailbox.SearchUnseenSince(ctx, a.now().AddDate(0, 0, -7))
-				if err != nil {
-					add("IMAP", false, err.Error())
-				} else {
-					add("IMAP", true, fmt.Sprintf("вход выполнен, непрочитанных: %d, uidvalidity %s", len(uids), uidv))
-				}
-			}
+	enabledAccounts := 0
+	for _, account := range cfg.Accounts {
+		if account.Enabled {
+			enabledAccounts++
+		}
+	}
+	activeAccount, hasActive := cfg.Active()
+	accountsDetail := fmt.Sprintf("настроено %d из %d, включены %d",
+		len(cfg.Accounts), config.MaxAccounts, enabledAccounts)
+	if hasActive {
+		accountsDetail += ", активна " + activeAccount.Email
+	}
+	add("Почты", len(cfg.Accounts) > 0, accountsDetail)
+
+	for _, account := range cfg.Accounts {
+		if !account.Enabled {
+			continue
+		}
+		label := account.Email
+		if account.PrivateMode {
+			label += ", приватный режим"
+		}
+		password, err := mailboxPassword(account)
+		switch {
+		case err != nil:
+			add("Пароль", false, label+": "+err.Error())
+		case password == "":
+			add("Пароль", false, label+": пустой пароль")
+		default:
+			add("Пароль", true, label+": найден")
+			a.checkIMAP(ctx, account, add)
 		}
 	}
 
@@ -1648,21 +1688,26 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 	}
 
 	active := a.activeRuntime()
-	if active == nil {
-		add("Аккаунт", false, "почта не настроена")
-	} else if current, err := digest.LoadDigest(active.paths.DigestJSON); err != nil {
-		add("Дайджест", false, "output/digest.json отсутствует или сломан")
+	if active == nil || !hasActive {
+		add("Активный аккаунт", false, "почта не настроена")
 	} else {
-		add("Дайджест", true, fmt.Sprintf("писем %d, revision %d, complete %v", current.Total, current.Revision, current.Complete))
+		add("Активный аккаунт", true, activeAccount.Email)
+		if current, err := digest.LoadDigest(active.paths.DigestJSON); err != nil {
+			add("Дайджест", false, activeAccount.Email+": output/digest.json отсутствует или сломан")
+		} else {
+			add("Дайджест", true, fmt.Sprintf("%s: писем %d, revision %d, complete %v",
+				activeAccount.Email, current.Total, current.Revision, current.Complete))
+		}
 	}
 
 	if active != nil {
 		dbCount, dbErr := active.journal.Count(ctx)
 		dbValidity, _ := active.journal.UIDValidity(ctx)
 		if dbErr != nil {
-			add("Журнал SQLite", false, dbErr.Error())
+			add("Журнал SQLite", false, activeAccount.Email+": "+dbErr.Error())
 		} else {
-			add("Журнал SQLite", true, fmt.Sprintf("%d обработанных, uidvalidity %s, файл %s", dbCount, dbValidity, filepath.Base(active.dbPath)))
+			add("Журнал SQLite", true, fmt.Sprintf("%s: %d обработанных, uidvalidity %s, файл %s",
+				activeAccount.Email, dbCount, dbValidity, filepath.Base(active.dbPath)))
 		}
 	}
 
@@ -1675,21 +1720,15 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 	} else {
 		probe := filepath.Join(outputDir, ".write_test")
 		if err := os.WriteFile(probe, []byte("ok"), 0o600); err != nil {
-			add("Запись в output", false, err.Error())
+			add("Запись в output", false, activeAccount.Email+": "+err.Error())
 		} else {
 			_ = os.Remove(probe)
-			add("Запись в output", true, outputDir)
+			add("Запись в output", true, activeAccount.Email+": "+outputDir)
 		}
 	}
 
-	startup := filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "MailLens.lnk")
-	if goruntime.GOOS != "windows" {
-		add("Автозапуск", true, "не используется на этой платформе")
-	} else if _, err := os.Stat(startup); err != nil { // #nosec G703 -- fixed Startup path
-		add("Автозапуск", false, "ярлык не найден")
-	} else {
-		add("Автозапуск", true, startup)
-	}
+	status := autostart.Current()
+	add("Автозапуск", status.Installed, status.Detail)
 
 	if includeLLM {
 		if key, err := secrets.APIKey(cfg); err == nil && key != "" {
