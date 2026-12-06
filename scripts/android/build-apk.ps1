@@ -9,7 +9,9 @@
 [CmdletBinding()]
 param(
     [switch]$SkipAar,
-    [string]$Abi = "arm64-v8a"
+    [string]$Abi = "arm64-v8a",
+    [string]$VersionName = "",
+    [int]$VersionCode = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -88,7 +90,14 @@ try {
     # OneDrive can keep the previous APK open; Gradle then appends a new zip
     # after the old one instead of truncating it. Start from a clean file.
     Remove-Item (Join-Path $android "app\build\outputs\apk\debug\*.apk") -Force -ErrorAction SilentlyContinue
-    & $gradle assembleDebug --no-daemon
+    $gradleArgs = @()
+    if ($VersionName) { $gradleArgs += "-PversionName=$VersionName" }
+    if ($VersionCode -gt 0) { $gradleArgs += "-PversionCode=$VersionCode" }
+    # Gradle writes javac warnings to stderr. PowerShell with Stop treats that
+    # as a terminating error even when the build succeeds, so merge the streams
+    # through cmd and let the process exit code decide.
+    $gradleCommand = '"' + $gradle + '" assembleDebug --no-daemon ' + ($gradleArgs -join ' ') + ' 2>&1'
+    & cmd.exe /c $gradleCommand
     if ($LASTEXITCODE -ne 0) { throw "gradle assembleDebug failed with $LASTEXITCODE" }
 } finally {
     Pop-Location
