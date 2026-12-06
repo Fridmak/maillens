@@ -200,8 +200,9 @@ jobs:
             cd dist
             find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' \
               | sort \
-              | xargs -r sha256sum > SHA256SUMS
-          )
+              | xargs -r sha256sum
+          ) > SHA256SUMS.tmp
+          mv SHA256SUMS.tmp dist/SHA256SUMS
           ( cd dist && sha256sum -c SHA256SUMS )
           {
             echo "### Release assets"
