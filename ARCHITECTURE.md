@@ -1,4 +1,4 @@
-# MailLens Go — архитектура
+﻿# MailLens Go — архитектура
 
 Порт Python-версии MailLens на Go. Стандартная библиотека и `modernc.org/sqlite` (чистый Go, без cgo).
 Модуль: `github.com/Fridmak/maillens`. Go 1.27.4.
@@ -19,10 +19,11 @@
 | Пакет | Ответственность |
 |---|---|
 | `internal/domain` | Общие типы: Message, Item, HistoryEntry, State, Digest, Importance, Category |
-| `internal/config` | `config.json`: загрузка, сохранение, дефолты, валидация |
+| `internal/config` | `config.json`: аккаунты, загрузка, сохранение, дефолты, валидация |
 | `internal/timewindow` | Окно дат: `cutoff_date` в зоне пользователя, `days_back`, запас для IMAP |
 | `internal/maildate` | Единый разбор дат писем, заголовков и старых файлов |
 | `internal/runstate` | Durable-состояние проверок: попытка, успех, ошибка |
+| `internal/itemcache` | Кэш разбора по Message-ID между аккаунтами |
 | `internal/schedule` | Политика интервала, бэкофф и общий цикл планировщика |
 | `internal/journal` | Интерфейс журнала: UIDVALIDITY, дедупликация, история |
 | `internal/journal/sqlite` | SQLite-журнал: схема, транзакции, импорт `state.json` |
@@ -154,6 +155,29 @@ func (a *App) SecretStatus() (passwordSet, apiKeySet bool) // только фл�
 func (a *App) MaskedAPIKey() string // частично скрытый ключ для страницы настроек
 func (a *App) Models(ctx context.Context) ([]string, error) // текущий снимок конфига и ключ из secrets.APIKey
 ```
+
+## Аккаунты
+
+`config.json` хранит до пяти профилей в `accounts` и выбранный `active_account`.
+Старый конфиг с одним `email` превращается в первый профиль при загрузке и
+переписывается в новом виде при старте.
+
+Каждый профиль получает отдельный каталог `data/accounts/<id>/`:
+
+```text
+maillens.db      журнал UID и Message-ID
+output/          digest.json, digest.html, digest.md
+usage.json       дневная статистика
+usage.log        строки по каждому прогону с токенами
+run-state.json   последняя попытка, успех и ошибка
+run.lock         блокировка одного прогона
+```
+
+`App` держит карту `accountRuntime`; активный профиль выбирают страница настроек и
+переключатель в шапке. Планировщик обходит включённые профили последовательно,
+поэтому модель никогда не получает несколько промптов одновременно. Общий
+`daily_token_limit` считается по `usage.log` всех профилей, а `itemcache` хранит
+разбор по Message-ID: одинаковое письмо в двух ящиках классифицируется один раз.
 
 ## Настройки
 

@@ -2,6 +2,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -189,6 +190,14 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 	if !custom.lenient {
 		if err := cfg.Validate(); err != nil {
 			return nil, fmt.Errorf("app: invalid config: %w", err)
+		}
+	}
+	// Persist the account layout once, so the legacy single-account keys do
+	// not linger in config.json after an upgrade.
+	if raw, readErr := os.ReadFile(absolute); readErr == nil &&
+		!bytes.Contains(raw, []byte(`"accounts"`)) && len(cfg.Accounts) > 0 {
+		if saveErr := config.Save(absolute, cfg); saveErr != nil {
+			return nil, fmt.Errorf("app: migrate config: %w", saveErr)
 		}
 	}
 	baseDir := filepath.Dir(absolute)
@@ -452,6 +461,11 @@ func (a *App) dialerFor(accountID string, custom digest.MailboxFactory) digest.M
 			return nil, fmt.Errorf("app: account %q is not configured", accountID)
 		}
 		password, err := secrets.PasswordFor(current)
+		if err != nil && strings.TrimSpace(current.PasswordFile) == "" {
+			// Single-account installations may keep the password only in the
+			// environment variable; keep that path working after the upgrade.
+			password, err = secrets.Value("GMAIL_APP_PASSWORD", "")
+		}
 		if err != nil {
 			return nil, fmt.Errorf("app: password: %w", err)
 		}
@@ -881,8 +895,16 @@ func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error {
 	if err := config.Save(a.cfgPath, cfg); err != nil {
 		return fmt.Errorf("app: save config: %w", err)
 	}
+	if a.runtimeFor(account.ID) == nil {
+		runtime, err := a.openAccount(account, false, a.customDial)
+		if err != nil {
+			return err
+		}
+		a.setRuntime(account.ID, runtime)
+	}
 	a.cfgMu.Lock()
 	a.cfg = cfg
+	a.activeID = cfg.ActiveAccount
 	a.cfgMu.Unlock()
 	a.Wake()
 	return nil

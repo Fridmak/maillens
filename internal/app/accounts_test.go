@@ -2,6 +2,9 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -51,6 +54,47 @@ func TestAccountsAreIsolated(t *testing.T) {
 	}
 	if err := f.app.RemoveAccount(first.ID); err == nil {
 		t.Fatal("removing the last account must fail")
+	}
+}
+
+func TestAccountAPIThroughServer(t *testing.T) {
+	f := newFixture(t)
+	handler := f.app.NewServer().Handler()
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
+		request.Host = "127.0.0.1:47821"
+		if body != "" {
+			request.Header.Set("Content-Type", "application/json")
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		return recorder
+	}
+
+	if response := call(http.MethodGet, "/api/accounts", ""); response.Code != http.StatusOK ||
+		!strings.Contains(response.Body.String(), "user@example.com") {
+		t.Fatalf("accounts: %d %s", response.Code, response.Body.String())
+	}
+	add := call(http.MethodPost, "/api/account/add",
+		`{"email":"second@example.com","imap_host":"imap.example.com","password":"secret"}`)
+	if add.Code != http.StatusOK {
+		t.Fatalf("add: %d %s", add.Code, add.Body.String())
+	}
+	var added struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(add.Body.Bytes(), &added); err != nil || added.ID == "" {
+		t.Fatalf("add body: %s", add.Body.String())
+	}
+	first := f.app.Accounts()[0].ID
+	if response := call(http.MethodPost, "/api/account/select", `{"id":"`+first+`"}`); response.Code != http.StatusOK {
+		t.Fatalf("select: %d %s", response.Code, response.Body.String())
+	}
+	if response := call(http.MethodPost, "/api/account/remove", `{"id":"`+added.ID+`"}`); response.Code != http.StatusOK {
+		t.Fatalf("remove: %d %s", response.Code, response.Body.String())
+	}
+	if len(f.app.Accounts()) != 1 {
+		t.Fatalf("accounts after remove = %d", len(f.app.Accounts()))
 	}
 }
 

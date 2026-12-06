@@ -48,6 +48,8 @@ type depsFixture struct {
 	markManyResult   digest.MarkResult
 	markManyUIDs     []string
 	markManyRevision int
+	accountErr       error
+	accountCalls     int
 }
 
 func newServer(t *testing.T) (*Server, *depsFixture) {
@@ -112,6 +114,22 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 		Contract: "ФОРМАТ ОТВЕТА",
 		Digest: func() (domain.Digest, error) {
 			return fixture.digestValue, fixture.digestErr
+		},
+		AddAccount: func(email, host, password string) (config.Account, error) {
+			fixture.accountCalls++
+			return config.Account{ID: "acc-test"}, fixture.accountErr
+		},
+		UpdateAccount: func(id, email, host, password string) error {
+			fixture.accountCalls++
+			return fixture.accountErr
+		},
+		RemoveAccount: func(id string) error {
+			fixture.accountCalls++
+			return fixture.accountErr
+		},
+		SetActiveAccount: func(id string) error {
+			fixture.accountCalls++
+			return fixture.accountErr
 		},
 		MarkRead: func(uid string) (digest.MarkResult, error) {
 			fixture.markUID = uid
@@ -979,4 +997,28 @@ func TestServerListenAndServe(t *testing.T) {
 		t.Fatalf("status=%d", response.StatusCode)
 	}
 	_ = listener.Close()
+}
+
+func TestAccountEndpointsRejectBadRequests(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.accountErr = errors.New("account problem")
+	cases := []struct {
+		path string
+		body string
+		code int
+	}{
+		{"/api/account/select", `{`, http.StatusBadRequest},
+		{"/api/account/select", `{"id":"acc-test"}`, http.StatusBadRequest},
+		{"/api/account/add", `{"email":"user@example.com"}`, http.StatusBadRequest},
+		{"/api/account/remove", `{"id":"acc-test"}`, http.StatusBadRequest},
+	}
+	for _, test := range cases {
+		response := do(t, server, http.MethodPost, test.path, test.body, nil)
+		if response.Code != test.code {
+			t.Errorf("%s %s: %d, want %d", test.path, test.body, response.Code, test.code)
+		}
+	}
+	if fixture.accountCalls == 0 {
+		t.Fatal("account callbacks were not called")
+	}
 }

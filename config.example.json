@@ -1,13 +1,21 @@
 {
-  "email": "you@gmail.com",
-  "imap_host": "imap.gmail.com",
-  "password_file": "C:\\Users\\you\\.gmail_app_password",
+  "accounts": [
+    {
+      "id": "acc-example",
+      "email": "you@gmail.com",
+      "imap_host": "imap.gmail.com",
+      "password_file": "C:\\Users\\you\\.gmail_app_password",
+      "enabled": true
+    }
+  ],
+  "active_account": "acc-example",
   "days_back": 7,
   "cutoff_date": "",
   "max_emails": 10,
   "body_chars": 1400,
   "min_interval_minutes": 240,
   "daily_email_limit": 120,
+  "daily_token_limit": 200000,
   "open_browser": true,
   "open_on_new_mail": false,
   "llm": {
