@@ -21,7 +21,7 @@ func TestAccountsAreIsolated(t *testing.T) {
 		t.Fatalf("digest path = %q", f.app.Paths().DigestJSON)
 	}
 
-	second, err := f.app.AddAccount("second@example.com", "imap.example.com", "secret")
+	second, err := f.app.AddAccount("second@example.com", "imap.example.com", "secret", true)
 	if err != nil {
 		t.Fatalf("add account: %v", err)
 	}
@@ -101,17 +101,17 @@ func TestAccountAPIThroughServer(t *testing.T) {
 func TestAddAccountRejectsDuplicatesAndLimit(t *testing.T) {
 	f := newFixture(t)
 	first := f.app.Accounts()[0]
-	if _, err := f.app.AddAccount(first.Email, "imap.example.com", ""); err == nil {
+	if _, err := f.app.AddAccount(first.Email, "imap.example.com", "", false); err == nil {
 		t.Fatal("duplicate address accepted")
 	}
 	for i := 0; i < 4; i++ {
 		if _, err := f.app.AddAccount(
-			"user"+string(rune('a'+i))+"@example.com", "imap.example.com", "",
+			"user"+string(rune('a'+i))+"@example.com", "imap.example.com", "", false,
 		); err != nil {
 			t.Fatalf("add %d: %v", i, err)
 		}
 	}
-	if _, err := f.app.AddAccount("overflow@example.com", "imap.example.com", ""); err == nil {
+	if _, err := f.app.AddAccount("overflow@example.com", "imap.example.com", "", false); err == nil {
 		t.Fatal("sixth account accepted")
 	}
 }

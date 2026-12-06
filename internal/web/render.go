@@ -196,6 +196,7 @@ func RenderSettingsVersion(cfg config.Config, instructions, contract string, pas
 		MinIntervalMinutes: minInterval,
 		DailyEmailLimit:    dailyLimit,
 		DailyTokenLimit:    dailyTokens,
+		PrivateMode:        account.PrivateMode,
 		Cutoff:             cutoff,
 		PasswordSet:        passwordSet,
 		APIKeySet:          apiKeySet,

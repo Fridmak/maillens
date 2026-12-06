@@ -115,7 +115,7 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 		Digest: func() (domain.Digest, error) {
 			return fixture.digestValue, fixture.digestErr
 		},
-		AddAccount: func(email, host, password string) (config.Account, error) {
+		AddAccount: func(email, host, password string, privateMode bool) (config.Account, error) {
 			fixture.accountCalls++
 			return config.Account{ID: "acc-test"}, fixture.accountErr
 		},
@@ -337,6 +337,7 @@ func TestSaveSettings(t *testing.T) {
 		"body_chars": 2000,
 		"min_interval_minutes": 60,
 		"daily_email_limit": 50,
+		"private_mode": true,
 		"llm": {"base_url": "https://api.example.com/v1", "model": "model-2", "max_tokens": 9000},
 		"password": "app-password",
 		"api_key": "api-key"
@@ -352,7 +353,8 @@ func TestSaveSettings(t *testing.T) {
 		t.Fatalf("setup calls=%d", fixture.setupCalls)
 	}
 	cfg := fixture.savedConfig
-	if len(cfg.Accounts) != 1 || cfg.Accounts[0].Email != "new@example.com" || cfg.Accounts[0].IMAPHost != "imap.example.com" {
+	if len(cfg.Accounts) != 1 || cfg.Accounts[0].Email != "new@example.com" ||
+		cfg.Accounts[0].IMAPHost != "imap.example.com" || !cfg.Accounts[0].PrivateMode {
 		t.Fatalf("account=%+v", cfg)
 	}
 	if cfg.DaysBack != 14 || cfg.CutoffDate != "2026-12-01" || cfg.MaxEmails != 25 || cfg.BodyChars != 2000 {

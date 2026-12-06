@@ -5,6 +5,7 @@
       "email": "you@gmail.com",
       "imap_host": "imap.gmail.com",
       "password_file": "C:\\Users\\you\\.gmail_app_password",
+      "private_mode": false,
       "enabled": true
     }
   ],

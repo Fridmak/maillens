@@ -51,7 +51,7 @@ type Deps struct {
 	SaveSetup        func(config.Config, string, string) error
 	SecretStatus     func() (passwordSet, apiKeySet bool)
 	SecretStatusFor  func(accountID string) (passwordSet, apiKeySet bool)
-	AddAccount       func(email, host, password string) (config.Account, error)
+	AddAccount       func(email, host, password string, privateMode bool) (config.Account, error)
 	UpdateAccount    func(id, email, host, password string) error
 	RemoveAccount    func(id string) error
 	SetActiveAccount func(id string) error
@@ -313,6 +313,7 @@ type settingsAccount struct {
 	Email       string `json:"email"`
 	IMAPHost    string `json:"imap_host"`
 	PasswordSet bool   `json:"password_set"`
+	PrivateMode bool   `json:"private_mode"`
 	Active      bool   `json:"active"`
 }
 
@@ -332,6 +333,7 @@ type settingsResponse struct {
 	MinIntervalMinutes int               `json:"min_interval_minutes"`
 	DailyEmailLimit    int               `json:"daily_email_limit"`
 	DailyTokenLimit    int               `json:"daily_token_limit"`
+	PrivateMode        bool              `json:"private_mode"`
 	LLM                settingsLLM       `json:"llm"`
 	PasswordSet        bool              `json:"password_set"`
 	APIKeySet          bool              `json:"api_key_set"`
@@ -359,6 +361,7 @@ type settingsPayload struct {
 	MinIntervalMinutes *int                `json:"min_interval_minutes"`
 	DailyEmailLimit    *int                `json:"daily_email_limit"`
 	DailyTokenLimit    *int                `json:"daily_token_limit"`
+	PrivateMode        *bool               `json:"private_mode"`
 	LLM                *settingsLLMPayload `json:"llm"`
 	Password           *string             `json:"password"`
 	APIKey             *string             `json:"api_key"`
@@ -405,6 +408,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 			Email:       account.Email,
 			IMAPHost:    account.IMAPHost,
 			PasswordSet: set,
+			PrivateMode: account.PrivateMode,
 			Active:      account.ID == cfg.ActiveAccount,
 		})
 	}
@@ -420,6 +424,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		MinIntervalMinutes: cfg.MinIntervalMinutes,
 		DailyEmailLimit:    cfg.DailyEmailLimit,
 		DailyTokenLimit:    cfg.DailyTokenLimit,
+		PrivateMode:        active.PrivateMode,
 		LLM: settingsLLM{
 			BaseURL:   cfg.LLM.BaseURL,
 			Model:     cfg.LLM.Model,
@@ -547,15 +552,16 @@ func (s *Server) handleAccountAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var payload struct {
-		Email    string `json:"email"`
-		IMAPHost string `json:"imap_host"`
-		Password string `json:"password"`
+		Email       string `json:"email"`
+		IMAPHost    string `json:"imap_host"`
+		Password    string `json:"password"`
+		PrivateMode bool   `json:"private_mode"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&payload); err != nil {
 		writeJSON(w, map[string]string{"status": "bad request"}, http.StatusBadRequest)
 		return
 	}
-	account, err := s.deps.AddAccount(payload.Email, payload.IMAPHost, payload.Password)
+	account, err := s.deps.AddAccount(payload.Email, payload.IMAPHost, payload.Password, payload.PrivateMode)
 	if err != nil {
 		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
 		return
@@ -661,6 +667,14 @@ func applySettings(cfg *config.Config, payload settingsPayload) {
 	}
 	if payload.DailyTokenLimit != nil {
 		normalized.DailyTokenLimit = *payload.DailyTokenLimit
+	}
+	if payload.PrivateMode != nil && hasActive {
+		active.PrivateMode = *payload.PrivateMode
+		for i := range normalized.Accounts {
+			if normalized.Accounts[i].ID == active.ID {
+				normalized.Accounts[i] = active
+			}
+		}
 	}
 	if payload.LLM != nil {
 		if payload.LLM.BaseURL != nil {

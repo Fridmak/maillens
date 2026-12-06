@@ -69,6 +69,36 @@ func TestClassifyPageUsesMessageIDCache(t *testing.T) {
 	}
 }
 
+func TestPrivateModeHidesBodyFromPrompt(t *testing.T) {
+	var bodies []string
+	service := New(Deps{
+		Model:      &fakeModel{},
+		ParseItems: parseFromMessages,
+		Local:      localClassifier,
+		BuildPrompt: func(_ string, messages []domain.Message) string {
+			bodies = bodies[:0]
+			for _, message := range messages {
+				bodies = append(bodies, message.Body)
+			}
+			return "prompt"
+		},
+		Instructions: func() (string, error) { return "инструкция", nil },
+		Now:          time.Now,
+	})
+	messages := []domain.Message{{
+		UID: "1", MessageID: "<private@example.com>", Subject: "Тема",
+		Body: "Секретный текст письма.",
+	}}
+	service.classifyPage(context.Background(), messages, "", RunOptions{BatchSize: 8, Private: true}, false)
+	if len(bodies) != 1 || bodies[0] != "" {
+		t.Fatalf("private prompt bodies = %q, want empty", bodies)
+	}
+	service.classifyPage(context.Background(), messages, "", RunOptions{BatchSize: 8}, false)
+	if len(bodies) != 1 || bodies[0] != "Секретный текст письма." {
+		t.Fatalf("normal prompt bodies = %q", bodies)
+	}
+}
+
 func TestClassifyPageStopsAtTokenBudget(t *testing.T) {
 	model := &fakeModel{}
 	service := New(Deps{

@@ -99,6 +99,7 @@ type settingsPage struct {
 	MinIntervalMinutes int
 	DailyEmailLimit    int
 	DailyTokenLimit    int
+	PrivateMode        bool
 	Cutoff             string
 	PasswordSet        bool
 	APIKeySet          bool
@@ -132,6 +133,11 @@ const settingsCSS = `
   }
   .account-pick { flex: 1; min-width: 240px; }
   .account-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .toggle-row {
+    display: flex; gap: 10px; align-items: flex-start; margin: 14px 0 4px;
+    font-size: 13px; line-height: 1.45; cursor: pointer;
+  }
+  .toggle-row input { margin-top: 3px; }
   #account-add-form {
     border: 1px dashed var(--border); border-radius: var(--radius-md);
     padding: 4px 14px 14px; margin: 8px 0 12px;
@@ -336,7 +342,7 @@ const settingsScript = `
         return;
       }
       try {
-        await postAccount('/api/account/add', { email: email, imap_host: host, password: password });
+        await postAccount('/api/account/add', { email: email, imap_host: host, password: password, private_mode: field('new-private').checked });
         window.location.reload();
       } catch (error) {
         status.textContent = error.message;
@@ -385,7 +391,8 @@ const settingsScript = `
       body_chars: Number(field('body-chars').value),
       min_interval_minutes: Number(field('min-interval').value),
       daily_email_limit: Number(field('daily-limit').value),
-    daily_token_limit: Number(field('daily-token-limit').value),
+      daily_token_limit: Number(field('daily-token-limit').value),
+      private_mode: field('private-mode').checked,
       cutoff_date: field('cutoff').value,
       llm: {
         base_url: field('base-url').value.trim(),
@@ -1150,6 +1157,10 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
         </div>
         <label class="field" for="new-password">Пароль приложения</label>
         <input class="input" id="new-password" type="password" autocomplete="new-password" placeholder="пароль приложения Gmail">
+        <label class="toggle-row" for="new-private">
+          <input id="new-private" type="checkbox">
+          <span><b>Приватный режим</b> для этой почты</span>
+        </label>
         <div class="row">
           <button class="btn btn-primary" id="account-add" type="button">Добавить</button>
           <button class="btn btn-ghost" id="account-add-cancel" type="button">Отмена</button>
@@ -1172,6 +1183,12 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
       <label class="field" for="password">Пароль приложения</label>
       <input class="input" id="password" type="password" autocomplete="new-password" placeholder="оставьте пустым, чтобы не менять">
       <p class="hint">Статус: <span id="password-state">{{if .PasswordSet}}задан{{else}}не задан{{end}}</span>. Для Gmail нужен пароль приложения, а не пароль аккаунта.</p>
+
+      <label class="toggle-row" for="private-mode">
+        <input id="private-mode" type="checkbox"{{if .PrivateMode}} checked{{end}}>
+        <span><b>Приватный режим</b> — модель видит только тему, отправителя и дату, без тела письма.</span>
+      </label>
+      <p class="hint">Включается отдельно для каждой почты. Локальный классификатор по-прежнему работает без сети.</p>
 
       <div class="two">
         <div>

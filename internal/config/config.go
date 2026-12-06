@@ -73,6 +73,11 @@ type Account struct {
 	IMAPHost string `json:"imap_host"`
 	// PasswordFile is the file that holds the app password.
 	PasswordFile string `json:"password_file"`
+	// PrivateMode hides message bodies from the model.
+	//
+	// Only the subject, sender and date are sent; the local classifier may
+	// still read the body because it runs in this process.
+	PrivateMode bool `json:"private_mode,omitempty"`
 	// Enabled allows keeping a profile while excluding it from background runs.
 	Enabled bool `json:"enabled"`
 }

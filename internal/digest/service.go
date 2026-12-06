@@ -124,6 +124,8 @@ type RunOptions struct {
 	LimitTokens bool
 	// TokenBudget is the remaining token allowance for the day.
 	TokenBudget int
+	// Private hides message bodies from the model prompt.
+	Private bool
 	// Since is a legacy lower bound used when Window is not resolved.
 	//
 	// Deprecated: callers must set Window. The field stays for older tests
@@ -672,7 +674,11 @@ func (s *Service) classifyPage(
 			applyLocal(items, sources, indexes, s.deps.Local(batch))
 			continue
 		}
-		prompt := s.deps.BuildPrompt(instructions, batch)
+		promptMessages := batch
+		if opts.Private {
+			promptMessages = redactBodies(batch)
+		}
+		prompt := s.deps.BuildPrompt(instructions, promptMessages)
 		completion, err := s.deps.Model.Complete(ctx, prompt)
 		tokens += completion.Tokens
 		cost += completion.Cost
@@ -710,6 +716,16 @@ func (s *Service) classifyPage(
 		}
 	}
 	return items, sources, tokens, cost
+}
+
+// redactBodies returns copies without bodies for the model prompt.
+func redactBodies(messages []domain.Message) []domain.Message {
+	redacted := make([]domain.Message, len(messages))
+	for i, message := range messages {
+		message.Body = ""
+		redacted[i] = message
+	}
+	return redacted
 }
 
 // applyLocal fills the given positions with local classifications.

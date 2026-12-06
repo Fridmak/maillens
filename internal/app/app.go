@@ -640,7 +640,7 @@ func (a *App) Accounts() []config.Account {
 }
 
 // AddAccount appends a mailbox profile and opens its data files.
-func (a *App) AddAccount(email, host, password string) (config.Account, error) {
+func (a *App) AddAccount(email, host, password string, privateMode bool) (config.Account, error) {
 	cfg := a.configSnapshot().Normalized()
 	if len(cfg.Accounts) >= config.MaxAccounts {
 		return config.Account{}, fmt.Errorf("app: не больше %d почт", config.MaxAccounts)
@@ -651,10 +651,11 @@ func (a *App) AddAccount(email, host, password string) (config.Account, error) {
 		host = config.DefaultIMAPHost
 	}
 	account := config.Account{
-		ID:       config.AccountID(email),
-		Email:    email,
-		IMAPHost: host,
-		Enabled:  true,
+		ID:          config.AccountID(email),
+		Email:       email,
+		IMAPHost:    host,
+		PrivateMode: privateMode,
+		Enabled:     true,
 	}
 	for _, existing := range cfg.Accounts {
 		if existing.ID == account.ID || strings.EqualFold(existing.Email, email) {
@@ -1207,6 +1208,10 @@ func (a *App) runRuntime(ctx context.Context, runtime *accountRuntime, cfg confi
 	deps.Mailboxes = a.dialerFor(runtime.id, a.customDial)
 	service := digest.New(deps)
 
+	private := false
+	if account, ok := cfg.AccountByID(runtime.id); ok {
+		private = account.PrivateMode
+	}
 	result, err := service.Run(ctx, digest.RunOptions{
 		Paths:       runtime.paths,
 		Window:      window,
@@ -1219,6 +1224,7 @@ func (a *App) runRuntime(ctx context.Context, runtime *accountRuntime, cfg confi
 		DigestURL:   a.DigestURL(),
 		LimitTokens: true,
 		TokenBudget: a.remainingTokens(cfg),
+		Private:     private,
 	})
 	if err != nil {
 		_ = runtime.runState.Failure(err)
