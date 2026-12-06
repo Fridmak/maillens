@@ -31,6 +31,22 @@ func TestSettingsPageRendersAccountOptions(t *testing.T) {
 	}
 }
 
+func TestDailyTokenInputAcceptsTheDefault(t *testing.T) {
+	page := RenderSettingsVersion(config.Default(), "", "", false, false, "", "")
+	start := strings.Index(page, `id="daily-token-limit"`)
+	if start < 0 {
+		t.Fatal("settings page has no token limit input")
+	}
+	end := strings.Index(page[start:], ">")
+	if end < 0 {
+		t.Fatal("token limit input is not closed")
+	}
+	tag := page[start : start+end]
+	if !strings.Contains(tag, `step="1"`) {
+		t.Fatalf("token limit input rejects the default: %s", tag)
+	}
+}
+
 func TestAccountSwitcherReusesTheSharedSelect(t *testing.T) {
 	if !strings.Contains(runJS, "select-wrap account-switch") {
 		t.Fatal("account switcher does not use the shared select wrapper")

@@ -1240,7 +1240,7 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
 
       <div>
         <label class="field" for="daily-token-limit">Токенов модели в день на все почты</label>
-        <input class="input" id="daily-token-limit" type="number" min="1" max="10000000" step="1000" value="{{.DailyTokenLimit}}">
+        <input class="input" id="daily-token-limit" type="number" min="1" max="10000000" step="1" value="{{.DailyTokenLimit}}">
         <p class="hint">Общий потолок для всех аккаунтов. После него сбор идёт без модели до следующего дня.</p>
       </div>
 
