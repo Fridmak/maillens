@@ -63,6 +63,7 @@ type depsFixture struct {
 	providerKeySet   map[string]bool
 	privateDefault   bool
 	quota            QuotaStatus
+	usage            UsageStatus
 	updateResult     update.Result
 	updateErr        error
 }
@@ -156,6 +157,7 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 		},
 		PrivateDefault: func() bool { return fixture.privateDefault },
 		Quota:          func() QuotaStatus { return fixture.quota },
+		Usage:          func() UsageStatus { return fixture.usage },
 		Models: func(context.Context) ([]string, error) {
 			fixture.modelsCalls++
 			return fixture.models, fixture.modelsErr

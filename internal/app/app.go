@@ -539,6 +539,7 @@ func (a *App) NewServer() *httpapi.Server {
 		TestProvider:      a.TestProvider,
 		PrivateDefault:    a.PrivateDefault,
 		Quota:             a.QuotaStatus,
+		Usage:             a.UsageStatus,
 		Models:            a.Models,
 		Instructions:      a.Instructions,
 		SaveInstructions:  a.SaveInstructions,

@@ -71,6 +71,64 @@ type QuotaStatus struct {
 	BlockedUntil string `json:"blocked_until,omitempty"`
 }
 
+// UsageToday is the model usage of the current local day.
+type UsageToday struct {
+	// Date is the local day in YYYY-MM-DD form.
+	Date string `json:"date"`
+	// Tokens is the number of completion tokens recorded in usage.log.
+	Tokens int `json:"tokens"`
+	// Runs is the number of completed digest runs that called the model.
+	Runs int `json:"runs"`
+	// Emails is the number of messages sent to the model.
+	Emails int `json:"emails"`
+	// Cost is the reported provider cost, when the provider returns one.
+	Cost float64 `json:"cost"`
+}
+
+// UsageProvider is one provider profile with its share of today's usage.
+type UsageProvider struct {
+	// ID is the provider profile identifier, empty when the model is unknown.
+	ID string `json:"id"`
+	// Name is the profile display name or the model identifier as a fallback.
+	Name string `json:"name"`
+	// Model is the model identifier recorded in usage.log.
+	Model string `json:"model"`
+	// Tokens is the completion tokens spent by this model today.
+	Tokens int `json:"tokens"`
+	// Runs is the number of runs that used this model today.
+	Runs int `json:"runs"`
+}
+
+// UsageLastRun describes the latest recorded digest run.
+type UsageLastRun struct {
+	// Time is the run time in RFC3339 form.
+	Time string `json:"time"`
+	// Tokens is the completion tokens spent by that run.
+	Tokens int `json:"tokens"`
+	// Model is the model identifier used by that run.
+	Model string `json:"model"`
+}
+
+// UsageLimits describes the shared daily token budget.
+type UsageLimits struct {
+	// Tokens is the configured daily completion-token limit, zero when unset.
+	Tokens int `json:"tokens"`
+	// TokenPercent is the used share of the limit, rounded to one decimal.
+	TokenPercent float64 `json:"token_percent"`
+}
+
+// UsageStatus is the read-only model usage shown by the redesigned pages.
+//
+// It is aggregated across every mailbox because the daily token budget is
+// shared by the process. No prompt, subject or address is included.
+type UsageStatus struct {
+	Today          UsageToday      `json:"today"`
+	Limits         UsageLimits     `json:"limits"`
+	Providers      []UsageProvider `json:"providers"`
+	LastRun        *UsageLastRun   `json:"last_run,omitempty"`
+	NextRunSeconds int64           `json:"next_run_seconds"`
+}
+
 // Deps is the set of callbacks the server needs. They are injected so the
 // transport layer stays free of IMAP, LLM and file layout details.
 type Deps struct {
@@ -102,7 +160,9 @@ type Deps struct {
 	// PrivateDefault reports the private-mode default for a new mailbox.
 	PrivateDefault func() bool
 	// Quota reports the local free-provider usage.
-	Quota            func() QuotaStatus
+	Quota func() QuotaStatus
+	// Usage reports the shared daily model usage across every mailbox.
+	Usage            func() UsageStatus
 	Models           func(ctx context.Context) ([]string, error)
 	Instructions     func() (string, error)
 	SaveInstructions func(text string) error
@@ -222,6 +282,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /help/mail-password", s.handleHelpPassword)
 	mux.HandleFunc("GET /api/digest", s.handleDigest)
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
+	mux.HandleFunc("GET /api/usage", s.handleUsage)
 	mux.HandleFunc("POST /api/settings", s.handleSaveSettings)
 	mux.HandleFunc("POST /api/account/select", s.handleAccountSelect)
 	mux.HandleFunc("POST /api/account/add", s.handleAccountAdd)
