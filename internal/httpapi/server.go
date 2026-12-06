@@ -50,6 +50,11 @@ type Deps struct {
 	SaveConfig       func(config.Config) error
 	SaveSetup        func(config.Config, string, string) error
 	SecretStatus     func() (passwordSet, apiKeySet bool)
+	SecretStatusFor  func(accountID string) (passwordSet, apiKeySet bool)
+	AddAccount       func(email, host, password string) (config.Account, error)
+	UpdateAccount    func(id, email, host, password string) error
+	RemoveAccount    func(id string) error
+	SetActiveAccount func(id string) error
 	MaskedAPIKey     func() string
 	Models           func(ctx context.Context) ([]string, error)
 	Instructions     func() (string, error)
@@ -135,6 +140,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/digest", s.handleDigest)
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	mux.HandleFunc("POST /api/settings", s.handleSaveSettings)
+	mux.HandleFunc("POST /api/account/select", s.handleAccountSelect)
+	mux.HandleFunc("POST /api/account/add", s.handleAccountAdd)
+	mux.HandleFunc("POST /api/account/remove", s.handleAccountRemove)
+	mux.HandleFunc("GET /api/accounts", s.handleAccounts)
 	mux.HandleFunc("GET /api/models", s.handleModels)
 	mux.HandleFunc("GET /api/prompt", s.handleGetPrompt)
 	mux.HandleFunc("POST /api/prompt", s.handleSavePrompt)
@@ -268,23 +277,35 @@ type settingsLLM struct {
 	MaxTokens int    `json:"max_tokens"`
 }
 
+// settingsAccount is one mailbox in the settings response.
+type settingsAccount struct {
+	ID          string `json:"id"`
+	Email       string `json:"email"`
+	IMAPHost    string `json:"imap_host"`
+	PasswordSet bool   `json:"password_set"`
+	Active      bool   `json:"active"`
+}
+
 // settingsResponse is the JSON view of the editable settings.
 //
 // It has no fields for PasswordFile, APIKeyFile, APIKeyEnv or any secret
 // value: the client only learns whether a secret is available.
 type settingsResponse struct {
-	Email              string      `json:"email"`
-	IMAPHost           string      `json:"imap_host"`
-	DaysBack           int         `json:"days_back"`
-	CutoffDate         string      `json:"cutoff_date"`
-	MaxEmails          int         `json:"max_emails"`
-	BodyChars          int         `json:"body_chars"`
-	MinIntervalMinutes int         `json:"min_interval_minutes"`
-	DailyEmailLimit    int         `json:"daily_email_limit"`
-	LLM                settingsLLM `json:"llm"`
-	PasswordSet        bool        `json:"password_set"`
-	APIKeySet          bool        `json:"api_key_set"`
-	APIKeyMasked       string      `json:"api_key_masked"`
+	Accounts           []settingsAccount `json:"accounts"`
+	ActiveAccount      string            `json:"active_account"`
+	Email              string            `json:"email"`
+	IMAPHost           string            `json:"imap_host"`
+	DaysBack           int               `json:"days_back"`
+	CutoffDate         string            `json:"cutoff_date"`
+	MaxEmails          int               `json:"max_emails"`
+	BodyChars          int               `json:"body_chars"`
+	MinIntervalMinutes int               `json:"min_interval_minutes"`
+	DailyEmailLimit    int               `json:"daily_email_limit"`
+	DailyTokenLimit    int               `json:"daily_token_limit"`
+	LLM                settingsLLM       `json:"llm"`
+	PasswordSet        bool              `json:"password_set"`
+	APIKeySet          bool              `json:"api_key_set"`
+	APIKeyMasked       string            `json:"api_key_masked"`
 }
 
 // settingsLLMPayload is the partial model section of a save request.
@@ -307,6 +328,7 @@ type settingsPayload struct {
 	BodyChars          *int                `json:"body_chars"`
 	MinIntervalMinutes *int                `json:"min_interval_minutes"`
 	DailyEmailLimit    *int                `json:"daily_email_limit"`
+	DailyTokenLimit    *int                `json:"daily_token_limit"`
 	LLM                *settingsLLMPayload `json:"llm"`
 	Password           *string             `json:"password"`
 	APIKey             *string             `json:"api_key"`
@@ -340,15 +362,34 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	passwordSet, apiKeySet := s.secretStatus()
+	cfg = cfg.Normalized()
+	active, _ := cfg.Active()
+	accounts := make([]settingsAccount, 0, len(cfg.Accounts))
+	for _, account := range cfg.Accounts {
+		set := false
+		if s.deps.SecretStatusFor != nil {
+			set, _ = s.deps.SecretStatusFor(account.ID)
+		}
+		accounts = append(accounts, settingsAccount{
+			ID:          account.ID,
+			Email:       account.Email,
+			IMAPHost:    account.IMAPHost,
+			PasswordSet: set,
+			Active:      account.ID == cfg.ActiveAccount,
+		})
+	}
 	writeJSON(w, settingsResponse{
-		Email:              cfg.Email,
-		IMAPHost:           cfg.IMAPHost,
+		Accounts:           accounts,
+		ActiveAccount:      cfg.ActiveAccount,
+		Email:              active.Email,
+		IMAPHost:           active.IMAPHost,
 		DaysBack:           cfg.DaysBack,
 		CutoffDate:         cfg.CutoffDate,
 		MaxEmails:          cfg.MaxEmails,
 		BodyChars:          cfg.BodyChars,
 		MinIntervalMinutes: cfg.MinIntervalMinutes,
 		DailyEmailLimit:    cfg.DailyEmailLimit,
+		DailyTokenLimit:    cfg.DailyTokenLimit,
 		LLM: settingsLLM{
 			BaseURL:   cfg.LLM.BaseURL,
 			Model:     cfg.LLM.Model,
@@ -422,6 +463,100 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}, http.StatusOK)
 }
 
+// handleAccounts lists the mailboxes for the header switcher.
+func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
+	cfg, err := s.deps.LoadConfig()
+	if err != nil {
+		writeJSON(w, map[string]string{"status": "config is not available"}, http.StatusInternalServerError)
+		return
+	}
+	cfg = cfg.Normalized()
+	accounts := make([]map[string]any, 0, len(cfg.Accounts))
+	for _, account := range cfg.Accounts {
+		accounts = append(accounts, map[string]any{
+			"id":     account.ID,
+			"email":  account.Email,
+			"active": account.ID == cfg.ActiveAccount,
+		})
+	}
+	writeJSON(w, map[string]any{"accounts": accounts, "active": cfg.ActiveAccount}, http.StatusOK)
+}
+
+// handleAccountSelect switches the account shown in the UI.
+func (s *Server) handleAccountSelect(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
+		return
+	}
+	if s.deps.SetActiveAccount == nil {
+		writeJSON(w, map[string]string{"status": "accounts are not configured"}, http.StatusNotImplemented)
+		return
+	}
+	var payload struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&payload); err != nil {
+		writeJSON(w, map[string]string{"status": "bad request"}, http.StatusBadRequest)
+		return
+	}
+	if err := s.deps.SetActiveAccount(strings.TrimSpace(payload.ID)); err != nil {
+		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "ok"}, http.StatusOK)
+}
+
+// handleAccountAdd creates one mailbox profile.
+func (s *Server) handleAccountAdd(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
+		return
+	}
+	if s.deps.AddAccount == nil {
+		writeJSON(w, map[string]string{"status": "accounts are not configured"}, http.StatusNotImplemented)
+		return
+	}
+	var payload struct {
+		Email    string `json:"email"`
+		IMAPHost string `json:"imap_host"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&payload); err != nil {
+		writeJSON(w, map[string]string{"status": "bad request"}, http.StatusBadRequest)
+		return
+	}
+	account, err := s.deps.AddAccount(payload.Email, payload.IMAPHost, payload.Password)
+	if err != nil {
+		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, map[string]any{"status": "ok", "id": account.ID}, http.StatusOK)
+}
+
+// handleAccountRemove deletes one mailbox profile, keeping its files.
+func (s *Server) handleAccountRemove(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
+		return
+	}
+	if s.deps.RemoveAccount == nil {
+		writeJSON(w, map[string]string{"status": "accounts are not configured"}, http.StatusNotImplemented)
+		return
+	}
+	var payload struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&payload); err != nil {
+		writeJSON(w, map[string]string{"status": "bad request"}, http.StatusBadRequest)
+		return
+	}
+	if err := s.deps.RemoveAccount(strings.TrimSpace(payload.ID)); err != nil {
+		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "ok"}, http.StatusOK)
+}
+
 // handleModels lists the models the configured provider advertises.
 //
 // A missing key is a user error with an actionable message; a provider
@@ -453,42 +588,62 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 // subset of the form working. Trimming happens here so validation sees the
 // same values that are stored.
 func applySettings(cfg *config.Config, payload settingsPayload) {
+	normalized := cfg.Normalized()
+	active, hasActive := normalized.Active()
 	if payload.Email != nil {
-		cfg.Email = strings.TrimSpace(*payload.Email)
+		active.Email = strings.TrimSpace(*payload.Email)
+		if !hasActive {
+			active.ID = config.AccountID(active.Email)
+			active.IMAPHost = config.DefaultIMAPHost
+			active.Enabled = true
+			normalized.ActiveAccount = active.ID
+			normalized.Accounts = append(normalized.Accounts, active)
+			hasActive = true
+		}
 	}
 	if payload.IMAPHost != nil {
-		cfg.IMAPHost = strings.TrimSpace(*payload.IMAPHost)
+		active.IMAPHost = strings.TrimSpace(*payload.IMAPHost)
+	}
+	if hasActive {
+		for i := range normalized.Accounts {
+			if normalized.Accounts[i].ID == active.ID {
+				normalized.Accounts[i] = active
+			}
+		}
 	}
 	if payload.DaysBack != nil {
-		cfg.DaysBack = *payload.DaysBack
+		normalized.DaysBack = *payload.DaysBack
 	}
 	if payload.CutoffDate != nil {
-		cfg.CutoffDate = strings.TrimSpace(*payload.CutoffDate)
+		normalized.CutoffDate = strings.TrimSpace(*payload.CutoffDate)
 	}
 	if payload.MaxEmails != nil {
-		cfg.MaxEmails = *payload.MaxEmails
+		normalized.MaxEmails = *payload.MaxEmails
 	}
 	if payload.BodyChars != nil {
-		cfg.BodyChars = *payload.BodyChars
+		normalized.BodyChars = *payload.BodyChars
 	}
 	if payload.MinIntervalMinutes != nil {
-		cfg.MinIntervalMinutes = *payload.MinIntervalMinutes
+		normalized.MinIntervalMinutes = *payload.MinIntervalMinutes
 	}
 	if payload.DailyEmailLimit != nil {
-		cfg.DailyEmailLimit = *payload.DailyEmailLimit
+		normalized.DailyEmailLimit = *payload.DailyEmailLimit
 	}
-	if payload.LLM == nil {
-		return
+	if payload.DailyTokenLimit != nil {
+		normalized.DailyTokenLimit = *payload.DailyTokenLimit
 	}
-	if payload.LLM.BaseURL != nil {
-		cfg.LLM.BaseURL = strings.TrimSpace(*payload.LLM.BaseURL)
+	if payload.LLM != nil {
+		if payload.LLM.BaseURL != nil {
+			normalized.LLM.BaseURL = strings.TrimSpace(*payload.LLM.BaseURL)
+		}
+		if payload.LLM.Model != nil {
+			normalized.LLM.Model = strings.TrimSpace(*payload.LLM.Model)
+		}
+		if payload.LLM.MaxTokens != nil {
+			normalized.LLM.MaxTokens = *payload.LLM.MaxTokens
+		}
 	}
-	if payload.LLM.Model != nil {
-		cfg.LLM.Model = strings.TrimSpace(*payload.LLM.Model)
-	}
-	if payload.LLM.MaxTokens != nil {
-		cfg.LLM.MaxTokens = *payload.LLM.MaxTokens
-	}
+	*cfg = normalized
 }
 
 func (s *Server) handleGetPrompt(w http.ResponseWriter, r *http.Request) {

@@ -439,8 +439,8 @@ func TestRenderSettingsConnectionPanel(t *testing.T) {
 			t.Errorf("settings page is missing marker %q", marker)
 		}
 	}
-	if got := strings.Count(page, `type="password"`); got != 2 {
-		t.Errorf("settings page has %d password inputs, want 2", got)
+	if got := strings.Count(page, `type="password"`); got != 3 {
+		t.Errorf("settings page has %d password inputs, want 3", got)
 	}
 	for _, secret := range []string{cfg.PasswordFile, cfg.LLM.APIKeyFile, cfg.LLM.APIKeyEnv, "gmail.password", "api.key"} {
 		if strings.Contains(page, secret) {

@@ -210,10 +210,11 @@ func TestStartUsesExistingConfig(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	defer instance.Stop()
-	if got := instance.application.Config().Email; got != cfg.Email {
-		t.Fatalf("email=%q", got)
+	accounts := instance.application.Config().Accounts
+	if len(accounts) != 1 || accounts[0].Email != cfg.Email {
+		t.Fatalf("accounts=%+v", accounts)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "maillens.db")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "accounts", accounts[0].ID, "maillens.db")); err != nil {
 		t.Fatalf("journal: %v", err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -12,11 +13,8 @@ import (
 func TestDefault(t *testing.T) {
 	cfg := Default()
 
-	if cfg.Email != "" {
-		t.Errorf("Email = %q, want empty", cfg.Email)
-	}
-	if cfg.IMAPHost != "imap.gmail.com" {
-		t.Errorf("IMAPHost = %q, want imap.gmail.com", cfg.IMAPHost)
+	if len(cfg.Accounts) != 0 {
+		t.Errorf("Accounts = %d, want empty", len(cfg.Accounts))
 	}
 	if cfg.DaysBack != 7 {
 		t.Errorf("DaysBack = %d, want 7", cfg.DaysBack)
@@ -33,6 +31,9 @@ func TestDefault(t *testing.T) {
 	if cfg.DailyEmailLimit != 120 {
 		t.Errorf("DailyEmailLimit = %d, want 120", cfg.DailyEmailLimit)
 	}
+	if cfg.DailyTokenLimit != DefaultDailyTokenLimit {
+		t.Errorf("DailyTokenLimit = %d, want %d", cfg.DailyTokenLimit, DefaultDailyTokenLimit)
+	}
 	if !cfg.OpenBrowser {
 		t.Error("OpenBrowser = false, want true")
 	}
@@ -48,7 +49,7 @@ func TestDefault(t *testing.T) {
 	if cfg.LLM.BaseURL == "" {
 		t.Error("LLM.BaseURL is empty")
 	}
-	if cfg.LLM.APIKeyFile != "" || cfg.PasswordFile != "" {
+	if cfg.LLM.APIKeyFile != "" {
 		t.Error("default config must not embed personal file paths")
 	}
 	if err := cfg.Validate(); err == nil {
@@ -63,7 +64,7 @@ func TestLoadMissingFile(t *testing.T) {
 	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("Load() error = %v, want os.ErrNotExist", err)
 	}
-	if cfg != Default() {
+	if !reflect.DeepEqual(cfg, Default()) {
 		t.Fatalf("Load() = %+v, want Default()", cfg)
 	}
 	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
@@ -79,8 +80,14 @@ func TestLoadFillsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.Email != "user@example.com" {
-		t.Errorf("Email = %q", cfg.Email)
+	if len(cfg.Accounts) != 1 || cfg.Accounts[0].Email != "user@example.com" {
+		t.Fatalf("accounts = %+v", cfg.Accounts)
+	}
+	if cfg.Accounts[0].IMAPHost != DefaultIMAPHost {
+		t.Errorf("IMAPHost = %q", cfg.Accounts[0].IMAPHost)
+	}
+	if cfg.ActiveAccount != cfg.Accounts[0].ID {
+		t.Errorf("ActiveAccount = %q", cfg.ActiveAccount)
 	}
 	if cfg.DaysBack != 3 {
 		t.Errorf("DaysBack = %d, want 3", cfg.DaysBack)
@@ -124,14 +131,17 @@ func TestLoadPythonConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.Email != "user@example.com" {
-		t.Errorf("Email = %q", cfg.Email)
+	if len(cfg.Accounts) != 1 {
+		t.Fatalf("accounts = %+v", cfg.Accounts)
 	}
-	if cfg.IMAPHost != "imap.example.com" {
-		t.Errorf("IMAPHost = %q", cfg.IMAPHost)
+	if cfg.Accounts[0].Email != "user@example.com" {
+		t.Errorf("Email = %q", cfg.Accounts[0].Email)
 	}
-	if cfg.PasswordFile != `C:\keys\password` {
-		t.Errorf("PasswordFile = %q", cfg.PasswordFile)
+	if cfg.Accounts[0].IMAPHost != "imap.example.com" {
+		t.Errorf("IMAPHost = %q", cfg.Accounts[0].IMAPHost)
+	}
+	if cfg.Accounts[0].PasswordFile != `C:\keys\password` {
+		t.Errorf("PasswordFile = %q", cfg.Accounts[0].PasswordFile)
 	}
 	if cfg.DaysBack != 14 || cfg.MaxEmails != 25 || cfg.BodyChars != 900 {
 		t.Errorf("numeric fields = %d/%d/%d", cfg.DaysBack, cfg.MaxEmails, cfg.BodyChars)
@@ -165,7 +175,7 @@ func TestLoadBrokenJSON(t *testing.T) {
 	if err == nil {
 		t.Fatal("Load() error = nil, want a parse error")
 	}
-	if cfg != Default() {
+	if !reflect.DeepEqual(cfg, Default()) {
 		t.Fatalf("Load() = %+v, want Default() on parse error", cfg)
 	}
 }
@@ -204,8 +214,9 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if loaded != cfg {
-		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", loaded, cfg)
+	want := cfg.Normalized()
+	if !reflect.DeepEqual(loaded, want) {
+		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", loaded, want)
 	}
 
 	leftovers, err := filepath.Glob(filepath.Join(filepath.Dir(path), "*.tmp-*"))
@@ -235,8 +246,8 @@ func TestSaveOverwrites(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if loaded.Email != "second@example.com" {
-		t.Errorf("Email = %q, want the second value", loaded.Email)
+	if len(loaded.Accounts) != 1 || loaded.Accounts[0].Email != "second@example.com" {
+		t.Errorf("Accounts = %+v, want the second address", loaded.Accounts)
 	}
 }
 
@@ -463,7 +474,9 @@ func TestCutoffTime(t *testing.T) {
 
 func TestSaveWritesJSONKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	if err := Save(path, Default()); err != nil {
+	cfg := Default()
+	cfg.Email = "user@example.com"
+	if err := Save(path, cfg); err != nil {
 		t.Fatalf("Save() error = %v", err)
 	}
 	data, err := os.ReadFile(path)
@@ -471,7 +484,7 @@ func TestSaveWritesJSONKeys(t *testing.T) {
 		t.Fatalf("ReadFile() error = %v", err)
 	}
 	for _, key := range []string{
-		`"email"`, `"imap_host"`, `"password_file"`, `"days_back"`,
+		`"accounts"`, `"active_account"`, `"daily_token_limit"`, `"days_back"`,
 		`"cutoff_date"`, `"max_emails"`, `"body_chars"`,
 		`"min_interval_minutes"`, `"daily_email_limit"`, `"open_browser"`,
 		`"open_on_new_mail"`, `"llm"`, `"base_url"`, `"api_key_env"`,

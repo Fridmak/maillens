@@ -98,6 +98,7 @@ type settingsPage struct {
 	BodyChars          int
 	MinIntervalMinutes int
 	DailyEmailLimit    int
+	DailyTokenLimit    int
 	Cutoff             string
 	PasswordSet        bool
 	APIKeySet          bool
@@ -125,6 +126,16 @@ const bannerNoteCSS = ".banner-note { grid-template-columns: 1fr; }"
 
 // settingsCSS styles the panels of the settings page.
 const settingsCSS = `
+  .account-bar {
+    display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap;
+    margin: 6px 0 10px;
+  }
+  .account-pick { flex: 1; min-width: 240px; }
+  .account-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  #account-add-form {
+    border: 1px dashed var(--border); border-radius: var(--radius-md);
+    padding: 4px 14px 14px; margin: 8px 0 12px;
+  }
   .panel {
     background: var(--surface); border: 1px solid var(--border);
     border-radius: var(--radius-md); padding: 16px 18px; margin-bottom: 12px;
@@ -217,6 +228,12 @@ const checkCSS = `
 const settingsScript = `
   const connectionForm = document.getElementById('connection-form');
   const connectionStatus = document.getElementById('connection-status');
+  const accountSelect = document.getElementById('account-select');
+  const accountAddOpen = document.getElementById('account-add-open');
+  const accountAddForm = document.getElementById('account-add-form');
+  const accountAdd = document.getElementById('account-add');
+  const accountAddCancel = document.getElementById('account-add-cancel');
+  const accountRemove = document.getElementById('account-remove');
   const passwordInput = document.getElementById('password');
   const apiKeyInput = document.getElementById('api-key');
   const passwordState = document.getElementById('password-state');
@@ -255,6 +272,90 @@ const settingsScript = `
     return document.getElementById(id);
   }
 
+  async function loadAccounts() {
+    if (!accountSelect) return;
+    try {
+      const response = await fetch('/api/settings');
+      const data = await response.json();
+      const list = data.accounts || [];
+      accountSelect.innerHTML = '';
+      list.forEach(function (account) {
+        const option = document.createElement('option');
+        option.value = account.id;
+        option.textContent = account.email + (account.password_set ? '' : ' (нет пароля)');
+        if (account.active) option.selected = true;
+        accountSelect.appendChild(option);
+      });
+      if (accountRemove) accountRemove.disabled = list.length <= 1;
+    } catch (error) {
+      status.textContent = 'Не удалось загрузить список почт.';
+    }
+  }
+
+  async function postAccount(path, payload) {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {})
+    });
+    const data = await readError(response);
+    if (!response.ok) {
+      throw new Error(data.detail || 'Не удалось сохранить почту.');
+    }
+    return data;
+  }
+
+  if (accountSelect) {
+    accountSelect.addEventListener('change', async function () {
+      try {
+        await postAccount('/api/account/select', { id: accountSelect.value });
+        window.location.reload();
+      } catch (error) {
+        status.textContent = error.message;
+        await loadAccounts();
+      }
+    });
+  }
+  if (accountAddOpen && accountAddForm) {
+    accountAddOpen.addEventListener('click', function () {
+      accountAddForm.hidden = !accountAddForm.hidden;
+    });
+  }
+  if (accountAddCancel && accountAddForm) {
+    accountAddCancel.addEventListener('click', function () {
+      accountAddForm.hidden = true;
+    });
+  }
+  if (accountAdd) {
+    accountAdd.addEventListener('click', async function () {
+      const email = field('new-email').value.trim();
+      const host = field('new-imap').value.trim();
+      const password = field('new-password').value;
+      if (!email) {
+        status.textContent = 'Укажите адрес новой почты.';
+        return;
+      }
+      try {
+        await postAccount('/api/account/add', { email: email, imap_host: host, password: password });
+        window.location.reload();
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+  }
+  if (accountRemove) {
+    accountRemove.addEventListener('click', async function () {
+      if (!accountSelect || !accountSelect.value) return;
+      if (!window.confirm('Удалить эту почту из MailLens? Файлы останутся на диске.')) return;
+      try {
+        await postAccount('/api/account/remove', { id: accountSelect.value });
+        window.location.reload();
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+  }
+
   async function load() {
     try {
       const response = await fetch('/api/prompt');
@@ -284,6 +385,7 @@ const settingsScript = `
       body_chars: Number(field('body-chars').value),
       min_interval_minutes: Number(field('min-interval').value),
       daily_email_limit: Number(field('daily-limit').value),
+    daily_token_limit: Number(field('daily-token-limit').value),
       cutoff_date: field('cutoff').value,
       llm: {
         base_url: field('base-url').value.trim(),
@@ -1025,6 +1127,35 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
     <h2>Подключение</h2>
     <p class="hint">Почта, пароль приложения и доступ к API. Секреты хранятся в отдельных файлах и не показываются на странице.</p>
     <form id="connection-form" autocomplete="off">
+      <div class="account-bar">
+        <div class="account-pick">
+          <label class="field" for="account-select">Почта</label>
+          <select class="input" id="account-select"></select>
+        </div>
+        <div class="account-actions">
+          <button class="btn btn-ghost" id="account-add-open" type="button">Добавить почту</button>
+          <button class="btn btn-ghost" id="account-remove" type="button">Удалить</button>
+        </div>
+      </div>
+      <div id="account-add-form" hidden>
+        <div class="two">
+          <div>
+            <label class="field" for="new-email">Новая почта</label>
+            <input class="input" id="new-email" type="email" placeholder="you@gmail.com" autocapitalize="off" autocorrect="off">
+          </div>
+          <div>
+            <label class="field" for="new-imap">Сервер IMAP</label>
+            <input class="input" id="new-imap" type="text" value="imap.gmail.com" autocapitalize="off" autocorrect="off" spellcheck="false">
+          </div>
+        </div>
+        <label class="field" for="new-password">Пароль приложения</label>
+        <input class="input" id="new-password" type="password" autocomplete="new-password" placeholder="пароль приложения Gmail">
+        <div class="row">
+          <button class="btn btn-primary" id="account-add" type="button">Добавить</button>
+          <button class="btn btn-ghost" id="account-add-cancel" type="button">Отмена</button>
+        </div>
+        <p class="hint">До 5 почт. У каждой свой журнал, дайджест и история.</p>
+      </div>
       <div class="two">
         <div>
           <label class="field" for="email">Почта</label>
@@ -1100,6 +1231,12 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
           <input class="input" id="daily-limit" type="number" min="1" step="1" value="{{.DailyEmailLimit}}">
           <p class="hint">После этого числа новые письма разбираются локальными правилами, без обращения к модели.</p>
         </div>
+      </div>
+
+      <div>
+        <label class="field" for="daily-token-limit">Токенов модели в день на все почты</label>
+        <input class="input" id="daily-token-limit" type="number" min="1" max="10000000" step="1000" value="{{.DailyTokenLimit}}">
+        <p class="hint">Общий потолок для всех аккаунтов. После него сбор идёт без модели до следующего дня.</p>
       </div>
 
       <div class="row">
@@ -1213,4 +1350,11 @@ const checkTemplate = `{{define "check"}}<!doctype html>
 </script>
 </body>
 </html>{{end}}
+`
+
+const accountSwitchCSS = `
+  .account-switch {
+    width: auto; max-width: 220px; margin-right: 8px; padding: 6px 10px;
+    font-size: 13px;
+  }
 `

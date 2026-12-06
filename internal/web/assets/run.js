@@ -518,3 +518,33 @@
 
   initialCheckPromise = initialCheck();
 })();
+
+// Account switcher in the top bar: shown only when more than one mailbox is
+// configured. Switching reloads the digest of the selected account.
+(function () {
+  var nav = document.querySelector('.topnav');
+  if (!nav) return;
+  fetch('/api/accounts').then(function (response) {
+    return response.ok ? response.json() : null;
+  }).then(function (data) {
+    if (!data || !data.accounts || data.accounts.length < 2) return;
+    var select = document.createElement('select');
+    select.className = 'input account-switch';
+    select.setAttribute('aria-label', '?????');
+    data.accounts.forEach(function (account) {
+      var option = document.createElement('option');
+      option.value = account.id;
+      option.textContent = account.email;
+      if (account.active) option.selected = true;
+      select.appendChild(option);
+    });
+    select.addEventListener('change', function () {
+      fetch('/api/account/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: select.value })
+      }).then(function () { window.location.href = '/'; });
+    });
+    nav.parentNode.insertBefore(select, nav);
+  }).catch(function () {});
+})();

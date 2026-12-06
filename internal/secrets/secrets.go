@@ -36,9 +36,24 @@ func Value(envName, filePath string) (string, error) {
 	return value, nil
 }
 
-// Password returns the Gmail app password.
+// Password returns the app password of the active account.
 func Password(cfg config.Config) (string, error) {
-	return Value("GMAIL_APP_PASSWORD", cfg.PasswordFile)
+	account, ok := cfg.Active()
+	if !ok {
+		return "", ErrEmpty
+	}
+	if value := strings.TrimSpace(os.Getenv("GMAIL_APP_PASSWORD")); value != "" {
+		return value, nil
+	}
+	return PasswordFor(account)
+}
+
+// PasswordFor returns the app password of one account.
+//
+// Only the account's own file is read: a shared environment variable would
+// give every mailbox the same password.
+func PasswordFor(account config.Account) (string, error) {
+	return Value("", account.PasswordFile)
 }
 
 // APIKey returns the LLM API key.

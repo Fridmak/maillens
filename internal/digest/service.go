@@ -69,6 +69,13 @@ type Paths struct {
 	UsageLog   string
 }
 
+// Cache stores model classifications by Message-ID so the same message in two
+// mailboxes is classified once.
+type Cache interface {
+	Get(messageID string) (domain.Item, bool)
+	Put(item domain.Item)
+}
+
 // Deps is the set of collaborators required by Service.
 type Deps struct {
 	Mailboxes    MailboxFactory
@@ -80,6 +87,7 @@ type Deps struct {
 	Renderer     Renderer
 	Notifier     Notifier
 	Journal      journal.Journal
+	Cache        Cache
 	Logger       func(string)
 	Now          func() time.Time
 }
@@ -112,6 +120,10 @@ type RunOptions struct {
 	Paths Paths
 	// Window is the resolved mail window in the user's time zone.
 	Window timewindow.Window
+	// LimitTokens enables the shared daily model budget.
+	LimitTokens bool
+	// TokenBudget is the remaining token allowance for the day.
+	TokenBudget int
 	// Since is a legacy lower bound used when Window is not resolved.
 	//
 	// Deprecated: callers must set Window. The field stays for older tests
@@ -631,32 +643,99 @@ func (s *Service) classifyPage(
 		sources := make([]bool, len(local))
 		return local, sources, 0, 0
 	}
-	var items []domain.Item
-	var sources []bool
+	items := make([]domain.Item, len(page))
+	sources := make([]bool, len(page))
+	pending := make([]int, 0, len(page))
+	for i, message := range page {
+		if s.deps.Cache != nil && strings.TrimSpace(message.MessageID) != "" {
+			if cached, ok := s.deps.Cache.Get(message.MessageID); ok {
+				items[i] = mergeCachedItem(cached, message)
+				continue
+			}
+		}
+		pending = append(pending, i)
+	}
+
 	tokens := 0
 	cost := 0.0
-	for _, batch := range chunk(page, opts.BatchSize) {
+	for start := 0; start < len(pending); start += opts.BatchSize {
+		end := start + opts.BatchSize
+		if end > len(pending) {
+			end = len(pending)
+		}
+		indexes := pending[start:end]
+		batch := make([]domain.Message, len(indexes))
+		for i, index := range indexes {
+			batch[i] = page[index]
+		}
+		if opts.LimitTokens && tokens >= opts.TokenBudget {
+			applyLocal(items, sources, indexes, s.deps.Local(batch))
+			continue
+		}
 		prompt := s.deps.BuildPrompt(instructions, batch)
 		completion, err := s.deps.Model.Complete(ctx, prompt)
 		tokens += completion.Tokens
 		cost += completion.Cost
 		if err != nil {
-			items = append(items, s.deps.Local(batch)...)
-			sources = append(sources, make([]bool, len(batch))...)
+			applyLocal(items, sources, indexes, s.deps.Local(batch))
 			continue
 		}
 		parsed, err := s.deps.ParseItems(completion.Content, batch)
-		if err != nil {
-			items = append(items, s.deps.Local(batch)...)
-			sources = append(sources, make([]bool, len(batch))...)
+		if err != nil || len(parsed) == 0 {
+			applyLocal(items, sources, indexes, s.deps.Local(batch))
 			continue
 		}
-		items = append(items, parsed...)
-		for range parsed {
-			sources = append(sources, true)
+		for i, index := range indexes {
+			if i >= len(parsed) {
+				local := s.deps.Local(batch[i:])
+				for j, item := range local {
+					items[indexes[i+j]] = item
+					sources[indexes[i+j]] = false
+				}
+				break
+			}
+			item := parsed[i]
+			if item.MessageID == "" {
+				item.MessageID = batch[i].MessageID
+			}
+			items[index] = item
+			sources[index] = true
+		}
+	}
+	if s.deps.Cache != nil {
+		for i, item := range items {
+			if sources[i] && strings.TrimSpace(item.MessageID) != "" {
+				s.deps.Cache.Put(item)
+			}
 		}
 	}
 	return items, sources, tokens, cost
+}
+
+// applyLocal fills the given positions with local classifications.
+func applyLocal(items []domain.Item, sources []bool, indexes []int, local []domain.Item) {
+	for i, index := range indexes {
+		if i >= len(local) {
+			break
+		}
+		items[index] = local[i]
+		sources[index] = false
+	}
+}
+
+// mergeCachedItem copies a cached classification onto a message from another
+// mailbox: the category, importance, summary and action are reused, while the
+// account-specific fields come from the current message.
+func mergeCachedItem(cached domain.Item, message domain.Message) domain.Item {
+	cached.Index = 0
+	cached.UID = message.UID
+	cached.MessageID = message.MessageID
+	cached.From = message.From
+	cached.Subject = message.Subject
+	cached.Date = message.DateRaw
+	cached.DateShort = ""
+	cached.Link = message.Link
+	return cached
 }
 
 func (s *Service) fetch(

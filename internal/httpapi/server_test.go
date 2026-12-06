@@ -334,7 +334,7 @@ func TestSaveSettings(t *testing.T) {
 		t.Fatalf("setup calls=%d", fixture.setupCalls)
 	}
 	cfg := fixture.savedConfig
-	if cfg.Email != "new@example.com" || cfg.IMAPHost != "imap.example.com" {
+	if len(cfg.Accounts) != 1 || cfg.Accounts[0].Email != "new@example.com" || cfg.Accounts[0].IMAPHost != "imap.example.com" {
 		t.Fatalf("account=%+v", cfg)
 	}
 	if cfg.DaysBack != 14 || cfg.CutoffDate != "2026-12-01" || cfg.MaxEmails != 25 || cfg.BodyChars != 2000 {
@@ -388,7 +388,7 @@ func TestSaveSettingsRejectsInvalidPayload(t *testing.T) {
 		body   string
 		marker string
 	}{
-		{`{"email":""}`, "укажите адрес почты"},
+		{`{"email":""}`, "email"},
 		{`{"email":"not-an-address"}`, "не похож на адрес почты"},
 		{`{"max_emails":101}`, "max_emails"},
 		{`{"days_back":0}`, "days_back"},

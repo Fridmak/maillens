@@ -155,11 +155,11 @@ func TestRunOnceAndInterval(t *testing.T) {
 	if _, err := os.Stat(f.app.Paths().DigestJSON); err != nil {
 		t.Fatalf("digest: %v", err)
 	}
-	count, countErr := f.app.journal.Count(context.Background())
+	count, countErr := f.app.activeRuntime().journal.Count(context.Background())
 	if countErr != nil || count != 1 {
 		t.Fatalf("journal: %v entries=%d", countErr, count)
 	}
-	if validity, _ := f.app.journal.UIDValidity(context.Background()); validity != "1" {
+	if validity, _ := f.app.activeRuntime().journal.UIDValidity(context.Background()); validity != "1" {
 		t.Fatalf("uidvalidity=%q", validity)
 	}
 	if _, err := f.app.RunOnce(context.Background(), false, false); !errors.Is(err, ErrTooSoon) {
@@ -226,7 +226,7 @@ func TestSchedulerBacksOffAfterFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f.app.markFailure(errors.New("test failure"))
+	_ = f.app.activeRuntime().runState.Failure(errors.New("test failure"))
 	if f.app.Due() {
 		t.Fatal("run repeated right after a failure")
 	}
@@ -238,7 +238,7 @@ func TestSchedulerBacksOffAfterFailure(t *testing.T) {
 	if !f.app.Due() {
 		t.Fatal("no retry after the failure backoff")
 	}
-	f.app.markSuccess()
+	_ = f.app.activeRuntime().runState.Success()
 }
 
 func TestSaveConfigWakesScheduler(t *testing.T) {
@@ -260,7 +260,7 @@ func TestSaveConfigWakesScheduler(t *testing.T) {
 
 func TestRunOnceBusy(t *testing.T) {
 	f := newFixture(t)
-	lock := f.app.lockPath
+	lock := f.app.activeRuntime().lockPath
 	if err := os.WriteFile(lock, []byte("123"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -432,14 +432,14 @@ func TestImportLegacyState(t *testing.T) {
 	}
 	defer application.Close()
 
-	count, err := application.journal.Count(context.Background())
+	count, err := application.activeRuntime().journal.Count(context.Background())
 	if err != nil || count != 1 {
 		t.Fatalf("journal count=%d err=%v", count, err)
 	}
-	if validity, _ := application.journal.UIDValidity(context.Background()); validity != "9" {
+	if validity, _ := application.activeRuntime().journal.UIDValidity(context.Background()); validity != "9" {
 		t.Fatalf("uidvalidity=%q", validity)
 	}
-	history, err := application.journal.History(context.Background(), 5)
+	history, err := application.activeRuntime().journal.History(context.Background(), 5)
 	if err != nil || len(history) != 1 || history[0].Subject != "Из JSON" {
 		t.Fatalf("history=%+v err=%v", history, err)
 	}
@@ -448,6 +448,7 @@ func TestImportLegacyState(t *testing.T) {
 func TestSaveConfigValidation(t *testing.T) {
 	f := newFixture(t)
 	cfg := f.app.Config()
+	cfg.Accounts = nil
 	cfg.Email = ""
 	if err := f.app.SaveConfig(cfg); err == nil {
 		t.Fatal("expected validation error")
@@ -459,7 +460,7 @@ func TestSaveSetupWritesCredentials(t *testing.T) {
 	t.Setenv("OPENCODE_API_KEY", "")
 	f := newFixture(t)
 	cfg := f.app.Config()
-	cfg.PasswordFile = ""
+	cfg.Accounts[0].PasswordFile = ""
 	cfg.LLM.APIKeyFile = ""
 	cfg.LLM.APIKeyEnv = "MAILDIGEST_TEST_MISSING"
 	if err := f.app.SaveConfig(cfg); err != nil {
@@ -472,7 +473,7 @@ func TestSaveSetupWritesCredentials(t *testing.T) {
 	if err := f.app.SaveSetup(cfg, "app-password", "api-key"); err != nil {
 		t.Fatalf("save setup: %v", err)
 	}
-	passwordPath := filepath.Join(f.app.dataDir, "credentials", "gmail.password")
+	passwordPath := filepath.Join(f.app.dataDir, "credentials", "gmail-"+f.app.Config().Accounts[0].ID+".password")
 	apiKeyPath := filepath.Join(f.app.dataDir, "credentials", "api.key")
 	password, err := os.ReadFile(passwordPath)
 	if err != nil || string(password) != "app-password" {
@@ -497,15 +498,15 @@ func TestSaveSetupWritesCredentials(t *testing.T) {
 	}
 
 	saved := f.app.Config()
-	if saved.PasswordFile != passwordPath || saved.LLM.APIKeyFile != apiKeyPath {
-		t.Fatalf("config paths: %q %q", saved.PasswordFile, saved.LLM.APIKeyFile)
+	if saved.Accounts[0].PasswordFile != passwordPath || saved.LLM.APIKeyFile != apiKeyPath {
+		t.Fatalf("config paths: %q %q", saved.Accounts[0].PasswordFile, saved.LLM.APIKeyFile)
 	}
 	loaded, err := config.Load(f.cfgPath)
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if loaded.PasswordFile != passwordPath || loaded.LLM.APIKeyFile != apiKeyPath {
-		t.Fatalf("stored config paths: %q %q", loaded.PasswordFile, loaded.LLM.APIKeyFile)
+	if loaded.Accounts[0].PasswordFile != passwordPath || loaded.LLM.APIKeyFile != apiKeyPath {
+		t.Fatalf("stored config paths: %q %q", loaded.Accounts[0].PasswordFile, loaded.LLM.APIKeyFile)
 	}
 	passwordSet, apiKeySet := f.app.SecretStatus()
 	if !passwordSet || !apiKeySet {
@@ -519,7 +520,7 @@ func TestSaveSetupWritesCredentials(t *testing.T) {
 	if err != nil || string(password) != "app-password" {
 		t.Fatalf("password file changed to %q: %v", password, err)
 	}
-	if after := f.app.Config(); after.PasswordFile != passwordPath || after.LLM.APIKeyFile != apiKeyPath {
+	if after := f.app.Config(); after.Accounts[0].PasswordFile != passwordPath || after.LLM.APIKeyFile != apiKeyPath {
 		t.Fatalf("empty secrets dropped the paths: %+v", after)
 	}
 }
@@ -527,8 +528,8 @@ func TestSaveSetupWritesCredentials(t *testing.T) {
 func TestSaveSetupRejectsInvalidConfig(t *testing.T) {
 	f := newFixture(t)
 	cfg := f.app.Config()
+	cfg.Accounts = nil
 	cfg.Email = ""
-	cfg.PasswordFile = ""
 	cfg.LLM.APIKeyFile = ""
 	if err := f.app.SaveSetup(cfg, "app-password", "api-key"); err == nil {
 		t.Fatal("expected validation error")
@@ -540,7 +541,7 @@ func TestSaveSetupRejectsInvalidConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if loaded.Email != "user@example.com" {
+	if accounts := loaded.Accounts; len(accounts) != 1 || accounts[0].Email != "user@example.com" {
 		t.Fatalf("config was changed after a rejected save: %+v", loaded)
 	}
 }
@@ -596,8 +597,8 @@ func TestSettingsAndModelsThroughServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	if reloaded.PasswordFile != passwordPath || reloaded.LLM.APIKeyFile != apiKeyPath {
-		t.Fatalf("stored paths: %q %q", reloaded.PasswordFile, reloaded.LLM.APIKeyFile)
+	if len(reloaded.Accounts) != 1 || reloaded.Accounts[0].PasswordFile == "" || reloaded.LLM.APIKeyFile != apiKeyPath {
+		t.Fatalf("stored paths: %+v %q", reloaded.Accounts, reloaded.LLM.APIKeyFile)
 	}
 	if reloaded.LLM.Model != "model-2" {
 		t.Fatalf("stored model=%q", reloaded.LLM.Model)
@@ -704,10 +705,10 @@ func TestModelsRequiresAPIKey(t *testing.T) {
 
 func TestRunAsyncWhileActive(t *testing.T) {
 	f := newFixture(t)
-	if err := os.WriteFile(f.app.lockPath, []byte("1"), 0o600); err != nil {
+	if err := os.WriteFile(f.app.activeRuntime().lockPath, []byte("1"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Remove(f.app.lockPath)
+	defer os.Remove(f.app.activeRuntime().lockPath)
 	if err := f.app.RunAsync(false); !errors.Is(err, httpapi.ErrBusy) {
 		t.Fatalf("expected busy, got %v", err)
 	}
@@ -775,7 +776,7 @@ func TestServerFromApp(t *testing.T) {
 	if f.app.DigestURL() == "" || f.app.Contract() == "" {
 		t.Fatal("empty URL or contract")
 	}
-	if f.app.Config().Email != "user@example.com" {
-		t.Fatal("config mismatch")
+	if accounts := f.app.Config().Accounts; len(accounts) != 1 || accounts[0].Email != "user@example.com" {
+		t.Fatalf("config mismatch: %+v", accounts)
 	}
 }

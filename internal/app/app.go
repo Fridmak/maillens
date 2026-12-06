@@ -6,9 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"runtime"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/Fridmak/maillens/internal/domain"
 	"github.com/Fridmak/maillens/internal/httpapi"
 	"github.com/Fridmak/maillens/internal/imap"
+	"github.com/Fridmak/maillens/internal/itemcache"
 	"github.com/Fridmak/maillens/internal/journal/sqlite"
 	"github.com/Fridmak/maillens/internal/llm"
 	"github.com/Fridmak/maillens/internal/notify"
@@ -35,6 +37,17 @@ import (
 // ErrTooSoon means the previous run is inside the configured interval.
 var ErrTooSoon = errors.New("app: previous run is too recent")
 
+// accountRuntime owns the files and services of one mailbox.
+type accountRuntime struct {
+	id       string
+	paths    digest.Paths
+	service  *digest.Service
+	journal  *sqlite.Store
+	dbPath   string
+	lockPath string
+	runState *runstate.Store
+}
+
 // App owns the configured dependencies of one MailLens instance.
 type App struct {
 	cfgMu        sync.RWMutex
@@ -50,23 +63,22 @@ type App struct {
 	baseDir      string
 	dataDir      string
 	promptPath   string
-	paths        digest.Paths
-	service      *digest.Service
+	accountsMu   sync.RWMutex
+	accounts     map[string]*accountRuntime
+	activeID     string
 	baseDeps     digest.Deps
-	journal      *sqlite.Store
-	dbPath       string
+	cache        *itemcache.Store
 	customModel  digest.Model
 	listModels   func(ctx context.Context, cfg config.Config) ([]string, error)
 	notifier     notify.Notifier
-	lockPath     string
 	digestURL    string
 	version      string
 	now          func() time.Time
 	dialMailbox  func(ctx context.Context) (digest.Mailbox, error)
+	customDial   digest.MailboxFactory
 	logPath      string
 	historyLimit int
 	location     *time.Location
-	runState     *runstate.Store
 	wake         chan struct{}
 }
 
@@ -206,58 +218,16 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		baseDir:      baseDir,
 		dataDir:      dataDir,
 		promptPath:   filepath.Join(baseDir, "prompt.txt"),
-		lockPath:     filepath.Join(dataDir, "run.lock"),
 		digestURL:    "http://127.0.0.1:47821/",
 		now:          time.Now,
 		historyLimit: 15,
 		logPath:      filepath.Join(dataDir, "dashboard.log"),
-		dbPath:       filepath.Join(dataDir, "maillens.db"),
 		wake:         make(chan struct{}, 1),
-		paths: digest.Paths{
-			DigestJSON: filepath.Join(outputDir, "digest.json"),
-			DigestHTML: filepath.Join(outputDir, "digest.html"),
-			DigestMD:   filepath.Join(outputDir, "digest.md"),
-			UsageJSON:  filepath.Join(dataDir, "usage.json"),
-			UsageLog:   filepath.Join(dataDir, "usage.log"),
-		},
-	}
-	stateStore, stateErr := runstate.Open(filepath.Join(dataDir, "run-state.json"),
-		func() time.Time { return application.now() })
-	application.runState = stateStore
-	if stateErr != nil {
-		application.Log("run state: " + stateErr.Error())
+		accounts:     make(map[string]*accountRuntime),
 	}
 
-	journalStore, err := sqlite.Open(application.dbPath)
-	if err != nil {
-		return nil, fmt.Errorf("app: open journal: %w", err)
-	}
-	application.journal = journalStore
-	if err := application.importLegacyState(context.Background()); err != nil {
-		_ = journalStore.Close()
-		return nil, err
-	}
-
-	dial := optsDial(opts)
-	if dial == nil {
-		dial = func(ctx context.Context) (digest.Mailbox, error) {
-			// Read the configuration on every dial: the settings page can
-			// change the account, host or password without a restart.
-			current := application.configSnapshot()
-			password, err := secrets.Password(current)
-			if err != nil {
-				return nil, fmt.Errorf("app: password: %w", err)
-			}
-			return imap.Dial(ctx, imap.Options{
-				Host:     current.IMAPHost,
-				Port:     993,
-				Email:    current.Email,
-				Password: password,
-				Timeout:  30 * time.Second,
-			})
-		}
-	}
-	application.dialMailbox = dial
+	customDial := optsDial(opts)
+	application.customDial = customDial
 
 	if custom.notifier != nil {
 		application.notifier = custom.notifier
@@ -279,11 +249,6 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		location = time.Local
 	}
 	application.location = location
-	if last := usageLastRun(application.paths.UsageJSON); !last.IsZero() {
-		if err := application.runState.Seed(last); err != nil {
-			application.Log("run state: " + err.Error())
-		}
-	}
 	instructions := custom.instructions
 	if instructions == nil {
 		path := application.promptPath
@@ -309,27 +274,206 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		}
 	}
 
+	cacheStore, cacheErr := itemcache.Open(filepath.Join(dataDir, "classification-cache.json"))
+	if cacheErr != nil {
+		application.Log("item cache: " + cacheErr.Error())
+	}
+	application.cache = cacheStore
 	application.customModel = custom.model
 	application.listModels = custom.listModels
 	application.baseDeps = digest.Deps{
-		Mailboxes:    dial,
 		ParseItems:   parseItems,
 		Local:        local,
 		BuildPrompt:  prompt.Build,
 		Instructions: instructions,
 		Renderer:     renderer,
 		Notifier:     application.notifier,
-		Journal:      application.journal,
+		Cache:        cacheStore,
 		Logger:       application.Log,
 		Now:          application.now,
 	}
-	application.service = digest.New(application.baseDeps)
+	for index, account := range cfg.Accounts {
+		runtime, err := application.openAccount(account, index == 0, customDial)
+		if err != nil {
+			return nil, err
+		}
+		application.accounts[account.ID] = runtime
+	}
+	application.activeID = cfg.ActiveAccount
+	if _, ok := application.accounts[application.activeID]; !ok {
+		application.activeID = ""
+		for _, account := range cfg.Accounts {
+			application.activeID = account.ID
+			break
+		}
+	}
+	application.dialMailbox = application.dialerFor(application.activeID, customDial)
 	return application, nil
 }
 
-// importLegacyState copies state.json into an empty SQLite journal once.
-func (a *App) importLegacyState(ctx context.Context) error {
-	count, err := a.journal.Count(ctx)
+// openAccount creates the data files and services of one mailbox.
+//
+// The first account inherits the data of the single-account version, so an
+// upgrade keeps its journal, digest and usage history. Later accounts start
+// empty.
+func (a *App) openAccount(account config.Account, legacy bool, customDial digest.MailboxFactory) (*accountRuntime, error) {
+	base := filepath.Join(a.dataDir, "accounts", account.ID)
+	paths := accountPaths(base)
+	if legacy {
+		if err := migrateLegacyData(a.dataDir, base); err != nil {
+			return nil, fmt.Errorf("app: migrate account %s: %w", account.ID, err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(base, "output"), 0o750); err != nil {
+		return nil, fmt.Errorf("app: create account output: %w", err)
+	}
+	dbPath := filepath.Join(base, "maillens.db")
+	journalStore, err := sqlite.Open(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("app: open journal %s: %w", account.ID, err)
+	}
+	if err := a.importStateInto(context.Background(), journalStore, legacy); err != nil {
+		_ = journalStore.Close()
+		return nil, err
+	}
+	stateStore, stateErr := runstate.Open(filepath.Join(base, "run-state.json"), func() time.Time { return a.now() })
+	if stateErr != nil {
+		a.Log("run state: " + stateErr.Error())
+	}
+	if last := usageLastRun(paths.UsageJSON); !last.IsZero() {
+		if err := stateStore.Seed(last); err != nil {
+			a.Log("run state: " + err.Error())
+		}
+	}
+	deps := a.baseDeps
+	deps.Mailboxes = a.dialerFor(account.ID, customDial)
+	deps.Journal = journalStore
+	runtime := &accountRuntime{
+		id:       account.ID,
+		paths:    paths,
+		service:  digest.New(deps),
+		journal:  journalStore,
+		dbPath:   dbPath,
+		lockPath: filepath.Join(base, "run.lock"),
+		runState: stateStore,
+	}
+	return runtime, nil
+}
+
+// accountPaths returns the file layout of one mailbox.
+func accountPaths(base string) digest.Paths {
+	output := filepath.Join(base, "output")
+	return digest.Paths{
+		DigestJSON: filepath.Join(output, "digest.json"),
+		DigestHTML: filepath.Join(output, "digest.html"),
+		DigestMD:   filepath.Join(output, "digest.md"),
+		UsageJSON:  filepath.Join(base, "usage.json"),
+		UsageLog:   filepath.Join(base, "usage.log"),
+	}
+}
+
+// migrateLegacyData copies the single-account files into the account folder.
+//
+// Copying instead of moving keeps the old files as a fallback if the upgrade
+// is rolled back. The copy is skipped when the account already has a database.
+func migrateLegacyData(dataDir, accountDir string) error {
+	if _, err := os.Stat(filepath.Join(accountDir, "maillens.db")); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(accountDir, 0o750); err != nil {
+		return err
+	}
+	items := []string{"maillens.db", "maillens.db-wal", "maillens.db-shm", "usage.json", "usage.log", "run-state.json"}
+	for _, name := range items {
+		source := filepath.Join(dataDir, name)
+		if _, err := os.Stat(source); err != nil {
+			continue
+		}
+		if err := copyFile(source, filepath.Join(accountDir, name)); err != nil {
+			return err
+		}
+	}
+	legacyOutput := filepath.Join(dataDir, "output")
+	targetOutput := filepath.Join(accountDir, "output")
+	if info, err := os.Stat(legacyOutput); err == nil && info.IsDir() {
+		if err := os.MkdirAll(targetOutput, 0o750); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(legacyOutput)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			if err := copyFile(filepath.Join(legacyOutput, entry.Name()), filepath.Join(targetOutput, entry.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// copyFile copies one regular file preserving its mode.
+func copyFile(source, target string) error {
+	info, err := os.Stat(source)
+	if err != nil {
+		return err
+	}
+	input, err := os.Open(source) // #nosec G304 -- fixed names under the data directory
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	output, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(output, input); err != nil {
+		_ = output.Close()
+		return err
+	}
+	return output.Close()
+}
+
+// dialerFor builds the IMAP dialer of one account.
+//
+// The configuration is read on every dial, so editing the host, address or
+// password in the settings page takes effect on the next run. A custom dialer
+// from tests replaces the real one for every account.
+func (a *App) dialerFor(accountID string, custom digest.MailboxFactory) digest.MailboxFactory {
+	if custom != nil {
+		return custom
+	}
+	return func(ctx context.Context) (digest.Mailbox, error) {
+		current, ok := a.configSnapshot().AccountByID(accountID)
+		if !ok {
+			return nil, fmt.Errorf("app: account %q is not configured", accountID)
+		}
+		password, err := secrets.PasswordFor(current)
+		if err != nil {
+			return nil, fmt.Errorf("app: password: %w", err)
+		}
+		return imap.Dial(ctx, imap.Options{
+			Host:     current.IMAPHost,
+			Port:     993,
+			Email:    current.Email,
+			Password: password,
+			Timeout:  30 * time.Second,
+		})
+	}
+}
+
+// importStateInto copies state.json into an empty SQLite journal once.
+//
+// Only the first account inherits the legacy journal; later accounts start
+// empty.
+func (a *App) importStateInto(ctx context.Context, journal *sqlite.Store, legacy bool) error {
+	if !legacy {
+		return nil
+	}
+	count, err := journal.Count(ctx)
 	if err != nil {
 		return fmt.Errorf("app: journal count: %w", err)
 	}
@@ -338,14 +482,14 @@ func (a *App) importLegacyState(ctx context.Context) error {
 	}
 	legacyPath := filepath.Join(a.baseDir, "state.json")
 	store := &state.Store{Path: legacyPath}
-	legacy, err := store.Load()
+	legacyState, err := store.Load()
 	if err != nil {
 		return fmt.Errorf("app: load legacy state: %w", err)
 	}
-	if len(legacy.Seen) == 0 {
+	if len(legacyState.Seen) == 0 {
 		return nil
 	}
-	inserted, err := a.journal.ImportState(ctx, legacy)
+	inserted, err := journal.ImportState(ctx, legacyState)
 	if err != nil {
 		return fmt.Errorf("app: import legacy state: %w", err)
 	}
@@ -355,9 +499,9 @@ func (a *App) importLegacyState(ctx context.Context) error {
 	return nil
 }
 
-// Close cancels background runs, waits for them and releases the journal.
+// Close cancels background runs, waits for them and releases every journal.
 //
-// Waiting prevents the database from being closed under a running digest.
+// Waiting prevents a database from being closed under a running digest.
 func (a *App) Close() error {
 	a.runMu.Lock()
 	a.closing = true
@@ -367,10 +511,16 @@ func (a *App) Close() error {
 		a.runCancel()
 	}
 	a.runWG.Wait()
-	if a.journal == nil {
-		return nil
+	var firstErr error
+	for _, runtime := range a.runtimeSnapshot() {
+		if runtime.journal == nil {
+			continue
+		}
+		if err := runtime.journal.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return a.journal.Close()
+	return firstErr
 }
 
 func optsDial(opts []Option) func(ctx context.Context) (digest.Mailbox, error) {
@@ -414,8 +564,240 @@ func (a *App) BaseDir() string { return a.baseDir }
 // ConfigPath returns the absolute path of the loaded config.json.
 func (a *App) ConfigPath() string { return a.cfgPath }
 
-// Paths returns digest file locations.
-func (a *App) Paths() digest.Paths { return a.paths }
+// Paths returns the digest file locations of the active account.
+func (a *App) Paths() digest.Paths {
+	if active := a.activeRuntime(); active != nil {
+		return active.paths
+	}
+	return digest.Paths{}
+}
+
+// runtimeFor returns one account runtime under the map lock.
+func (a *App) runtimeFor(id string) *accountRuntime {
+	a.accountsMu.RLock()
+	defer a.accountsMu.RUnlock()
+	return a.accounts[id]
+}
+
+// runtimeSnapshot returns every runtime for shutdown.
+func (a *App) runtimeSnapshot() []*accountRuntime {
+	a.accountsMu.RLock()
+	defer a.accountsMu.RUnlock()
+	runtimes := make([]*accountRuntime, 0, len(a.accounts))
+	for _, runtime := range a.accounts {
+		runtimes = append(runtimes, runtime)
+	}
+	return runtimes
+}
+
+// setRuntime registers one account runtime.
+func (a *App) setRuntime(id string, runtime *accountRuntime) {
+	a.accountsMu.Lock()
+	defer a.accountsMu.Unlock()
+	a.accounts[id] = runtime
+}
+
+// deleteRuntime removes one account runtime.
+func (a *App) deleteRuntime(id string) {
+	a.accountsMu.Lock()
+	defer a.accountsMu.Unlock()
+	delete(a.accounts, id)
+}
+
+// activeRuntime returns the account selected in the config.
+func (a *App) activeRuntime() *accountRuntime {
+	cfg := a.configSnapshot()
+	for _, account := range cfg.Accounts {
+		if account.ID == cfg.ActiveAccount {
+			return a.runtimeFor(account.ID)
+		}
+	}
+	for _, account := range cfg.Accounts {
+		if runtime := a.runtimeFor(account.ID); runtime != nil {
+			return runtime
+		}
+	}
+	return nil
+}
+
+// Accounts returns the configured mailbox profiles.
+func (a *App) Accounts() []config.Account {
+	return a.configSnapshot().Accounts
+}
+
+// AddAccount appends a mailbox profile and opens its data files.
+func (a *App) AddAccount(email, host, password string) (config.Account, error) {
+	cfg := a.configSnapshot().Normalized()
+	if len(cfg.Accounts) >= config.MaxAccounts {
+		return config.Account{}, fmt.Errorf("app: не больше %d почт", config.MaxAccounts)
+	}
+	email = strings.TrimSpace(email)
+	host = strings.TrimSpace(host)
+	if host == "" {
+		host = config.DefaultIMAPHost
+	}
+	account := config.Account{
+		ID:       config.AccountID(email),
+		Email:    email,
+		IMAPHost: host,
+		Enabled:  true,
+	}
+	for _, existing := range cfg.Accounts {
+		if existing.ID == account.ID || strings.EqualFold(existing.Email, email) {
+			return config.Account{}, fmt.Errorf("app: почта %q уже добавлена", email)
+		}
+	}
+	if value := strings.TrimSpace(password); value != "" {
+		path, err := a.saveSecret("gmail-"+account.ID+".password", value)
+		if err != nil {
+			return config.Account{}, err
+		}
+		account.PasswordFile = path
+	}
+	cfg.Accounts = append(cfg.Accounts, account)
+	cfg.ActiveAccount = account.ID
+	if err := cfg.Validate(); err != nil {
+		return config.Account{}, err
+	}
+	if err := config.Save(a.cfgPath, cfg); err != nil {
+		return config.Account{}, fmt.Errorf("app: save account: %w", err)
+	}
+	runtime, err := a.openAccount(account, false, a.customDial)
+	if err != nil {
+		return config.Account{}, err
+	}
+	a.setRuntime(account.ID, runtime)
+	a.cfgMu.Lock()
+	a.cfg = cfg
+	a.activeID = account.ID
+	a.cfgMu.Unlock()
+	a.Wake()
+	return account, nil
+}
+
+// UpdateAccount changes the address, server or password of one mailbox.
+func (a *App) UpdateAccount(id, email, host, password string) error {
+	cfg := a.configSnapshot().Normalized()
+	index := -1
+	for i, account := range cfg.Accounts {
+		if account.ID == id {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return fmt.Errorf("app: account %q is not configured", id)
+	}
+	if value := strings.TrimSpace(email); value != "" {
+		for i, account := range cfg.Accounts {
+			if i != index && strings.EqualFold(account.Email, value) {
+				return fmt.Errorf("app: почта %q уже добавлена", value)
+			}
+		}
+		cfg.Accounts[index].Email = value
+	}
+	if value := strings.TrimSpace(host); value != "" {
+		cfg.Accounts[index].IMAPHost = value
+	}
+	if value := strings.TrimSpace(password); value != "" {
+		path, err := a.saveSecret("gmail-"+id+".password", value)
+		if err != nil {
+			return err
+		}
+		cfg.Accounts[index].PasswordFile = path
+	}
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if err := config.Save(a.cfgPath, cfg); err != nil {
+		return fmt.Errorf("app: save account: %w", err)
+	}
+	a.cfgMu.Lock()
+	a.cfg = cfg
+	a.cfgMu.Unlock()
+	a.Wake()
+	return nil
+}
+
+// RemoveAccount drops a mailbox profile from the config.
+//
+// Its files stay on disk: deleting a journal by accident would lose the
+// processed history, and the user can add the mailbox again later.
+func (a *App) RemoveAccount(id string) error {
+	cfg := a.configSnapshot().Normalized()
+	if len(cfg.Accounts) <= 1 {
+		return errors.New("app: нельзя удалить единственную почту")
+	}
+	index := -1
+	for i, account := range cfg.Accounts {
+		if account.ID == id {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return fmt.Errorf("app: account %q is not configured", id)
+	}
+	a.runMu.Lock()
+	busy := a.runBusy
+	a.runMu.Unlock()
+	if busy {
+		return errors.New("app: сбор уже идёт, попробуйте позже")
+	}
+	if runtime := a.runtimeFor(id); runtime != nil {
+		_ = runtime.journal.Close()
+		a.deleteRuntime(id)
+	}
+	cfg.Accounts = append(cfg.Accounts[:index], cfg.Accounts[index+1:]...)
+	if cfg.ActiveAccount == id {
+		cfg.ActiveAccount = cfg.Accounts[0].ID
+	}
+	if err := config.Save(a.cfgPath, cfg); err != nil {
+		return fmt.Errorf("app: save account: %w", err)
+	}
+	a.cfgMu.Lock()
+	a.cfg = cfg
+	a.activeID = cfg.ActiveAccount
+	a.cfgMu.Unlock()
+	a.Wake()
+	return nil
+}
+
+// SecretStatusFor reports whether one account has a password and the shared
+// API key is present.
+func (a *App) SecretStatusFor(id string) (bool, bool) {
+	cfg := a.configSnapshot().Normalized()
+	account, ok := cfg.AccountByID(id)
+	passwordSet := false
+	if ok {
+		if _, err := secrets.PasswordFor(account); err == nil {
+			passwordSet = true
+		}
+	}
+	apiKeySet := false
+	if _, err := secrets.APIKey(cfg); err == nil {
+		apiKeySet = true
+	}
+	return passwordSet, apiKeySet
+}
+
+// SetActiveAccount selects the mailbox shown in the UI.
+func (a *App) SetActiveAccount(id string) error {
+	cfg := a.configSnapshot()
+	if _, ok := cfg.AccountByID(id); !ok {
+		return fmt.Errorf("app: account %q is not configured", id)
+	}
+	cfg.ActiveAccount = id
+	if err := config.Save(a.cfgPath, cfg); err != nil {
+		return fmt.Errorf("app: save active account: %w", err)
+	}
+	a.cfgMu.Lock()
+	a.cfg = cfg
+	a.activeID = id
+	a.cfgMu.Unlock()
+	a.Wake()
+	return nil
+}
 
 // DigestURL returns the local page URL.
 func (a *App) DigestURL() string {
@@ -470,15 +852,24 @@ func (a *App) WakeCh() <-chan struct{} {
 // Validation runs before any file is written, so an invalid form leaves both
 // the old configuration and the old secrets intact.
 func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error {
+	cfg = cfg.Normalized()
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	account, ok := cfg.Active()
+	if !ok {
+		return errors.New("app: no mail account configured")
+	}
 	if value := strings.TrimSpace(password); value != "" {
-		path, err := a.saveSecret("gmail.password", value)
+		path, err := a.saveSecret("gmail-"+account.ID+".password", value)
 		if err != nil {
 			return err
 		}
-		cfg.PasswordFile = path
+		for i := range cfg.Accounts {
+			if cfg.Accounts[i].ID == account.ID {
+				cfg.Accounts[i].PasswordFile = path
+			}
+		}
 	}
 	if value := strings.TrimSpace(apiKey); value != "" {
 		path, err := a.saveSecret("api.key", value)
@@ -599,14 +990,23 @@ func (a *App) SaveInstructions(text string) error {
 // Contract returns the fixed answer format.
 func (a *App) Contract() string { return prompt.Contract }
 
-// RunActive reports whether a digest run is in progress.
+// RunActive reports whether a digest run is in progress for the active account.
 func (a *App) RunActive() bool {
-	return platform.Active(a.lockPath, 30*time.Minute)
+	active := a.activeRuntime()
+	if active == nil {
+		return false
+	}
+	return platform.Active(active.lockPath, 30*time.Minute)
 }
 
-// Digest returns the current digest limited by the configured cutoff.
+// Digest returns the current digest of the active account, limited by the
+// configured cutoff.
 func (a *App) Digest() (domain.Digest, error) {
-	current, err := digest.LoadDigest(a.paths.DigestJSON)
+	active := a.activeRuntime()
+	if active == nil {
+		return domain.Digest{}, nil
+	}
+	current, err := digest.LoadDigest(active.paths.DigestJSON)
 	if errors.Is(err, os.ErrNotExist) {
 		return domain.Digest{}, nil
 	}
@@ -668,13 +1068,17 @@ func cutoffNote(existing, cutoff string, visible int) string {
 	return existing + " " + marker
 }
 
-// MarkRead moves one card into the processed journal.
+// MarkRead moves one card of the active account into the processed journal.
 func (a *App) MarkRead(uid string) (digest.MarkResult, error) {
+	active := a.activeRuntime()
+	if active == nil {
+		return digest.MarkResult{}, errors.New("app: no mail account configured")
+	}
 	window, err := a.Window()
 	if err != nil {
 		return digest.MarkResult{}, err
 	}
-	return a.service.MarkRead(context.Background(), uid, a.paths, window, a.historyLimit)
+	return active.service.MarkRead(context.Background(), uid, active.paths, window, a.historyLimit)
 }
 
 // MarkManyRead moves the selected cards into the processed journal.
@@ -683,11 +1087,15 @@ func (a *App) MarkRead(uid string) (digest.MarkResult, error) {
 // and the current time window, so a stale page cannot hide mail the user did
 // not see.
 func (a *App) MarkManyRead(uids []string, revision int) (digest.MarkResult, error) {
+	active := a.activeRuntime()
+	if active == nil {
+		return digest.MarkResult{}, errors.New("app: no mail account configured")
+	}
 	window, err := a.Window()
 	if err != nil {
 		return digest.MarkResult{}, err
 	}
-	return a.service.MarkManyRead(context.Background(), a.paths, digest.MarkRequest{
+	return active.service.MarkManyRead(context.Background(), active.paths, digest.MarkRequest{
 		UIDs:     uids,
 		Revision: revision,
 		Window:   window,
@@ -698,6 +1106,10 @@ func (a *App) MarkManyRead(uids []string, revision int) (digest.MarkResult, erro
 //
 // Deprecated: the page sends an explicit selection to MarkManyRead.
 func (a *App) MarkAllRead() (digest.MarkResult, error) {
+	active := a.activeRuntime()
+	if active == nil {
+		return digest.MarkResult{}, errors.New("app: no mail account configured")
+	}
 	window, err := a.Window()
 	if err != nil {
 		return digest.MarkResult{}, err
@@ -710,27 +1122,38 @@ func (a *App) MarkAllRead() (digest.MarkResult, error) {
 	for _, item := range current.Items {
 		uids = append(uids, item.UID)
 	}
-	return a.service.MarkManyRead(context.Background(), a.paths, digest.MarkRequest{
+	return active.service.MarkManyRead(context.Background(), active.paths, digest.MarkRequest{
 		UIDs:   uids,
 		Window: window,
 	}, a.historyLimit)
 }
 
-// RunOnce performs one digest run guarded by the lock and interval.
+// RunOnce performs one digest run of the active account.
 func (a *App) RunOnce(ctx context.Context, dryRun, force bool) (digest.Result, error) {
-	cfg := a.configSnapshot()
-	if !force && a.tooSoon(cfg) {
+	active := a.activeRuntime()
+	if active == nil {
+		return digest.Result{}, errors.New("app: no mail account configured")
+	}
+	return a.runRuntime(ctx, active, a.configSnapshot(), dryRun, force)
+}
+
+// runRuntime performs one digest run for a single account.
+func (a *App) runRuntime(ctx context.Context, runtime *accountRuntime, cfg config.Config, dryRun, force bool) (digest.Result, error) {
+	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
+	if !force && interval > 0 && !schedule.Due(runtime.runState.Snapshot(), interval, a.now()) {
 		return digest.Result{}, ErrTooSoon
 	}
-	lock, err := platform.Acquire(a.lockPath, 30*time.Minute)
+	lock, err := platform.Acquire(runtime.lockPath, 30*time.Minute)
 	if err != nil {
-		if a.RunActive() {
+		if platform.Active(runtime.lockPath, 30*time.Minute) {
 			return digest.Result{}, httpapi.ErrBusy
 		}
 		return digest.Result{}, fmt.Errorf("app: lock: %w", err)
 	}
 	defer func() { _ = lock.Release() }()
-	a.markAttempt()
+	if err := runtime.runState.Attempt(); err != nil {
+		a.Log("run state: " + err.Error())
+	}
 
 	stopHeartbeat := make(chan struct{})
 	defer close(stopHeartbeat)
@@ -751,33 +1174,92 @@ func (a *App) RunOnce(ctx context.Context, dryRun, force bool) (digest.Result, e
 
 	window, err := a.windowFor(cfg)
 	if err != nil {
-		a.markFailure(err)
+		_ = runtime.runState.Failure(err)
 		a.Log(fmt.Sprintf("run failed: %v", err))
 		return digest.Result{}, err
 	}
 
 	deps := a.baseDeps
 	deps.Model = a.modelFor(cfg)
+	deps.Journal = runtime.journal
+	deps.Mailboxes = a.dialerFor(runtime.id, a.customDial)
 	service := digest.New(deps)
 
 	result, err := service.Run(ctx, digest.RunOptions{
-		Paths:      a.paths,
-		Window:     window,
-		Limit:      cfg.EffectiveMaxEmails(),
-		Cutoff:     window.DisplayCutoff(),
-		DailyLimit: cfg.DailyEmailLimit,
-		BodyChars:  cfg.BodyChars,
-		DryRun:     dryRun,
-		ModelLabel: cfg.LLM.Model,
-		DigestURL:  a.DigestURL(),
+		Paths:       runtime.paths,
+		Window:      window,
+		Limit:       cfg.EffectiveMaxEmails(),
+		Cutoff:      window.DisplayCutoff(),
+		DailyLimit:  cfg.DailyEmailLimit,
+		BodyChars:   cfg.BodyChars,
+		DryRun:      dryRun,
+		ModelLabel:  cfg.LLM.Model,
+		DigestURL:   a.DigestURL(),
+		LimitTokens: true,
+		TokenBudget: a.remainingTokens(cfg),
 	})
 	if err != nil {
-		a.markFailure(err)
+		_ = runtime.runState.Failure(err)
 		a.Log(fmt.Sprintf("run failed: %v", err))
 		return digest.Result{}, err
 	}
-	a.markSuccess()
+	if err := runtime.runState.Success(); err != nil {
+		a.Log("run state: " + err.Error())
+	}
+	if a.cache != nil {
+		if err := a.cache.Flush(); err != nil {
+			a.Log("item cache: " + err.Error())
+		}
+	}
 	return result, nil
+}
+
+// remainingTokens reports the shared daily model budget left.
+func (a *App) remainingTokens(cfg config.Config) int {
+	limit := cfg.DailyTokenLimit
+	if limit <= 0 {
+		return 0
+	}
+	today := a.now().In(a.location).Format("2006-01-02")
+	used := 0
+	for _, runtime := range a.runtimeSnapshot() {
+		used += tokensUsedOn(runtime.paths.UsageLog, a.location, today)
+	}
+	remaining := limit - used
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+// tokensUsedOn sums the tokens recorded in usage.log for one local day.
+func tokensUsedOn(path string, location *time.Location, date string) int {
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	total := 0
+	for _, line := range strings.Split(string(payload), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var entry struct {
+			Time   string `json:"time"`
+			Tokens int    `json:"tokens"`
+		}
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			continue
+		}
+		moment, err := time.Parse(time.RFC3339, entry.Time)
+		if err != nil {
+			continue
+		}
+		if moment.In(location).Format("2006-01-02") == date {
+			total += entry.Tokens
+		}
+	}
+	return total
 }
 
 // modelFor builds a model client from the current configuration. Changing the
@@ -805,6 +1287,11 @@ func (a *App) modelFor(cfg config.Config) digest.Model {
 // A forced request that arrives while another run is active is remembered and
 // started after that run finishes, so a changed date window is not lost.
 func (a *App) RunAsync(force bool) error {
+	active := a.activeRuntime()
+	if active == nil {
+		return errors.New("app: no mail account configured")
+	}
+	cfg := a.configSnapshot()
 	a.runMu.Lock()
 	if a.closing {
 		a.runMu.Unlock()
@@ -826,7 +1313,7 @@ func (a *App) RunAsync(force bool) error {
 		defer a.runWG.Done()
 		ctx, cancel := context.WithTimeout(a.runCtx, 30*time.Minute)
 		defer cancel()
-		if _, err := a.RunOnce(ctx, false, force); err != nil &&
+		if _, err := a.runRuntime(ctx, active, cfg, false, force); err != nil &&
 			!errors.Is(err, ErrTooSoon) &&
 			!errors.Is(err, httpapi.ErrBusy) &&
 			!errors.Is(err, context.Canceled) {
@@ -855,33 +1342,40 @@ func truncateRunes(value string, limit int) string {
 	return string(runes[:limit])
 }
 
-func (a *App) tooSoon(cfg config.Config) bool {
-	if cfg.MinIntervalMinutes <= 0 {
-		return false
-	}
-	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
-	return !schedule.Due(a.runState.Snapshot(), interval, a.now())
-}
-
-// Due reports whether a periodic run should start now.
+// Due reports whether any account needs a periodic run now.
 //
 // A non-positive interval disables periodic runs. While a run is active the
-// scheduler waits for it to finish; after a failed run the schedule package
-// applies its backoff, so a broken mailbox or API key is not retried on every
-// tick.
+// scheduler waits for it to finish; after a failure the schedule package
+// applies its backoff per account, so one broken mailbox does not stop the
+// others.
 func (a *App) Due() bool {
 	cfg := a.configSnapshot()
 	if cfg.MinIntervalMinutes <= 0 {
 		return false
 	}
-	if a.RunActive() {
+	a.runMu.Lock()
+	busy := a.runBusy
+	a.runMu.Unlock()
+	if busy {
 		return false
 	}
 	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
-	return schedule.Due(a.runState.Snapshot(), interval, a.now())
+	for _, account := range cfg.Accounts {
+		if !account.Enabled {
+			continue
+		}
+		runtime := a.runtimeFor(account.ID)
+		if runtime == nil {
+			continue
+		}
+		if schedule.Due(runtime.runState.Snapshot(), interval, a.now()) {
+			return true
+		}
+	}
+	return false
 }
 
-// NextRunDelay reports how long the scheduler should wait before asking again.
+// NextRunDelay reports the shortest wait before any account is due.
 //
 // It returns 0 when a run is due now and a negative duration when periodic
 // runs are disabled. A run that is still active reports a short retry delay.
@@ -890,37 +1384,91 @@ func (a *App) NextRunDelay() time.Duration {
 	if cfg.MinIntervalMinutes <= 0 {
 		return -1
 	}
-	if a.RunActive() {
+	a.runMu.Lock()
+	busy := a.runBusy
+	a.runMu.Unlock()
+	if busy {
 		return 10 * time.Second
 	}
 	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
-	return schedule.Delay(a.runState.Snapshot(), interval, a.now())
+	shortest := time.Duration(-1)
+	for _, account := range cfg.Accounts {
+		if !account.Enabled {
+			continue
+		}
+		runtime := a.runtimeFor(account.ID)
+		if runtime == nil {
+			continue
+		}
+		delay := schedule.Delay(runtime.runState.Snapshot(), interval, a.now())
+		if delay < 0 {
+			continue
+		}
+		if shortest < 0 || delay < shortest {
+			shortest = delay
+		}
+	}
+	if shortest < 0 {
+		return 30 * time.Second
+	}
+	return shortest
 }
 
-// Run starts one periodic run for schedule.Loop.
+// Run checks every account that is due, one after another.
+//
+// Accounts run sequentially on purpose: it keeps the model calls and the disk
+// writes predictable and never sends several prompts at once.
 func (a *App) Run() error {
-	return a.RunAsync(false)
-}
-
-// markAttempt records the start of a run in the durable state file.
-func (a *App) markAttempt() {
-	if err := a.runState.Attempt(); err != nil {
-		a.Log("run state: " + err.Error())
+	cfg := a.configSnapshot()
+	if cfg.MinIntervalMinutes <= 0 {
+		return nil
 	}
-}
-
-// markFailure records a failed run so the scheduler backs off.
-func (a *App) markFailure(runErr error) {
-	if err := a.runState.Failure(runErr); err != nil {
-		a.Log("run state: " + err.Error())
+	a.runMu.Lock()
+	if a.closing || a.runBusy {
+		a.runMu.Unlock()
+		return nil
 	}
-}
+	a.runBusy = true
+	a.runMu.Unlock()
 
-// markSuccess records a completed run and clears the failure backoff.
-func (a *App) markSuccess() {
-	if err := a.runState.Success(); err != nil {
-		a.Log("run state: " + err.Error())
+	defer func() {
+		a.runMu.Lock()
+		a.runBusy = false
+		pending := a.pendingForce && !a.closing
+		a.pendingForce = false
+		a.runMu.Unlock()
+		a.Wake()
+		if pending {
+			_ = a.RunAsync(true)
+		}
+	}()
+
+	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
+	for _, account := range cfg.Accounts {
+		if !account.Enabled {
+			continue
+		}
+		runtime := a.runtimeFor(account.ID)
+		if runtime == nil {
+			continue
+		}
+		if !schedule.Due(runtime.runState.Snapshot(), interval, a.now()) {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(a.runCtx, 30*time.Minute)
+		_, err := a.runRuntime(ctx, runtime, cfg, false, false)
+		cancel()
+		if err != nil && !errors.Is(err, ErrTooSoon) &&
+			!errors.Is(err, httpapi.ErrBusy) && !errors.Is(err, context.Canceled) {
+			a.Log(fmt.Sprintf("background run %s: %v", account.Email, err))
+			_ = a.notifier.Notify(
+				"MailLens: ошибка сбора",
+				account.Email+": "+truncateRunes(err.Error(), 140),
+				a.DigestURL(),
+			)
+		}
 	}
+	return nil
 }
 
 // usageLastRun reports the completion time stored by older versions.
@@ -984,6 +1532,11 @@ func (a *App) NewServer() *httpapi.Server {
 		SaveConfig:       a.SaveConfig,
 		SaveSetup:        a.SaveSetup,
 		SecretStatus:     a.SecretStatus,
+		SecretStatusFor:  a.SecretStatusFor,
+		AddAccount:       a.AddAccount,
+		UpdateAccount:    a.UpdateAccount,
+		RemoveAccount:    a.RemoveAccount,
+		SetActiveAccount: a.SetActiveAccount,
 		MaskedAPIKey:     a.MaskedAPIKey,
 		Models:           a.Models,
 		Instructions:     a.Instructions,
@@ -1066,30 +1619,43 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 		add("Промпт", strings.TrimSpace(instructions) != "", fmt.Sprintf("%d символов, формат закреплён в коде", len(instructions)))
 	}
 
-	if current, err := digest.LoadDigest(a.paths.DigestJSON); err != nil {
+	active := a.activeRuntime()
+	if active == nil {
+		add("Аккаунт", false, "почта не настроена")
+	} else if current, err := digest.LoadDigest(active.paths.DigestJSON); err != nil {
 		add("Дайджест", false, "output/digest.json отсутствует или сломан")
 	} else {
 		add("Дайджест", true, fmt.Sprintf("писем %d, revision %d, complete %v", current.Total, current.Revision, current.Complete))
 	}
 
-	dbCount, dbErr := a.journal.Count(ctx)
-	dbValidity, _ := a.journal.UIDValidity(ctx)
-	if dbErr != nil {
-		add("Журнал SQLite", false, dbErr.Error())
-	} else {
-		add("Журнал SQLite", true, fmt.Sprintf("%d обработанных, uidvalidity %s, файл %s", dbCount, dbValidity, filepath.Base(a.dbPath)))
+	if active != nil {
+		dbCount, dbErr := active.journal.Count(ctx)
+		dbValidity, _ := active.journal.UIDValidity(ctx)
+		if dbErr != nil {
+			add("Журнал SQLite", false, dbErr.Error())
+		} else {
+			add("Журнал SQLite", true, fmt.Sprintf("%d обработанных, uidvalidity %s, файл %s", dbCount, dbValidity, filepath.Base(active.dbPath)))
+		}
 	}
 
-	probe := filepath.Join(filepath.Dir(a.paths.DigestJSON), ".write_test")
-	if err := os.WriteFile(probe, []byte("ok"), 0o600); err != nil {
-		add("Запись в output", false, err.Error())
+	outputDir := ""
+	if active != nil {
+		outputDir = filepath.Dir(active.paths.DigestJSON)
+	}
+	if outputDir == "" {
+		add("Запись в output", false, "нет активного аккаунта")
 	} else {
-		_ = os.Remove(probe)
-		add("Запись в output", true, filepath.Dir(a.paths.DigestJSON))
+		probe := filepath.Join(outputDir, ".write_test")
+		if err := os.WriteFile(probe, []byte("ok"), 0o600); err != nil {
+			add("Запись в output", false, err.Error())
+		} else {
+			_ = os.Remove(probe)
+			add("Запись в output", true, outputDir)
+		}
 	}
 
 	startup := filepath.Join(os.Getenv("APPDATA"), "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "MailLens.lnk")
-	if runtime.GOOS != "windows" {
+	if goruntime.GOOS != "windows" {
 		add("Автозапуск", true, "не используется на этой платформе")
 	} else if _, err := os.Stat(startup); err != nil { // #nosec G703 -- fixed Startup path
 		add("Автозапуск", false, "ярлык не найден")

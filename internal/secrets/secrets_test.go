@@ -62,7 +62,11 @@ func TestPasswordAndAPIKeyReadConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := config.Default()
-	cfg.PasswordFile = passwordPath
+	cfg.Accounts = []config.Account{{
+		ID: "acc-test", Email: "user@example.com", IMAPHost: "imap.example.com",
+		PasswordFile: passwordPath, Enabled: true,
+	}}
+	cfg.ActiveAccount = "acc-test"
 	cfg.LLM.APIKeyFile = keyPath
 	cfg.LLM.APIKeyEnv = "MAILDIGEST_MISSING_ENV"
 

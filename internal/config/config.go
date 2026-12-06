@@ -6,6 +6,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,19 +59,39 @@ type TelegramConfig struct {
 	ChatID string `json:"chat_id"`
 }
 
+// Account is one mailbox profile.
+//
+// Passwords are not stored here: PasswordFile points to a private file, and
+// each account has its own file so changing one password never affects another
+// mailbox.
+type Account struct {
+	// ID is a stable identifier used for the account data directory.
+	ID string `json:"id"`
+	// Email is the mailbox address.
+	Email string `json:"email"`
+	// IMAPHost is the IMAP server host name.
+	IMAPHost string `json:"imap_host"`
+	// PasswordFile is the file that holds the app password.
+	PasswordFile string `json:"password_file"`
+	// Enabled allows keeping a profile while excluding it from background runs.
+	Enabled bool `json:"enabled"`
+}
+
 // Config is the content of config.json.
 //
 // The field names and JSON tags match the Python version. Secrets are not
 // part of the file: the Gmail password and the API key live in separate files
 // or environment variables referenced from here.
 type Config struct {
-	// Email is the mailbox to sign in to. Default is empty on purpose so the
-	// code never ships someone else's address.
-	Email string `json:"email"`
-	// IMAPHost is the IMAP server host name.
-	IMAPHost string `json:"imap_host"`
-	// PasswordFile is the file that holds the Gmail app password.
-	PasswordFile string `json:"password_file"`
+	// Accounts lists up to MaxAccounts mailbox profiles.
+	Accounts []Account `json:"accounts,omitempty"`
+	// ActiveAccount is the profile shown in the digest and used by the UI.
+	ActiveAccount string `json:"active_account,omitempty"`
+	// Email, IMAPHost and PasswordFile are the single-account fields of older
+	// versions. They are read once and converted into Accounts.
+	Email        string `json:"email,omitempty"`
+	IMAPHost     string `json:"imap_host,omitempty"`
+	PasswordFile string `json:"password_file,omitempty"`
 	// DaysBack is the lookback window in days when CutoffDate is empty.
 	DaysBack int `json:"days_back"`
 	// CutoffDate is an optional YYYY-MM-DD start date that replaces DaysBack.
@@ -87,6 +109,11 @@ type Config struct {
 	MinIntervalMinutes int `json:"min_interval_minutes"`
 	// DailyEmailLimit is the number of messages processed per day.
 	DailyEmailLimit int `json:"daily_email_limit"`
+	// DailyTokenLimit caps model tokens per day across every account.
+	//
+	// After the cap the runs switch to the local classifier and stop calling
+	// the model until the next day.
+	DailyTokenLimit int `json:"daily_token_limit"`
 	// OpenBrowser opens the digest page after a run.
 	OpenBrowser bool `json:"open_browser"`
 	// OpenOnNewMail opens the page only when new messages were found.
@@ -97,22 +124,29 @@ type Config struct {
 	Telegram TelegramConfig `json:"telegram"`
 }
 
+// MaxAccounts bounds the number of mailboxes.
+//
+// Each account owns a database, a digest and a background run, so an unbounded
+// list would multiply disk, memory and model usage.
+const MaxAccounts = 5
+
+// DefaultDailyTokenLimit is the initial cap for model tokens per day.
+const DefaultDailyTokenLimit = 200000
+
 // Default returns the configuration used on first run.
 //
-// Email, PasswordFile, APIKeyFile and Telegram ChatID are empty on purpose:
-// they are user-specific and must never be embedded in the source. The
-// returned value does not pass Validate until Email is filled in.
+// Email and PasswordFile are empty on purpose: they are user-specific and must
+// never be embedded in the source. The returned value does not pass Validate
+// until at least one account is filled in.
 func Default() Config {
 	return Config{
-		Email:              "",
-		IMAPHost:           "imap.gmail.com",
-		PasswordFile:       "",
 		DaysBack:           7,
 		CutoffDate:         "",
 		MaxEmails:          10,
 		BodyChars:          1400,
 		MinIntervalMinutes: 240,
 		DailyEmailLimit:    120,
+		DailyTokenLimit:    DefaultDailyTokenLimit,
 		OpenBrowser:        true,
 		OpenOnNewMail:      false,
 		LLM: LLMConfig{ // #nosec G101 -- environment variable name, not a secret
@@ -128,6 +162,76 @@ func Default() Config {
 		},
 	}
 }
+
+// DefaultIMAPHost is the server suggested for a new account.
+const DefaultIMAPHost = "imap.gmail.com"
+
+// Normalized returns a copy with old single-account fields converted.
+//
+// A config written by an older version has Email, IMAPHost and PasswordFile at
+// the top level. They become the first account, so an upgrade keeps the
+// existing mailbox, journal and password without asking the user to re-enter
+// anything. The legacy fields are cleared in the returned copy and are omitted
+// when the config is saved again.
+func (c Config) Normalized() Config {
+	if len(c.Accounts) == 0 && strings.TrimSpace(c.Email) != "" {
+		email := strings.TrimSpace(c.Email)
+		host := strings.TrimSpace(c.IMAPHost)
+		if host == "" {
+			host = DefaultIMAPHost
+		}
+		c.Accounts = []Account{{
+			ID:           AccountID(email),
+			Email:        email,
+			IMAPHost:     host,
+			PasswordFile: strings.TrimSpace(c.PasswordFile),
+			Enabled:      true,
+		}}
+		c.ActiveAccount = c.Accounts[0].ID
+	}
+	if len(c.Accounts) > 0 {
+		c.Email = ""
+		c.IMAPHost = ""
+		c.PasswordFile = ""
+	}
+	if c.ActiveAccount == "" && len(c.Accounts) > 0 {
+		c.ActiveAccount = c.Accounts[0].ID
+	}
+	if c.DailyTokenLimit <= 0 {
+		c.DailyTokenLimit = DefaultDailyTokenLimit
+	}
+	return c
+}
+
+// Active returns the selected account, if any.
+func (c Config) Active() (Account, bool) {
+	normalized := c.Normalized()
+	for _, account := range normalized.Accounts {
+		if account.ID == normalized.ActiveAccount {
+			return account, true
+		}
+	}
+	return Account{}, false
+}
+
+// AccountByID returns the account with the given identifier.
+func (c Config) AccountByID(id string) (Account, bool) {
+	for _, account := range c.Normalized().Accounts {
+		if account.ID == id {
+			return account, true
+		}
+	}
+	return Account{}, false
+}
+
+// AccountID derives a stable directory-safe identifier from an address.
+func AccountID(email string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
+	return "acc-" + hex.EncodeToString(sum[:4])
+}
+
+// MaxDailyTokens bounds the configurable token cap.
+const MaxDailyTokens = 10000000
 
 // Load reads config.json and fills absent fields with defaults.
 //
@@ -147,7 +251,7 @@ func Load(path string) (Config, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Default(), fmt.Errorf("config: parse %q: %w", path, err)
 	}
-	return cfg, nil
+	return cfg.Normalized(), nil
 }
 
 // Save writes cfg to path atomically.
@@ -160,7 +264,7 @@ func Save(path string, cfg Config) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("config: path is empty")
 	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	data, err := json.MarshalIndent(cfg.Normalized(), "", "  ")
 	if err != nil {
 		return fmt.Errorf("config: encode: %w", err)
 	}
@@ -177,11 +281,45 @@ func Save(path string, cfg Config) error {
 // show them as is. Validate checks required values and hard limits only; it
 // does not contact the IMAP server or the model API.
 func (c Config) Validate() error {
-	if strings.TrimSpace(c.Email) == "" {
-		return errors.New("email: укажите адрес почты")
+	c = c.Normalized()
+	if len(c.Accounts) == 0 {
+		return errors.New("email: укажите хотя бы одну почту")
 	}
-	if !strings.Contains(strings.TrimSpace(c.Email), "@") {
-		return fmt.Errorf("email: %q не похож на адрес почты", c.Email)
+	if len(c.Accounts) > MaxAccounts {
+		return fmt.Errorf("accounts: допустимо не больше %d почт, получено %d", MaxAccounts, len(c.Accounts))
+	}
+	ids := make(map[string]bool, len(c.Accounts))
+	emails := make(map[string]bool, len(c.Accounts))
+	for i, account := range c.Accounts {
+		email := strings.TrimSpace(account.Email)
+		if email == "" {
+			return fmt.Errorf("accounts[%d].email: укажите адрес почты", i)
+		}
+		if !strings.Contains(email, "@") {
+			return fmt.Errorf("accounts[%d].email: %q не похож на адрес почты", i, account.Email)
+		}
+		lower := strings.ToLower(email)
+		if emails[lower] {
+			return fmt.Errorf("accounts[%d].email: адрес %q уже добавлен", i, email)
+		}
+		emails[lower] = true
+		if strings.TrimSpace(account.ID) == "" {
+			return fmt.Errorf("accounts[%d].id: пустой идентификатор", i)
+		}
+		if ids[account.ID] {
+			return fmt.Errorf("accounts[%d].id: повторяется %q", i, account.ID)
+		}
+		ids[account.ID] = true
+		host := strings.TrimSpace(account.IMAPHost)
+		if host == "" {
+			return fmt.Errorf("accounts[%d].imap_host: укажите сервер", i)
+		}
+		if strings.Contains(host, "://") || strings.ContainsAny(host, " \t\r\n/:") {
+			return fmt.Errorf("accounts[%d].imap_host: ожидается имя хоста без схемы и порта, получено %q", i, host)
+		}
+	}
+	if !ids[c.ActiveAccount] {
+		return fmt.Errorf("active_account: %q не найден среди accounts", c.ActiveAccount)
 	}
 	if c.MaxEmails < minMaxEmails || c.MaxEmails > maxMaxEmails {
 		return fmt.Errorf("max_emails: допустимо от %d до %d, получено %d", minMaxEmails, maxMaxEmails, c.MaxEmails)
@@ -194,6 +332,9 @@ func (c Config) Validate() error {
 	}
 	if c.DailyEmailLimit <= 0 {
 		return fmt.Errorf("daily_email_limit: должно быть больше нуля, получено %d", c.DailyEmailLimit)
+	}
+	if c.DailyTokenLimit <= 0 || c.DailyTokenLimit > MaxDailyTokens {
+		return fmt.Errorf("daily_token_limit: допустимо от 1 до %d, получено %d", MaxDailyTokens, c.DailyTokenLimit)
 	}
 	if c.MinIntervalMinutes < 0 || c.MinIntervalMinutes > maxMinIntervalMinutes {
 		return fmt.Errorf("min_interval_minutes: допустимо от 0 до %d, получено %d",
@@ -225,11 +366,6 @@ func (c Config) Validate() error {
 	}
 	if strings.TrimSpace(c.LLM.Model) == "" {
 		return errors.New("llm.model: укажите модель")
-	}
-	if host := strings.TrimSpace(c.IMAPHost); host == "" {
-		return errors.New("imap_host: укажите сервер")
-	} else if strings.Contains(host, "://") || strings.ContainsAny(host, " \t\r\n/:") {
-		return fmt.Errorf("imap_host: ожидается имя хоста без схемы и порта, получено %q", host)
 	}
 	return nil
 }

@@ -93,7 +93,7 @@ func RenderDigestAt(d domain.Digest, history []domain.HistoryEntry, p Presenter)
 		runTitle = "Дайджест пока пуст"
 	}
 	page := digestPage{
-		pageHead:     newHead(uimark.Title("Дайджест почты"), digestNav(), bannerNoteCSS),
+		pageHead:     newHead(uimark.Title("Дайджест почты"), digestNav(), bannerNoteCSS+accountSwitchCSS),
 		Generated:    formatGeneratedAt(d.Generated, p.Location),
 		HasGenerated: hasGenerated,
 		Mode:         strings.TrimSpace(mode),
@@ -140,10 +140,13 @@ func RenderSettings(cfg config.Config, instructions, contract string, passwordSe
 // System panel, so an installed APK can be identified without /health.
 func RenderSettingsVersion(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked, version string) string {
 	defaults := config.Default()
-	imapHost := strings.TrimSpace(cfg.IMAPHost)
+	normalized := cfg.Normalized()
+	account, _ := normalized.Active()
+	imapHost := strings.TrimSpace(account.IMAPHost)
 	if imapHost == "" {
-		imapHost = defaults.IMAPHost
+		imapHost = config.DefaultIMAPHost
 	}
+	email := strings.TrimSpace(account.Email)
 	baseURL := strings.TrimSpace(cfg.LLM.BaseURL)
 	if baseURL == "" {
 		baseURL = defaults.LLM.BaseURL
@@ -172,14 +175,18 @@ func RenderSettingsVersion(cfg config.Config, instructions, contract string, pas
 	if dailyLimit <= 0 {
 		dailyLimit = defaults.DailyEmailLimit
 	}
+	dailyTokens := cfg.DailyTokenLimit
+	if dailyTokens <= 0 {
+		dailyTokens = defaults.DailyTokenLimit
+	}
 	cutoff := strings.TrimSpace(cfg.CutoffDate)
 	status := "Ограничения по дате нет."
 	if cutoff != "" {
 		status = "Точка отсчёта: всё раньше " + cutoff + " не попадает в дайджест."
 	}
 	page := settingsPage{
-		pageHead:           newHead(uimark.Title("Настройки"), settingsNav(), settingsCSS),
-		Email:              strings.TrimSpace(cfg.Email),
+		pageHead:           newHead(uimark.Title("Настройки"), settingsNav(), settingsCSS+accountSwitchCSS),
+		Email:              email,
 		IMAPHost:           imapHost,
 		BaseURL:            baseURL,
 		Model:              model,
@@ -188,6 +195,7 @@ func RenderSettingsVersion(cfg config.Config, instructions, contract string, pas
 		BodyChars:          bodyChars,
 		MinIntervalMinutes: minInterval,
 		DailyEmailLimit:    dailyLimit,
+		DailyTokenLimit:    dailyTokens,
 		Cutoff:             cutoff,
 		PasswordSet:        passwordSet,
 		APIKeySet:          apiKeySet,
