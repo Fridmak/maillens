@@ -102,9 +102,13 @@ func (a *App) migrateSecrets(cfg config.Config) (config.Config, bool, error) {
 				internalFiles[path] = true
 			}
 		case errors.Is(err, os.ErrNotExist) || err == nil:
-			if strings.TrimSpace(profile.APIKeyEnv) != "" {
-				// The environment variable has priority over the legacy file.
-				// Do not import it into the keystore: that would make the
+			envValue := ""
+			if name := strings.TrimSpace(profile.APIKeyEnv); name != "" {
+				envValue = strings.TrimSpace(os.Getenv(name))
+			}
+			if envValue != "" {
+				// The environment variable has a real value and priority over
+				// the legacy file. Do not import the file: that would make the
 				// keystore override the environment. An external file stays
 				// where the user put it; an internal file is redundant.
 				profile.APIKeyFile = ""
@@ -114,6 +118,9 @@ func (a *App) migrateSecrets(cfg config.Config) (config.Config, bool, error) {
 				}
 				continue
 			}
+			// APIKeyEnv only names a variable. When that variable is unset, the
+			// legacy file is the actual source and must be imported rather than
+			// discarded with the reference.
 			value, readErr := secrets.Value("", path)
 			switch {
 			case errors.Is(readErr, os.ErrNotExist):

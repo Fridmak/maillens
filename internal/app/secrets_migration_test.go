@@ -406,6 +406,66 @@ func TestAPIKeyEnvWinsOverExistingLegacyFile(t *testing.T) {
 	}
 }
 
+func TestAPIKeyEnvNameWithoutValueImportsLegacyFile(t *testing.T) {
+	t.Setenv("MAILLENS_MIGRATION_EMPTY_ENV", "")
+	dataDir := t.TempDir()
+	outside := t.TempDir()
+	keyPath := filepath.Join(outside, "legacy.key")
+	if err := os.WriteFile(keyPath, []byte("file-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	accountID := config.AccountID("user@example.com")
+	cfg := config.Default()
+	cfg.Accounts = []config.Account{{
+		ID:       accountID,
+		Email:    "user@example.com",
+		IMAPHost: config.DefaultIMAPHost,
+		Enabled:  true,
+	}}
+	cfg.ActiveAccount = accountID
+	cfg.LLM.Active = "work"
+	cfg.LLM.Providers = []llmprovider.Profile{{
+		ID:         "work",
+		Name:       "Work",
+		BaseURL:    "https://api.example.com/v1",
+		Model:      "model",
+		APIKeyFile: keyPath,
+		APIKeyEnv:  "MAILLENS_MIGRATION_EMPTY_ENV",
+	}}
+	cfgPath := filepath.Join(dataDir, "config.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	application, err := Build(cfgPath, WithSecretBox(encryptedTestBox(t, 31)))
+	if err != nil {
+		t.Fatalf("build with an env name but no value must succeed: %v", err)
+	}
+	defer application.Close()
+
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	profile := loaded.LLM.Providers[0]
+	if profile.APIKeyFile != "" || profile.APIKeyEnv != "MAILLENS_MIGRATION_EMPTY_ENV" {
+		t.Fatalf("legacy references after migration: %q %q", profile.APIKeyFile, profile.APIKeyEnv)
+	}
+	if value, err := application.keys.Get("work"); err != nil || value != "file-key" {
+		t.Fatalf("file key was not imported: %q, %v", value, err)
+	}
+	key, err := secrets.APIKeyFor(application.keys, llmprovider.Resolved{
+		ID:        "work",
+		APIKeyEnv: profile.APIKeyEnv,
+	})
+	if err != nil || key != "file-key" {
+		t.Fatalf("runtime key = %q, %v; want the file value", key, err)
+	}
+	if _, err := os.Stat(keyPath); err != nil {
+		t.Fatalf("an external legacy file was deleted: %v", err)
+	}
+}
+
 func TestLostKeyFailsClosedAndIsVisible(t *testing.T) {
 	dir := t.TempDir()
 	accountID := config.AccountID("user@example.com")
