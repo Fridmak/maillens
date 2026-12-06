@@ -15,6 +15,12 @@ import (
 //go:embed assets/digest.css
 var digestCSS string
 
+//go:embed assets/shell.js
+var shellJS string
+
+//go:embed assets/usage.js
+var usageJS string
+
 //go:embed assets/digest.js
 var digestJS string
 
@@ -36,7 +42,11 @@ var icon512PNG []byte
 //go:embed assets/icon-maskable-512.png
 var iconMaskablePNG []byte
 
-// CSS returns the embedded digest stylesheet.
+// The WOFF2 files live in assets/fonts and are served from /assets/fonts/.
+// The stylesheet refers to that absolute path, so a page opened from output/
+// as a file falls back to the system serif and sans instead of breaking.
+
+// CSS returns the embedded stylesheet.
 //
 // The server uses it to answer /assets/digest.css; RenderDigest inlines the
 // same text into the page.
@@ -70,13 +80,11 @@ func cloneBytes(value []byte) []byte {
 	return out
 }
 
-// faviconSVG is the blue envelope with a red unread dot, matching the Python
-// version of MailLens.
+// faviconSVG is the ink-and-brass lens mark, matching the sidebar glyph.
 const faviconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">` +
-	`<rect width="64" height="64" rx="14" fill="#2563eb"/>` +
-	`<rect x="12" y="18" width="40" height="28" rx="5" fill="#ffffff"/>` +
-	`<path d="M14 21l18 13 18-13" fill="none" stroke="#2563eb" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>` +
-	`<circle cx="52" cy="14" r="10" fill="#dc2626"/>` +
+	`<rect width="64" height="64" rx="14" fill="#12150f"/>` +
+	`<circle cx="30" cy="32" r="19" fill="none" stroke="#c6a15b" stroke-width="5"/>` +
+	`<path d="M30 13v38" stroke="#e6e2d3" stroke-width="4" stroke-linecap="round"/>` +
 	`</svg>`
 
 // faviconDataURI is the favicon as a data URI for the link element.
@@ -84,28 +92,116 @@ const faviconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 // Base64 avoids escaping a raw SVG inside an attribute value.
 var faviconDataURI = template.URL("data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(faviconSVG))) // #nosec G203 -- trusted embedded SVG data URI
 
-// iconGmail is the envelope glyph used by "Открыть в Gmail".
-const iconGmail = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" ` +
-	`stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5.5" width="18" height="13" rx="3"></rect>` +
-	`<path d="m4.5 8 7.5 5 7.5-5"></path></svg>`
+// The icon set is inline SVG: no icon font, no network request. Every glyph
+// uses currentColor and a 1.6 stroke so the CSS color and size win.
+const (
+	iconBrand = `<svg viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true">` +
+		`<circle cx="10" cy="11" r="6.4"/><path d="M10 4.6v12.8"/></svg>`
 
-// iconCheck is the checkmark glyph used by "Прочитано".
-const iconCheck = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ` +
-	`stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.6 4.4 4.4L19 7.4"></path></svg>`
+	iconDigest = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">` +
+		`<path d="M4 5.5h16M4 12h16M4 18.5h10"/></svg>`
 
-// iconChevron is the disclosure glyph shared by cards and history rows.
-const iconChevron = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ` +
-	`stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9.5 6 6 6-6"></path></svg>`
+	iconCheckCircle = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">` +
+		`<circle cx="12" cy="12" r="8.5"/><path d="M8.4 12.2l2.4 2.4 4.6-4.9"/></svg>`
+
+	iconSettings = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">` +
+		`<path d="M4 7h7M15 7h5M4 12h3M11 12h9M4 17h9M17 17h3"/>` +
+		`<circle cx="13" cy="7" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="15" cy="17" r="2"/></svg>`
+
+	iconGmail = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">` +
+		`<rect x="3" y="5.5" width="18" height="13" rx="1.5"/><path d="M3.6 6.6l8.4 6 8.4-6"/></svg>`
+
+	iconCheck = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">` +
+		`<path d="m5 12.6 4.4 4.4L19 7.4"/></svg>`
+
+	iconChevron = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">` +
+		`<path d="M9 6l6 6-6 6"/></svg>`
+
+	iconChevronDown = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">` +
+		`<path d="M6 9l6 6 6-6"/></svg>`
+
+	iconPlus = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">` +
+		`<path d="M12 5v14M5 12h14"/></svg>`
+
+	iconSun = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">` +
+		`<circle cx="12" cy="12" r="4"/>` +
+		`<path d="M12 2.5v2M12 19.5v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M2.5 12h2M19.5 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4"/></svg>`
+
+	iconMoon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">` +
+		`<path d="M20 14.5A8.2 8.2 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>`
+
+	iconSearch = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">` +
+		`<circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg>`
+
+	iconGrid = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">` +
+		`<rect x="3.5" y="3.5" width="7.5" height="7.5" rx="1"/><rect x="13" y="3.5" width="7.5" height="7.5" rx="1"/>` +
+		`<rect x="3.5" y="13" width="7.5" height="7.5" rx="1"/><rect x="13" y="13" width="7.5" height="7.5" rx="1"/></svg>`
+
+	iconList = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">` +
+		`<path d="M4 6h16M4 12h16M4 18h16"/></svg>`
+
+	iconRefresh = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">` +
+		`<path d="M20 11a8 8 0 1 0-2.3 6.1M20 4v7h-7"/></svg>`
+
+	iconAlert = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">` +
+		`<path d="M12 3.5l8.5 15H3.5L12 3.5z"/><path d="M12 9.5v4M12 16.4v.2"/></svg>`
+
+	iconLock = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">` +
+		`<rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>`
+
+	iconError = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">` +
+		`<circle cx="12" cy="12" r="8.5"/><path d="M9 9l6 6M15 9l-6 6"/></svg>`
+
+	iconMinus = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">` +
+		`<circle cx="12" cy="12" r="8.5"/><path d="M8 12h8"/></svg>`
+
+	iconInfo = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">` +
+		`<circle cx="12" cy="12" r="8.5"/><path d="M12 8.2v.2M12 11v5"/></svg>`
+)
 
 // icon returns trusted inline SVG markup by name.
 func icon(name string) template.HTML {
 	switch name {
-	case "gmail":
+	case "brand":
+		return template.HTML(iconBrand)
+	case "digest":
+		return template.HTML(iconDigest)
+	case "check-circle":
+		return template.HTML(iconCheckCircle)
+	case "settings":
+		return template.HTML(iconSettings)
+	case "gmail", "mail":
 		return template.HTML(iconGmail)
 	case "check":
 		return template.HTML(iconCheck)
-	case "chevron":
+	case "chevron", "chevron-right":
 		return template.HTML(iconChevron)
+	case "chevron-down":
+		return template.HTML(iconChevronDown)
+	case "plus":
+		return template.HTML(iconPlus)
+	case "sun":
+		return template.HTML(iconSun)
+	case "moon":
+		return template.HTML(iconMoon)
+	case "search":
+		return template.HTML(iconSearch)
+	case "grid":
+		return template.HTML(iconGrid)
+	case "list":
+		return template.HTML(iconList)
+	case "refresh":
+		return template.HTML(iconRefresh)
+	case "alert":
+		return template.HTML(iconAlert)
+	case "lock":
+		return template.HTML(iconLock)
+	case "error":
+		return template.HTML(iconError)
+	case "minus":
+		return template.HTML(iconMinus)
+	case "info":
+		return template.HTML(iconInfo)
 	default:
 		return ""
 	}

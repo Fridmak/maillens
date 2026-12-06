@@ -42,7 +42,7 @@ const settingsScript = `
   const secretProblem = document.getElementById('secret-problem');
   const apiKeyMask = document.getElementById('api-key-masked');
   const apiKeyCurrent = document.getElementById('api-key-current');
-  const modelInput = document.getElementById('model');
+  const modelInput = document.getElementById('model-selected');
   const modelCurrent = document.getElementById('model-current');
   const modelTrigger = document.getElementById('model-trigger');
   const modelHint = document.getElementById('model-hint');
@@ -56,7 +56,7 @@ const settingsScript = `
   const modelMessageText = document.getElementById('model-message-text');
   const modelKey = document.getElementById('model-key');
   const modelsButton = document.getElementById('model-refresh');
-  const promptBox = document.getElementById('prompt');
+  const promptBox = document.getElementById('prompt-text');
   const cutoffBox = document.getElementById('cutoff');
   const status = document.getElementById('status');
   const checkUpdateButton = document.getElementById('check-update');
@@ -117,14 +117,14 @@ const settingsScript = `
       const host = field('new-imap').value.trim();
       const password = field('new-password').value;
       if (!email) {
-        status.textContent = 'Укажите адрес новой почты.';
+        if (mailStatus) mailStatus.textContent = 'Укажите адрес новой почты.';
         return;
       }
       try {
         await postAccount('/api/account/add', { email: email, imap_host: host, password: password, private_mode: field('new-private').checked });
         window.location.reload();
       } catch (error) {
-        status.textContent = error.message;
+        if (mailStatus) mailStatus.textContent = error.message;
       }
     });
   }
@@ -136,7 +136,7 @@ const settingsScript = `
         await postAccount('/api/account/remove', { id: accountSelect.value });
         window.location.reload();
       } catch (error) {
-        status.textContent = error.message;
+        if (mailStatus) mailStatus.textContent = error.message;
       }
     });
   }
@@ -268,6 +268,7 @@ const settingsScript = `
         ? providerSelect.options[providerSelect.selectedIndex]
         : null;
       const publicProvider = option && option.dataset.public === 'true';
+      fillQuota(quota);
       if (!publicProvider) {
         quotaStatus.hidden = true;
         return;
@@ -294,6 +295,29 @@ const settingsScript = `
     } catch (error) {
       quotaStatus.hidden = true;
     }
+  }
+
+  // fillQuota writes the request counters into every quota slot: the page
+  // header and the provider panel share the same numbers.
+  function fillQuota(quota) {
+    const requests = typeof quota.requests === 'number' ? quota.requests : null;
+    const limit = typeof quota.limit === 'number' && quota.limit > 0 ? quota.limit : null;
+    setAll('[data-quota-requests]', requests === null ? '—' : String(requests));
+    setAll('[data-quota-limit]', limit === null ? '—' : String(limit));
+    const share = requests !== null && limit ? Math.max(0, Math.min(100, requests / limit * 100)) : 0;
+    const bars = document.querySelectorAll('[data-quota-bar]');
+    for (let i = 0; i < bars.length; i += 1) bars[i].style.width = share + '%';
+  }
+
+  function setAll(selector, value) {
+    const nodes = document.querySelectorAll(selector);
+    for (let i = 0; i < nodes.length; i += 1) nodes[i].textContent = value;
+  }
+
+  function updatePromptCount() {
+    const counter = document.getElementById('prompt-count');
+    if (!counter || !promptBox) return;
+    counter.textContent = String(Array.from(promptBox.value).length);
   }
 
   async function load() {
@@ -898,30 +922,73 @@ const settingsScript = `
 
   modelPanel.addEventListener('touchcancel', function () { stopDrag(true); });
 
-  mailForm.addEventListener('submit', function (event) {
-    event.preventDefault();
-    saveMail();
-  });
-  modelForm.addEventListener('submit', function (event) {
-    event.preventDefault();
-    saveModel();
-  });
-  limitsForm.addEventListener('submit', function (event) {
-    event.preventDefault();
-    saveLimits();
-  });
-  document.getElementById('save').addEventListener('click', savePrompt);
-  document.getElementById('today').addEventListener('click', function () {
-    const now = new Date();
-    cutoffBox.value = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-    saveLimits();
-  });
-  document.getElementById('clear').addEventListener('click', function () {
-    cutoffBox.value = '';
-    saveLimits();
-  });
+  if (mailForm) {
+    mailForm.addEventListener('submit', function (event) {
+      event.preventDefault();
+      saveMail();
+    });
+  }
+  if (modelForm) {
+    modelForm.addEventListener('submit', function (event) {
+      event.preventDefault();
+      saveModel();
+    });
+  }
+  if (limitsForm) {
+    limitsForm.addEventListener('submit', function (event) {
+      event.preventDefault();
+      saveLimits();
+    });
+  }
+  const savePromptButton = document.getElementById('save');
+  if (savePromptButton) savePromptButton.addEventListener('click', savePrompt);
+  const todayButton = document.getElementById('today');
+  if (todayButton) {
+    todayButton.addEventListener('click', function () {
+      const now = new Date();
+      cutoffBox.value = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+      saveLimits();
+    });
+  }
+  const clearButton = document.getElementById('clear');
+  if (clearButton) {
+    clearButton.addEventListener('click', function () {
+      cutoffBox.value = '';
+      saveLimits();
+    });
+  }
   if (checkUpdateButton) checkUpdateButton.addEventListener('click', checkUpdate);
 
-  load();
+  // The privacy notice offers the same switch as the mail form.
+  const enablePrivate = document.getElementById('enable-private');
+  const privateSwitch = document.getElementById('private-mode');
+  if (enablePrivate && privateSwitch) {
+    enablePrivate.addEventListener('click', function () {
+      if (privateSwitch.checked) {
+        privateSwitch.focus();
+        return;
+      }
+      privateSwitch.checked = true;
+      privateSwitch.dispatchEvent(new Event('change', { bubbles: true }));
+      saveMail();
+    });
+  }
+  if (privateSwitch) {
+    privateSwitch.addEventListener('change', function () {
+      const label = document.querySelector('#mail-form [data-switch-text]');
+      if (label) {
+        label.textContent = privateSwitch.checked
+          ? 'тело письма остаётся локально'
+          : 'модель видит тело письма';
+      }
+    });
+  }
+
+  if (promptBox) {
+    promptBox.addEventListener('input', updatePromptCount);
+  }
+
+  load().then(updatePromptCount);
   refreshQuota();
+  if (window.MailLensUsage) window.MailLensUsage.refresh();
 `

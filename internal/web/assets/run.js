@@ -42,6 +42,11 @@
     if (element && element.textContent !== value) element.textContent = value;
   }
 
+  function notify(message) {
+    // The compact toolbar has no status line, so a failure must not be silent.
+    if (!status && window.MailLensToast) window.MailLensToast(message);
+  }
+
   function announce(message) {
     if (!ready || !live) return;
     live.textContent = '';
@@ -71,14 +76,23 @@
 
   function buttonLabel() {
     if (state.pending > 0) return 'Собрать ещё';
-    return state.generated ? 'Пересобрать дайджест' : 'Собрать дайджест';
+    return state.generated ? 'Обновить' : 'Собрать дайджест';
   }
 
   function setButton(disabled, label) {
     if (!button) return;
+    var value = disabled ? (label || 'Идёт сбор...') : buttonLabel();
     button.disabled = disabled;
     button.setAttribute('aria-busy', disabled ? 'true' : 'false');
-    text(button, disabled ? (label || 'Идёт сбор...') : buttonLabel());
+    // The icon and the label are separate nodes on the digest page; the
+    // settings page uses the same span, so textContent never drops the glyph.
+    var labelNode = button.querySelector('[data-run-label]') || button.querySelector('.btn-label');
+    if (labelNode) {
+      labelNode.textContent = value;
+    } else {
+      button.textContent = value;
+    }
+    button.setAttribute('aria-label', value);
   }
 
   function setOpen(visible) {
@@ -221,6 +235,7 @@
     setButton(false);
     setOpen(false);
     setProgress('hidden');
+    notify(detail || 'Не удалось запустить сбор.');
     announce('Не удалось запустить сбор.');
   }
 
@@ -231,6 +246,7 @@
     setButton(false);
     setOpen(false);
     setProgress('hidden');
+    notify('Запуск принят, но сервер не сообщает о ходе сбора.');
     announce('Запуск принят, но сервер не сообщает о ходе сбора.');
   }
 
@@ -241,6 +257,7 @@
     setButton(false);
     setOpen(false);
     setProgress('hidden');
+    notify('Сервер не ответил. Проверьте, что maillens запущен.');
     announce('Сервер не ответил.');
   }
 
@@ -517,39 +534,6 @@
   };
 
   initialCheckPromise = initialCheck();
-})();
-
-// Account switcher in the top bar: shown only when more than one mailbox is
-// configured. Switching reloads the digest of the selected account.
-(function () {
-  var nav = document.querySelector('.topnav');
-  if (!nav) return;
-  fetch('/api/accounts').then(function (response) {
-    return response.ok ? response.json() : null;
-  }).then(function (data) {
-    if (!data || !data.accounts || data.accounts.length < 2) return;
-    var wrap = document.createElement('div');
-    wrap.className = 'select-wrap account-switch';
-    var select = document.createElement('select');
-    select.setAttribute('aria-label', 'Почта');
-    data.accounts.forEach(function (account) {
-      var option = document.createElement('option');
-      option.value = account.id;
-      option.textContent = account.email;
-      if (account.active) option.selected = true;
-      select.appendChild(option);
-    });
-    select.addEventListener('change', function () {
-      fetch('/api/account/select', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: select.value })
-      }).then(function () { window.location.href = '/'; });
-    });
-    wrap.appendChild(select);
-    wrap.insertAdjacentHTML('beforeend', '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9.5 6 6 6-6"></path></svg>');
-    nav.parentNode.insertBefore(wrap, nav);
-  }).catch(function () {});
 })();
 
 // A notification activates its mailbox in the server before this window is

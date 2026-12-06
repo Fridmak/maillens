@@ -13,6 +13,12 @@ import (
 	"github.com/Fridmak/maillens/internal/uimark"
 )
 
+// weekdaysFull holds the Russian weekday names used in the digest heading.
+var weekdaysFull = [...]string{
+	"Воскресенье", "Понедельник", "Вторник", "Среда",
+	"Четверг", "Пятница", "Суббота",
+}
+
 // RenderDigest returns the self-contained digest page in the platform zone.
 //
 // Deprecated: callers that know the user's zone must use RenderDigestAt.
@@ -48,6 +54,7 @@ func RenderDigestAt(d domain.Digest, history []domain.HistoryEntry, p Presenter)
 		}
 		cards = append(cards, card)
 	}
+	groups, historyCount, historyLabel := newHistoryGroupsAt(history, p)
 	rows := make([]historyView, 0, len(history))
 	for _, entry := range history {
 		rows = append(rows, newHistoryViewAt(entry, p))
@@ -74,13 +81,7 @@ func RenderDigestAt(d domain.Digest, history []domain.HistoryEntry, p Presenter)
 		// stale note about showing it must not reach the page.
 		note = ""
 	}
-	emptyNote := note
-	if !hasGenerated {
-		emptyNote = "Соберём письма за последние дни и покажем, что стоит прочитать."
-	} else if emptyNote == "" {
-		emptyNote = "Новых писем нет."
-	}
-	runHint := emptyNote
+	runHint := note
 	if hasGenerated && !d.Complete {
 		runHint = "Последний сбор не завершён. Проверь состояние."
 	} else if hasGenerated && d.Pending > 0 {
@@ -93,13 +94,28 @@ func RenderDigestAt(d domain.Digest, history []domain.HistoryEntry, p Presenter)
 	if !hasGenerated {
 		runTitle = "Дайджест пока пуст"
 	}
+	verdictLine, verdictNote := digestVerdict(high, medium, len(cards)-high-medium, len(cards), hasGenerated, note, d.Pending)
+	verdictState := "ok"
+	switch {
+	case len(cards) == 0:
+		verdictState = "empty"
+	case high+medium == 0:
+		verdictState = "empty"
+	}
+	head := newHead(uimark.Title("Дайджест почты"), "digest", "")
+	head.AccountID = p.AccountID
 	page := digestPage{
-		pageHead:     newHead(uimark.Title("Дайджест почты"), digestNav(), bannerNoteCSS+accountSwitchCSS),
-		AccountID:    p.AccountID,
+		pageHead:     head,
+		DateLabel:    longDateLabel(p.Now),
 		Generated:    formatGeneratedAt(d.Generated, p.Location),
 		HasGenerated: hasGenerated,
 		Mode:         strings.TrimSpace(mode),
 		CountText:    fmt.Sprintf("%d %s", len(cards), pluralRU(len(cards), "письмо", "письма", "писем")),
+		CountAll:     len(cards),
+		CountHigh:    high,
+		CountMed:     medium,
+		CountLow:     len(cards) - high - medium,
+		ReadingMin:   readingMinutes(len(cards)),
 		Cutoff:       cutoff,
 		Note:         note,
 		HasNote:      note != "",
@@ -109,20 +125,66 @@ func RenderDigestAt(d domain.Digest, history []domain.HistoryEntry, p Presenter)
 		Pending:      d.Pending,
 		PendingText:  pluralRU(d.Pending, "письмо", "письма", "писем"),
 		Percent:      percent,
-		CountAll:     len(cards),
-		CountHigh:    high,
-		CountMed:     medium,
-		CountLow:     len(cards) - high - medium,
 		HasItems:     len(cards) > 0,
 		Items:        cards,
+		VerdictLine:  verdictLine,
+		VerdictNote:  verdictNote,
+		VerdictState: verdictState,
 		RunFirst:     !hasGenerated,
 		RunHint:      runHint,
 		RunTitle:     runTitle,
-		History:      rows,
+		History:      groups,
+		HistoryCount: historyCount,
+		HistoryLabel: historyLabel,
 		HasHistory:   len(rows) > 0,
-		JS:           template.JS(runJS + "\n" + digestJS), // #nosec G203 -- trusted embedded scripts
+		JS:           template.JS(runJS + "\n" + usageJS + "\n" + digestJS), // #nosec G203 -- trusted embedded scripts
 	}
 	return executePage("digest", page)
+}
+
+// digestVerdict builds the three-second answer shown under the date.
+//
+// The line names the attention count; the note breaks it down by importance
+// and never claims a sender that the data does not prove.
+func digestVerdict(high, medium, low, total int, hasGenerated bool, note string, pending int) (string, string) {
+	if !hasGenerated {
+		return "Пока пусто", "Соберём письма за последние дни и покажем, что стоит прочитать."
+	}
+	if total == 0 {
+		text := note
+		if text == "" {
+			text = "Новых писем нет."
+		}
+		if pending > 0 {
+			text += fmt.Sprintf(" Ещё %d %s ждут следующего запуска.", pending, pluralRU(pending, "письмо", "письма", "писем"))
+		}
+		return "Пока пусто", text
+	}
+	attention := high + medium
+	var line string
+	switch {
+	case attention == 0:
+		line = "Ничего срочного"
+	case attention == 1:
+		line = "1 письмо требует внимания"
+	default:
+		line = fmt.Sprintf("%d %s требуют внимания", attention, pluralRU(attention, "письмо", "письма", "писем"))
+	}
+	parts := make([]string, 0, 3)
+	if high == 0 {
+		parts = append(parts, "Высоких нет.")
+	} else {
+		parts = append(parts, fmt.Sprintf("Высоких — %d.", high))
+	}
+	parts = append(parts, fmt.Sprintf("Средних — %d, низких — %d.", medium, low))
+	text := strings.Join(parts, " ")
+	if note != "" {
+		text += " " + note
+	}
+	if pending > 0 {
+		text += fmt.Sprintf(" Ещё %d %s ждут следующего запуска.", pending, pluralRU(pending, "письмо", "письма", "писем"))
+	}
+	return line, text
 }
 
 // RenderSettings returns the settings page.
@@ -139,7 +201,8 @@ func RenderSettings(cfg config.Config, instructions, contract string, passwordSe
 }
 
 // RenderSettingsVersion is RenderSettings with the build version shown in the
-// System panel, so an installed APK can be identified without /health.
+// sidebar and the System panel, so an installed APK can be identified without
+// /health.
 func RenderSettingsVersion(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked, version string) string {
 	return RenderSettingsWithProblem(cfg, instructions, contract, passwordSet, apiKeySet, apiKeyMasked, "", version)
 }
@@ -289,19 +352,30 @@ func RenderSettingsWithProblem(cfg config.Config, instructions, contract string,
 	if cutoff != "" {
 		status = "Точка отсчёта: всё раньше " + cutoff + " не попадает в дайджест."
 	}
-	accountOptions := make([]settingsAccountOption, 0, len(normalized.Accounts))
+	sidebarAccounts := make([]accountLink, 0, len(normalized.Accounts))
 	for _, item := range normalized.Accounts {
-		accountOptions = append(accountOptions, settingsAccountOption{
-			ID:     item.ID,
-			Email:  item.Email,
-			Active: item.ID == normalized.ActiveAccount,
+		sidebarAccounts = append(sidebarAccounts, accountLink{
+			ID:          item.ID,
+			Email:       item.Email,
+			Active:      item.ID == normalized.ActiveAccount,
+			PrivateMode: item.PrivateMode,
+			Initials:    initialsOf(item.Email),
 		})
 	}
+	head := newHead(uimark.Title("Настройки"), "settings", "")
+	head.AccountID = normalized.ActiveAccount
+	head.Accounts = sidebarAccounts
+	head.Version = strings.TrimSpace(version)
+	head.Sections = []sectionLink{
+		{ID: "mail", Href: "#mail", Label: "Почта"},
+		{ID: "model", Href: "#model", Label: "Модель"},
+		{ID: "schedule", Href: "#schedule", Label: "Расписание"},
+		{ID: "prompt", Href: "#prompt", Label: "Промпт"},
+		{ID: "system", Href: "#system", Label: "Система"},
+	}
 	page := settingsPage{
-		pageHead:           newHead(uimark.Title("Настройки"), settingsNav(), settingsCSS+accountSwitchCSS),
-		AccountID:          normalized.ActiveAccount,
+		pageHead:           head,
 		Keyless:            keyless,
-		Accounts:           accountOptions,
 		Email:              email,
 		IMAPHost:           imapHost,
 		BaseURL:            baseURL,
@@ -336,37 +410,47 @@ func RenderSettingsWithProblem(cfg config.Config, instructions, contract string,
 		RunFirst:           false,
 		RunHint:            "Собери свежий дайджест. Ход сбора виден на этой странице.",
 		RunTitle:           "Дайджест",
-		Version:            strings.TrimSpace(version),
-		JS:                 template.JS(runJS + "\n" + settingsScript), // #nosec G203 -- trusted embedded scripts
+		JS:                 template.JS(runJS + "\n" + usageJS + "\n" + settingsScript), // #nosec G203 -- trusted embedded scripts
 	}
 	return executePage("settings", page)
 }
 
 // RenderCheck returns the self-check page.
 //
-// The page starts empty and runs nothing on load: the user presses "Проверить"
-// or "Проверить модель", and the script posts to /api/selfcheck.
+// The page starts empty and runs nothing on load: the user presses "Проверить
+// всё" or "Проверить модель", and the script posts to /api/selfcheck.
 func RenderCheck() string {
 	page := checkPage{
-		pageHead: newHead(uimark.Title("Проверка"), checkNav(), checkCSS),
-		JS:       template.JS(checkScript),
+		pageHead: newHead(uimark.Title("Проверка"), "check", ""),
+		JS:       template.JS(usageJS + "\n" + checkScript), // #nosec G203 -- trusted embedded scripts
 	}
 	return executePage("check", page)
 }
 
 // RenderHelpPassword returns the Gmail app-password instructions.
 func RenderHelpPassword() string {
-	return executePage("help-password", newHead(uimark.Title("Пароль приложения"), settingsNav(), settingsCSS))
+	return executePage("help-password", newHead(uimark.Title("Пароль приложения"), "help", ""))
 }
 
 // newHead builds the shared page header.
-func newHead(title string, nav []navLink, extraCSS string) pageHead {
+func newHead(title, page, extraCSS string) pageHead {
 	return pageHead{
 		Title:    title,
 		Favicon:  faviconDataURI,
 		CSS:      template.CSS(digestCSS), // #nosec G203 -- trusted embedded stylesheet
 		ExtraCSS: template.CSS(extraCSS),  // #nosec G203 -- trusted embedded stylesheet
-		Nav:      nav,
+		Page:     page,
+		Nav:      navFor(page),
+		Script:   template.JS(shellJS), // #nosec G203 -- trusted embedded script
+	}
+}
+
+// navFor returns the three top-level links with the current one marked.
+func navFor(page string) []navLink {
+	return []navLink{
+		{Href: "/", Label: "Дайджест", Icon: "digest", Current: page == "digest"},
+		{Href: "/check", Label: "Проверка", Icon: "check-circle", Current: page == "check"},
+		{Href: "/settings", Label: "Настройки", Icon: "settings", Current: page == "settings"},
 	}
 }
 
@@ -407,8 +491,9 @@ func newCardViewAt(item domain.Item, p Presenter) cardView {
 	action := strings.TrimSpace(item.Action)
 	link := strings.TrimSpace(item.Link)
 	if link == "" {
-		link = "#"
+		link = gmailLink(item.MessageID, subject)
 	}
+	summary := strings.TrimSpace(item.Summary)
 	return cardView{
 		UID:         item.UID,
 		Level:       level,
@@ -416,13 +501,16 @@ func newCardViewAt(item domain.Item, p Presenter) cardView {
 		Subject:     subject,
 		SenderName:  from.Name,
 		SenderEmail: from.Email,
+		Domain:      domainOf(from.Email),
 		Category:    string(item.Category),
-		Summary:     strings.TrimSpace(item.Summary),
+		Summary:     summary,
 		Action:      action,
 		HasAction:   action != "",
+		TimeLabel:   timeLabelAt(item.Date, p),
 		DateHuman:   shortDateAt(item.Date, p.Now),
 		DateFull:    fullDateTimeAt(item.Date, p.Location),
 		DateTimeISO: isoDateAt(item.Date, p.Location),
+		SortTime:    sortTimeAt(item.Date, p.Location),
 		Link:        link,
 		HasUID:      strings.TrimSpace(item.UID) != "",
 	}
@@ -450,6 +538,7 @@ func newHistoryViewAt(entry domain.HistoryEntry, p Presenter) historyView {
 		Subject:      subject,
 		Category:     category,
 		HasCategory:  category != "",
+		TimeLabel:    timeLabelAt(entry.Date, p),
 		DateHuman:    shortDateAt(entry.Date, p.Now),
 		DateTimeISO:  isoDateAt(entry.Date, p.Location),
 		Received:     received,
@@ -464,19 +553,124 @@ func newHistoryViewAt(entry domain.HistoryEntry, p Presenter) historyView {
 	}
 }
 
-// digestNav returns the top bar links of the digest page.
-func digestNav() []navLink {
-	return []navLink{{Href: "/settings", Label: "Настройки"}, {Href: "/check", Label: "Проверка"}}
+// newHistoryGroupsAt splits history rows into one group per day.
+//
+// The order of the journal is preserved, so the ledger reads newest first when
+// the journal does. The label of a group is never empty.
+func newHistoryGroupsAt(history []domain.HistoryEntry, p Presenter) ([]historyGroup, int, string) {
+	groups := make([]historyGroup, 0, 4)
+	index := make(map[string]int, 4)
+	for _, entry := range history {
+		label := historyDayLabel(entry.Date, p)
+		position, ok := index[label]
+		if !ok {
+			position = len(groups)
+			index[label] = position
+			groups = append(groups, historyGroup{Label: label})
+		}
+		groups[position].Rows = append(groups[position].Rows, newHistoryViewAt(entry, p))
+	}
+	parts := make([]string, 0, 2)
+	for i, group := range groups {
+		if i == 2 {
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%s — %d %s",
+			group.Label,
+			len(group.Rows),
+			pluralRU(len(group.Rows), "письмо", "письма", "писем")))
+	}
+	return groups, len(history), strings.Join(parts, ", ")
 }
 
-// settingsNav returns the top bar links of the settings page.
-func settingsNav() []navLink {
-	return []navLink{{Href: "/", Label: "Дайджест"}, {Href: "/check", Label: "Проверка"}}
+// historyDayLabel names the day of one history row.
+func historyDayLabel(value string, p Presenter) string {
+	moment, ok := parseTimeAt(value, p.Location)
+	if !ok {
+		return "Ранее"
+	}
+	moment = moment.In(p.Location)
+	today := time.Date(p.Now.Year(), p.Now.Month(), p.Now.Day(), 0, 0, 0, 0, p.Location)
+	day := time.Date(moment.Year(), moment.Month(), moment.Day(), 0, 0, 0, 0, p.Location)
+	switch {
+	case day.Equal(today):
+		return "Сегодня"
+	case day.Equal(today.AddDate(0, 0, -1)):
+		return "Вчера"
+	default:
+		return fmt.Sprintf("%d %s", moment.Day(), monthsFull[moment.Month()-1])
+	}
 }
 
-// checkNav returns the top bar links of the self-check page.
-func checkNav() []navLink {
-	return []navLink{{Href: "/", Label: "Дайджест"}, {Href: "/settings", Label: "Настройки"}}
+// longDateLabel formats the digest heading: "Среда, 2 декабря".
+func longDateLabel(now time.Time) string {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return fmt.Sprintf("%s, %d %s", weekdaysFull[int(now.Weekday())], now.Day(), monthsFull[now.Month()-1])
+}
+
+// readingMinutes is a rough reading estimate: one minute per two letters.
+func readingMinutes(count int) int {
+	if count <= 0 {
+		return 0
+	}
+	return (count + 1) / 2
+}
+
+// timeLabelAt is the clock time for today and a short date otherwise.
+func timeLabelAt(value string, p Presenter) string {
+	text := strings.TrimSpace(value)
+	if text == "" {
+		return ""
+	}
+	moment, ok := parseTimeAt(text, p.Location)
+	if !ok {
+		return truncateRunes(text, 5)
+	}
+	moment = moment.In(p.Location)
+	today := time.Date(p.Now.Year(), p.Now.Month(), p.Now.Day(), 0, 0, 0, 0, p.Location)
+	day := time.Date(moment.Year(), moment.Month(), moment.Day(), 0, 0, 0, 0, p.Location)
+	switch {
+	case day.Equal(today):
+		return moment.Format("15:04")
+	case moment.Year() == p.Now.Year():
+		return fmt.Sprintf("%d %s", moment.Day(), monthsShort[moment.Month()-1])
+	default:
+		return moment.Format("02.01.2006")
+	}
+}
+
+// sortTimeAt returns the RFC 3339 instant the client sorts on.
+func sortTimeAt(value string, loc *time.Location) string {
+	moment, ok := parseTimeAt(value, loc)
+	if !ok {
+		return ""
+	}
+	return moment.UTC().Format(time.RFC3339)
+}
+
+// domainOf returns the part after the last @ of an address.
+func domainOf(email string) string {
+	text := strings.TrimSpace(email)
+	at := strings.LastIndexByte(text, '@')
+	if at < 0 || at == len(text)-1 {
+		return ""
+	}
+	return text[at+1:]
+}
+
+// initialsOf returns the two-letter account mark.
+func initialsOf(email string) string {
+	text := strings.TrimSpace(email)
+	if at := strings.IndexByte(text, '@'); at >= 0 {
+		text = text[:at]
+	}
+	runes := []rune(strings.ToLower(text))
+	if len(runes) > 2 {
+		runes = runes[:2]
+	}
+	return string(runes)
 }
 
 // executePage renders one named template into a string.

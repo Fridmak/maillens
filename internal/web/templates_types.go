@@ -2,8 +2,32 @@ package web
 
 import "html/template"
 
-// navLink is one link in the top bar.
+// navLink is one link in the sidebar, the tab bar and the mobile chrome.
 type navLink struct {
+	Href  string
+	Label string
+	// Icon is the name passed to the icon helper.
+	Icon string
+	// Current marks the page the user is on.
+	Current bool
+	// Count is the number of digest entries; HasCount hides a zero badge.
+	Count    int
+	HasCount bool
+}
+
+// accountLink is one mailbox in the sidebar.
+type accountLink struct {
+	ID          string
+	Email       string
+	Active      bool
+	PrivateMode bool
+	// Initials is the two-letter mark shown before the address.
+	Initials string
+}
+
+// sectionLink is one anchor in the settings sidebar.
+type sectionLink struct {
+	ID    string
 	Href  string
 	Label string
 }
@@ -15,9 +39,17 @@ type pageHead struct {
 	CSS      template.CSS
 	ExtraCSS template.CSS
 	Nav      []navLink
+	// Page names the current page: "digest", "settings" or "check".
+	Page string
+	// Script is the shared shell script inlined before the page script.
+	Script    template.JS
+	AccountID string
+	Accounts  []accountLink
+	Sections  []sectionLink
+	Version   string
 }
 
-// cardView is one digest card prepared for the template.
+// cardView is one digest entry prepared for the template.
 type cardView struct {
 	UID         string
 	Level       string
@@ -25,24 +57,30 @@ type cardView struct {
 	Subject     string
 	SenderName  string
 	SenderEmail string
+	Domain      string
 	Category    string
 	Summary     string
 	Action      string
 	HasAction   bool
+	// TimeLabel is the clock time for today and a short date otherwise.
+	TimeLabel   string
 	DateHuman   string
 	DateFull    string
 	DateTimeISO string
-	Link        string
-	HasUID      bool
+	// SortTime is the RFC 3339 instant used by the client-side sort.
+	SortTime string
+	Link     string
+	HasUID   bool
 }
 
-// historyView is one processed message prepared for the history template.
+// historyView is one processed message prepared for the ledger.
 type historyView struct {
 	Level        string
 	Badge        string
 	Subject      string
 	Category     string
 	HasCategory  bool
+	TimeLabel    string
 	DateHuman    string
 	DateTimeISO  string
 	Received     string
@@ -56,45 +94,53 @@ type historyView struct {
 	Link         string
 }
 
+// historyGroup is one day of the history ledger.
+type historyGroup struct {
+	Label string
+	Rows  []historyView
+}
+
 // digestPage is the data of the digest page.
 type digestPage struct {
 	pageHead
-	AccountID    string
-	Generated    string
-	HasGenerated bool
-	Mode         string
-	CountText    string
-	Cutoff       string
-	Note         string
-	HasNote      bool
-	ShowProgress bool
-	Scanned      int
-	Target       int
-	Pending      int
-	PendingText  string
-	Percent      int
-	CountAll     int
-	CountHigh    int
-	CountMed     int
-	CountLow     int
-	HasItems     bool
-	Items        []cardView
-	RunFirst     bool
-	RunHint      string
-	RunTitle     string
-	History      []historyView
-	HasHistory   bool
-	JS           template.JS
+	DateLabel      string
+	Generated      string
+	HasGenerated   bool
+	Mode           string
+	CountText      string
+	CountAll       int
+	CountHigh      int
+	CountMed       int
+	CountLow       int
+	ReadingMin     int
+	Cutoff         string
+	Note           string
+	HasNote        bool
+	ShowProgress   bool
+	Scanned        int
+	Target         int
+	Pending        int
+	PendingText    string
+	Percent        int
+	HasItems       bool
+	Items          []cardView
+	VerdictLine    string
+	VerdictNote    string
+	VerdictState   string
+	VerdictLink    string
+	VerdictHref    string
+	HasVerdictLink bool
+	RunFirst       bool
+	RunHint        string
+	RunTitle       string
+	History        []historyGroup
+	HistoryCount   int
+	HistoryLabel   string
+	HasHistory     bool
+	JS             template.JS
 }
 
-// settingsAccountOption is one mailbox in the settings selector.
-type settingsAccountOption struct {
-	ID     string
-	Email  string
-	Active bool
-}
-
-// settingsProviderOption is one provider in the settings selector.
+// settingsProviderOption is one provider in the settings page.
 type settingsProviderOption struct {
 	ID                 string
 	Name               string
@@ -130,9 +176,7 @@ type settingsPresetOption struct {
 // settingsPage is the data of the settings page.
 type settingsPage struct {
 	pageHead
-	AccountID          string
 	Keyless            bool
-	Accounts           []settingsAccountOption
 	Email              string
 	IMAPHost           string
 	BaseURL            string
@@ -168,7 +212,6 @@ type settingsPage struct {
 	RunHint            string
 	RunTitle           string
 	Pending            int
-	Version            string
 	JS                 template.JS
 }
 

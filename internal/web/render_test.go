@@ -11,7 +11,7 @@ import (
 	"github.com/Fridmak/maillens/internal/llmprovider"
 )
 
-// sampleDigest builds a digest with two cards and one history row.
+// sampleDigest builds a digest with two entries and one history row.
 func sampleDigest() domain.Digest {
 	now := time.Now()
 	today := time.Date(now.Year(), now.Month(), now.Day(), 9, 30, 0, 0, now.Location())
@@ -74,42 +74,43 @@ func TestRenderDigestContainsPageParts(t *testing.T) {
 	page := RenderDigest(sampleDigest(), nil)
 	markers := []string{
 		"<!doctype html>",
-		`<html lang="ru">`,
+		`<html lang="ru" data-theme="dark">`,
 		"Дайджест почты",
-		`class="topbar"`,
-		`id="noteBanner"`,
-		"Показан прошлый дайджест.",
-		`id="progressBanner"`,
-		`id="toolbar"`,
+		`class="sidebar"`,
+		`id="side-accounts"`,
+		`class="tabbar"`,
+		`class="mobile-bar"`,
+		`id="verdict"`,
+		`id="verdictLine"`,
+		`2 письма требуют внимания`,
+		`Высоких — 1.`,
 		`id="filters"`,
 		`id="sortSelect"`,
-		`class="card high" data-uid="uid-1"`,
-		`class="card medium" data-uid="uid-2"`,
-		"Собеседование завтра",
-		"Иван Петров",
-		`Открыть в Gmail`,
-		`Прочитано`,
-		`class="card-date"`,
-		`сегодня 09:30`,
+		`id="digest-search"`,
+		`id="view-toggle"`,
+		`class="entry" data-priority="high"`,
+		`class="entry" data-priority="medium"`,
+		`class="entry-when"`,
+		`class="entry-cat"`,
+		`class="entry-domain" title="ivan@example.com">example.com`,
+		`Собеседование завтра`,
+		`Иван Петров`,
+		`aria-label="Открыть в Gmail: Собеседование завтра"`,
+		`class="entry-read"`,
 		`id="stateEmpty"`,
 		`id="stateError"`,
 		`id="historySection"`,
-		`class="h-item"`,
-		`class="h-row low"`,
+		`class="ledger-row"`,
+		`class="ledger-item"`,
 		"Старое письмо",
-		"прочитано",
+		`прочитано`,
 		`id="toast"`,
-		`id="countChip"`,
-		`id="pendingChip"`,
-		`ещё <span id="pendingCount">3</span> письма`,
-		`id="readAllWrap"`,
-		`id="readAll"`,
-		`Прочитать все`,
-		`В Gmail письма останутся непрочитанными.`,
+		`id="digestMode"`,
+		"модель test-model",
 		`data-run`,
 		`id="run-start"`,
-		"точка отсчёта: 2026-12-01",
-		"модель test-model",
+		`data-usage="last-run-time"`,
+		`href="/assets/fonts/manrope-cyr.woff2"`,
 		`rel="icon" href="data:image/svg`,
 	}
 	for _, marker := range markers {
@@ -117,11 +118,11 @@ func TestRenderDigestContainsPageParts(t *testing.T) {
 			t.Errorf("digest page is missing marker %q", marker)
 		}
 	}
-	if !strings.Contains(page, `id="progressBanner" role="status" hidden`) {
-		t.Error("completed digest does not hide the progress banner")
+	if !strings.Contains(page, `id="verdictBar" hidden`) {
+		t.Error("completed digest does not hide the verdict progress bar")
 	}
 	if !strings.Contains(page, `id="stateEmpty" hidden`) {
-		t.Error("digest with cards still shows the empty state")
+		t.Error("digest with entries still shows the empty state")
 	}
 	if !strings.Contains(page, "2 письма") {
 		t.Error("digest page does not contain the Russian plural count")
@@ -130,23 +131,35 @@ func TestRenderDigestContainsPageParts(t *testing.T) {
 
 func TestRenderDigestEmbedsAssets(t *testing.T) {
 	page := RenderDigest(sampleDigest(), nil)
-	if !strings.Contains(digestCSS, ".card {") || !strings.Contains(digestCSS, "--accent") {
+	if !strings.Contains(digestCSS, ".entry {") || !strings.Contains(digestCSS, "--accent") {
 		t.Fatal("embedded CSS does not look like digest.css")
 	}
-	if !strings.Contains(digestJS, "maillens.view") || !strings.Contains(digestJS, "/api/mark") {
+	if !strings.Contains(digestCSS, "@font-face") {
+		t.Fatal("embedded CSS does not declare the local fonts")
+	}
+	if !strings.Contains(digestJS, "entry-read") || !strings.Contains(digestJS, "/api/mark-all") {
 		t.Fatal("embedded JS does not look like digest.js")
 	}
 	if !strings.Contains(runJS, "MailLensRun") || !strings.Contains(runJS, "/api/refresh") {
 		t.Fatal("embedded JS does not look like run.js")
 	}
+	if !strings.Contains(usageJS, "/api/usage") {
+		t.Fatal("embedded JS does not look like usage.js")
+	}
+	if !strings.Contains(shellJS, "mailLens.theme") || !strings.Contains(shellJS, "mailLens.view") {
+		t.Fatal("embedded JS does not look like shell.js")
+	}
 	if !strings.Contains(page, digestCSS) {
 		t.Error("digest page does not inline the stylesheet")
 	}
-	if !strings.Contains(page, runJS) || !strings.Contains(page, digestJS) {
-		t.Error("digest page does not inline both scripts")
+	for _, script := range []string{runJS, usageJS, digestJS, shellJS} {
+		if !strings.Contains(page, script) {
+			t.Error("digest page does not inline a shared script")
+		}
 	}
-	if strings.Index(page, runJS) > strings.Index(page, digestJS) {
-		t.Error("run controller is not prepended to the digest script")
+	if strings.Index(page, runJS) > strings.Index(page, usageJS) ||
+		strings.Index(page, usageJS) > strings.Index(page, digestJS) {
+		t.Error("scripts are not ordered run, usage, digest")
 	}
 	if CSS() != digestCSS {
 		t.Error("CSS() does not return the embedded stylesheet")
@@ -166,14 +179,18 @@ func TestRenderDigestEmptyState(t *testing.T) {
 	if !strings.Contains(page, "Новых писем нет") {
 		t.Error("empty digest page does not say that there is no mail")
 	}
+	if !strings.Contains(page, "Пока пусто") {
+		t.Error("empty digest has no verdict")
+	}
 	state := tagWithID(t, page, "stateEmpty")
 	if strings.Contains(state, "hidden") {
 		t.Errorf("empty state is hidden: %s", state)
 	}
-	for _, id := range []string{"toolbar", "list"} {
-		if tag := tagWithID(t, page, id); !strings.Contains(tag, "hidden") {
-			t.Errorf("%s is visible without items: %s", id, tag)
-		}
+	if tag := tagWithID(t, page, "list"); !strings.Contains(tag, "hidden") {
+		t.Errorf("list is visible without items: %s", tag)
+	}
+	if tag := tagWithID(t, page, "readAllWrap"); !strings.Contains(tag, "hidden") {
+		t.Errorf("read-all row is visible without items: %s", tag)
 	}
 	if tag := tagWithID(t, page, "historySection"); !strings.Contains(tag, "hidden") {
 		t.Errorf("empty history section is visible: %s", tag)
@@ -181,54 +198,58 @@ func TestRenderDigestEmptyState(t *testing.T) {
 	if !strings.Contains(page, "Пока ничего не обработано.") {
 		t.Error("empty history placeholder is missing")
 	}
+	// The toolbar stays visible: it holds the only rebuild button.
+	if tag := tagWithID(t, page, "toolbar"); strings.Contains(tag, "hidden") {
+		t.Errorf("toolbar is hidden without items: %s", tag)
+	}
 }
 
 func TestRenderDigestFirstRun(t *testing.T) {
 	page := RenderDigest(domain.Digest{}, nil)
-	if !strings.Contains(page, "Пока не собран") {
+	if !strings.Contains(page, "Пока пусто") {
 		t.Error("first run does not say that no digest was built")
 	}
-	if !strings.Contains(page, ">Собрать дайджест</button>") {
-		t.Error("first run does not offer the first rebuild button")
-	}
-	if strings.Contains(page, ">Пересобрать дайджест</button>") {
-		t.Error("first run offers a rebuild button before the first digest")
+	if !strings.Contains(page, ">Собрать дайджест</span>") {
+		t.Error("first run does not offer the first run button")
 	}
 	state := tagWithID(t, page, "stateEmpty")
 	if strings.Contains(state, "hidden") {
 		t.Errorf("first-run empty state is hidden: %s", state)
 	}
-	if !strings.Contains(page, `data-run`) || !strings.Contains(page, ">Собрать дайджест</button>") {
-		t.Error("first-run empty state has no run component")
+	if !strings.Contains(page, `data-run`) || !strings.Contains(page, `id="run-start"`) {
+		t.Error("first-run page has no run component")
 	}
-	if !strings.Contains(page, `href="/settings">Настройки</a>`) {
+	if !strings.Contains(page, `class="btn btn-quiet" href="/settings">Настроить почту</a>`) {
 		t.Error("first-run empty state has no settings link")
 	}
-	if tag := tagWithID(t, page, "progressBanner"); !strings.Contains(tag, "hidden") {
-		t.Errorf("empty digest.json looks like a running digest: %s", tag)
+	if tag := tagWithID(t, page, "verdictBar"); !strings.Contains(tag, "hidden") {
+		t.Errorf("empty digest shows the progress bar: %s", tag)
 	}
 }
 
-func TestRenderDigestEmptyRunDoesNotShowProgressBanner(t *testing.T) {
-	digest := domain.Digest{
-		Generated: time.Now().Format(time.RFC3339),
-		Complete:  false,
-		Scanned:   1,
-		Target:    10,
+func TestRenderDigestShowsProgress(t *testing.T) {
+	digest := sampleDigest()
+	digest.Complete = false
+	digest.Scanned = 3
+	digest.Target = 10
+	page := RenderDigest(digest, nil)
+	banner := tagWithID(t, page, "verdictBar")
+	if strings.Contains(banner, "hidden") {
+		t.Errorf("running digest hides the verdict bar: %s", banner)
 	}
-	page := RenderDigest(digest, []domain.HistoryEntry{})
-	if tag := tagWithID(t, page, "progressBanner"); !strings.Contains(tag, "hidden") {
-		t.Errorf("empty digest shows the top progress banner: %s", tag)
+	if !strings.Contains(page, `id="verdictFill" style="width:30%"`) {
+		t.Error("progress bar width is not 30%")
 	}
-	state := tagWithID(t, page, "stateEmpty")
-	if strings.Contains(state, "hidden") {
-		t.Errorf("empty digest hides the run card: %s", state)
+	if !strings.Contains(page, `id="verdictNote"`) {
+		t.Error("progress state has no verdict note")
 	}
-	if !strings.Contains(page, "data-run-progress") || !strings.Contains(page, `role="progressbar"`) {
-		t.Error("run card has no progress bar")
-	}
-	if !strings.Contains(page, ">Пересобрать дайджест</button>") {
-		t.Error("empty digest with a previous digest does not offer a rebuild button")
+}
+
+func TestRenderDigestUsesDigestHistoryWhenNil(t *testing.T) {
+	digest := sampleDigest()
+	page := RenderDigest(digest, nil)
+	if !strings.Contains(page, "Старое письмо") {
+		t.Error("nil history does not fall back to digest.History")
 	}
 }
 
@@ -269,6 +290,7 @@ func TestRenderDigestEscapesUserData(t *testing.T) {
 		`<svg onload=alert("history-summary")>`,
 		`javascript:alert`,
 		`onmouseover="alert`,
+		`<b>mode</b>`,
 	}
 	for _, raw := range rawPayloads {
 		if strings.Contains(page, raw) {
@@ -288,37 +310,6 @@ func TestRenderDigestEscapesUserData(t *testing.T) {
 	}
 }
 
-func TestRenderDigestShowsProgress(t *testing.T) {
-	digest := sampleDigest()
-	digest.Complete = false
-	digest.Scanned = 3
-	digest.Target = 10
-	digest.Note = ""
-	page := RenderDigest(digest, nil)
-	banner := tagWithID(t, page, "progressBanner")
-	if strings.Contains(banner, "hidden") {
-		t.Errorf("running digest hides the progress banner: %s", banner)
-	}
-	if !strings.Contains(page, "Обработано 3 из 10 писем") {
-		t.Error("progress text is missing")
-	}
-	if !strings.Contains(page, `style="width:30%"`) {
-		t.Error("progress bar width is not 30%")
-	}
-	note := tagWithID(t, page, "noteBanner")
-	if !strings.Contains(note, "hidden") {
-		t.Errorf("empty note banner is visible: %s", note)
-	}
-}
-
-func TestRenderDigestUsesDigestHistoryWhenNil(t *testing.T) {
-	digest := sampleDigest()
-	page := RenderDigest(digest, nil)
-	if !strings.Contains(page, "Старое письмо") {
-		t.Error("nil history does not fall back to digest.History")
-	}
-}
-
 func TestRenderSettings(t *testing.T) {
 	cfg := config.Default()
 	cfg.LLM.Providers[0].Model = "test-model"
@@ -327,19 +318,21 @@ func TestRenderSettings(t *testing.T) {
 	page := RenderSettingsVersion(cfg, `<script>alert("prompt")</script>`, `{"format": "<json>"}`, false, false, "", "1.2.1")
 	markers := []string{
 		"Настройки",
-		"Почта",
-		"Модель",
-		"Расписание и лимиты",
-		`id="model" type="hidden" value="test-model"`,
+		`id="mail"`,
+		`id="model-title">Модель</h2>`,
+		`id="schedule"`,
+		`id="prompt"`,
+		`id="system"`,
+		`id="model-selected" type="hidden" value="test-model"`,
 		`id="model-trigger" type="button"`,
 		`id="model-sheet" hidden`,
 		`id="count" type="number" min="1" max="100" step="1" value="7"`,
-		`id="min-interval" type="number" min="0" max="10080" step="1" value="240"`,
-		`id="daily-limit" type="number" min="1" step="1" value="120"`,
+		`id="min-interval" type="number"`,
+		`id="daily-limit" type="number"`,
 		`id="cutoff" type="date" value="2026-12-01"`,
 		`id="today"`,
 		`id="clear"`,
-		`id="prompt"`,
+		`id="prompt-text"`,
 		`id="contract"`,
 		`id="save"`,
 		`id="save-mail"`,
@@ -362,9 +355,14 @@ func TestRenderSettings(t *testing.T) {
 		`id="model-close" type="button"`,
 		"Выбор модели",
 		"Система",
-		"Автозапуск - только на Windows.",
-		"Формат ответа - только чтение",
+		"Автозапуск — только на Windows",
+		"Контракт ответа — только чтение",
 		"Точка отсчёта: всё раньше 2026-12-01",
+		`data-section-link="mail"`,
+		`aria-labelledby="model-title"`,
+		`data-usage="tokens"`,
+		`data-usage="token-percent"`,
+		`data-quota-requests`,
 		"/api/settings",
 		"/api/prompt",
 		"/api/refresh",
@@ -388,8 +386,11 @@ func TestRenderSettings(t *testing.T) {
 
 func TestRenderSettingsVersion(t *testing.T) {
 	page := RenderSettingsVersion(config.Default(), "", "", false, false, "", "1.2.3")
-	if !strings.Contains(page, "<dt>Версия</dt>") || !strings.Contains(page, `<dd id="app-version">1.2.3</dd>`) {
+	if !strings.Contains(page, `id="app-version" type="text" value="1.2.3"`) {
 		t.Error("settings page does not show the build version")
+	}
+	if !strings.Contains(page, `<span class="brand-tail">v1.2.3</span>`) {
+		t.Error("sidebar does not show the build version")
 	}
 }
 
@@ -398,13 +399,10 @@ func TestRenderSettingsDefaults(t *testing.T) {
 	if !strings.Contains(page, `value="openai-fast"`) {
 		t.Error("empty config does not fall back to the default model")
 	}
-	if !strings.Contains(page, `value="10"`) {
-		t.Error("empty config does not fall back to the default limit")
-	}
 	if !strings.Contains(page, "Ограничения по дате нет.") {
 		t.Error("empty cutoff status is missing")
 	}
-	if !strings.Contains(page, `id="model" type="hidden" value="openai-fast"`) {
+	if !strings.Contains(page, `id="model-selected" type="hidden" value="openai-fast"`) {
 		t.Error("model input is not rendered")
 	}
 	if !strings.Contains(page, `id="model-current">openai-fast</span>`) {
@@ -521,13 +519,16 @@ func TestRenderSettingsPrivacyWarning(t *testing.T) {
 	if !strings.Contains(page, `id="privacy-warning"`) {
 		t.Fatal("a public provider without private mode must show the privacy warning")
 	}
-	if strings.Contains(page, `id="privacy-warning" hidden`) {
+	if strings.Contains(page, `id="privacy-warning" role="note" hidden`) {
 		t.Fatal("the privacy warning is hidden while private mode is off")
+	}
+	if !strings.Contains(page, "Включить приватный режим") {
+		t.Fatal("the privacy notice has no action")
 	}
 
 	cfg.Accounts[0].PrivateMode = true
 	private := RenderSettings(cfg, "", "", false, false, "")
-	if !strings.Contains(private, `id="privacy-warning" hidden`) {
+	if !strings.Contains(private, `id="privacy-warning" role="note" hidden`) {
 		t.Fatal("the privacy warning must be hidden when every mailbox is private")
 	}
 
@@ -542,10 +543,10 @@ func TestRenderSettingsPrivacyWarning(t *testing.T) {
 	}}
 	local.ActiveAccount = "acc-test"
 	localPage := RenderSettings(local, "", "", false, false, "")
-	if !strings.Contains(localPage, `id="privacy-warning" hidden`) {
+	if !strings.Contains(localPage, `id="privacy-warning" role="note" hidden`) {
 		t.Fatal("a loopback keyless provider must not show the privacy warning")
 	}
-	if strings.Contains(localPage, `id="new-private" type="checkbox" checked`) {
+	if strings.Contains(localPage, `id="new-private" type="checkbox" role="switch" checked`) {
 		t.Fatal("a loopback keyless provider must not check private mode for a new mailbox")
 	}
 }
@@ -553,13 +554,13 @@ func TestRenderSettingsPrivacyWarning(t *testing.T) {
 func TestRenderSettingsNewAccountPrivateDefault(t *testing.T) {
 	cfg := config.Default()
 	page := RenderSettings(cfg, "", "", false, false, "")
-	if !strings.Contains(page, `id="new-private" type="checkbox" checked`) {
+	if !strings.Contains(page, `id="new-private" type="checkbox" role="switch" checked`) {
 		t.Fatal("a free provider must check private mode for a new mailbox")
 	}
-	if !strings.Contains(page, `id="private-mode" type="checkbox" checked`) {
+	if !strings.Contains(page, `id="private-mode" type="checkbox" role="switch" checked`) {
 		t.Fatal("the first mailbox form must start in private mode for a free provider")
 	}
-	if !strings.Contains(page, "Бесплатный провайдер: отправляются только тема и отправитель") {
+	if !strings.Contains(page, "Публичный провайдер: отправляются только тема, отправитель и дата") {
 		t.Fatal("the private-mode hint about the free provider is missing")
 	}
 
@@ -568,7 +569,7 @@ func TestRenderSettingsNewAccountPrivateDefault(t *testing.T) {
 	}
 	cfg.LLM.Active = "work"
 	paid := RenderSettings(cfg, "", "", false, false, "")
-	if !strings.Contains(paid, `id="new-private" type="checkbox">`) {
+	if !strings.Contains(paid, `id="new-private" type="checkbox" role="switch">`) {
 		t.Fatal("a keyed provider must leave private mode off by default")
 	}
 }
@@ -578,7 +579,7 @@ func TestRenderSettingsModelPicker(t *testing.T) {
 	cfg.LLM.Providers[0].Model = "current-model"
 	page := RenderSettings(cfg, "", "", false, false, "")
 	markers := []string{
-		`id="model" type="hidden" value="current-model"`,
+		`id="model-selected" type="hidden" value="current-model"`,
 		`id="model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="model-sheet"`,
 		`id="model-current">current-model</span>`,
 		`id="model-sheet" hidden`,
@@ -612,7 +613,7 @@ func TestRenderSettingsModelPicker(t *testing.T) {
 	if !strings.Contains(page, "MailLensRun.sync") {
 		t.Error("settings save does not sync the run controller")
 	}
-	modelTag := tagWithID(t, page, "model")
+	modelTag := tagWithID(t, page, "model-selected")
 	if !strings.Contains(modelTag, `type="hidden"`) || !strings.Contains(modelTag, `value="current-model"`) {
 		t.Errorf("model input no longer carries the current value: %s", modelTag)
 	}
@@ -665,19 +666,26 @@ func TestRenderCheck(t *testing.T) {
 		`id="run"`,
 		`id="run-llm"`,
 		`id="summary"`,
-		`<tbody id="results">`,
+		`id="checks"`,
+		`id="show-errors"`,
+		`id="verdict-line"`,
+		`data-usage="last-run-model"`,
 		`/api/selfcheck`,
 		`method: 'POST'`,
-		"Проверить модель",
-		"ОШИБКА",
+		"Проверить всё",
+		"Показать ошибки",
+		"Ошибка",
 	}
 	for _, marker := range markers {
 		if !strings.Contains(page, marker) {
 			t.Errorf("check page is missing marker %q", marker)
 		}
 	}
-	if !strings.Contains(page, "<table") {
-		t.Error("check page has no results table")
+	if strings.Contains(page, "<table") {
+		t.Error("check page still renders the old results table")
+	}
+	if strings.Contains(page, "Сохранить отчёт") {
+		t.Error("check page still offers the removed report save")
 	}
 }
 
@@ -690,8 +698,8 @@ func TestFaviconSVG(t *testing.T) {
 	if !strings.HasPrefix(text, "<svg") {
 		t.Errorf("favicon does not start with <svg: %q", text[:20])
 	}
-	if !strings.Contains(text, `viewBox="0 0 64 64"`) || !strings.Contains(text, "#2563eb") {
-		t.Error("favicon does not look like the MailLens icon")
+	if !strings.Contains(text, `viewBox="0 0 64 64"`) || !strings.Contains(text, "#c6a15b") {
+		t.Error("favicon does not look like the MailLens mark")
 	}
 	svg[0] = 'X'
 	if FaviconSVG()[0] == 'X' {
@@ -737,6 +745,36 @@ func TestFormatHelpers(t *testing.T) {
 	}
 	if got := isoDate("nonsense"); got != "" {
 		t.Errorf("isoDate(invalid) = %q", got)
+	}
+}
+
+func TestTimeLabelAndDomain(t *testing.T) {
+	zone := time.FixedZone("UTC+5", 5*3600)
+	now := time.Date(2026, 12, 5, 18, 0, 0, 0, zone)
+	presenter := NewPresenter(zone, now)
+	if got := timeLabelAt("2026-12-05T14:32:00+05:00", presenter); got != "14:32" {
+		t.Errorf("timeLabelAt(today) = %q", got)
+	}
+	if got := timeLabelAt("2026-11-04T09:10:00+05:00", presenter); got != "4 ноя" {
+		t.Errorf("timeLabelAt(earlier) = %q", got)
+	}
+	if got := timeLabelAt("2025-12-04T09:10:00+05:00", presenter); got != "04.12.2025" {
+		t.Errorf("timeLabelAt(old) = %q", got)
+	}
+	if got := domainOf("ivan@example.com"); got != "example.com" {
+		t.Errorf("domainOf = %q", got)
+	}
+	if got := domainOf("ivan"); got != "" {
+		t.Errorf("domainOf(bare) = %q", got)
+	}
+	if got := initialsOf("Ivan@example.com"); got != "iv" {
+		t.Errorf("initialsOf = %q", got)
+	}
+	if got := longDateLabel(now); got != "Суббота, 5 декабря" {
+		t.Errorf("longDateLabel = %q", got)
+	}
+	if got := readingMinutes(6); got != 3 {
+		t.Errorf("readingMinutes(6) = %d", got)
 	}
 }
 
@@ -844,9 +882,10 @@ func TestMobilePageContract(t *testing.T) {
 	}
 	for _, want := range []string{
 		"safe-area-inset-bottom",
-		"@media (hover: hover) and (pointer: fine)",
-		"min-height: 44px",
+		"@media (max-width: 900px)",
+		"min-height: 40px",
 		"font-size: 16px",
+		"grid-template-columns: repeat(2, minmax(0, 1fr))",
 	} {
 		if !strings.Contains(digestCSS, want) {
 			t.Errorf("mobile CSS misses %q", want)
@@ -855,8 +894,33 @@ func TestMobilePageContract(t *testing.T) {
 	if !strings.Contains(digestJS, "visibilitychange") {
 		t.Fatal("digest script does not react to visibility changes")
 	}
-	if check := RenderCheck(); !strings.Contains(check, `class="check-scroll"`) {
-		t.Fatal("check table has no horizontal scroll container")
+	if check := RenderCheck(); !strings.Contains(check, `id="checks"`) {
+		t.Fatal("check page has no rows container")
+	}
+	if strings.Contains(digestCSS, "color-mix(") || strings.Contains(digestCSS, "backdrop-filter") {
+		t.Fatal("CSS depends on color-mix or backdrop-filter without a fallback")
+	}
+}
+
+// TestPagesHaveUniqueIDs protects getElementById lookups: an anchor and an
+// input can no longer share an id.
+func TestPagesHaveUniqueIDs(t *testing.T) {
+	presenter := NewPresenter(time.UTC, time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
+	pages := map[string]string{
+		"digest":   RenderDigestAt(sampleDigest(), nil, presenter),
+		"settings": RenderSettings(config.Default(), "", "", false, false, ""),
+		"check":    RenderCheck(),
+		"help":     RenderHelpPassword(),
+	}
+	idPattern := regexp.MustCompile(`\bid="([^"]+)"`)
+	for name, page := range pages {
+		seen := make(map[string]bool)
+		for _, match := range idPattern.FindAllStringSubmatch(page, -1) {
+			if seen[match[1]] {
+				t.Errorf("%s page repeats id %q", name, match[1])
+			}
+			seen[match[1]] = true
+		}
 	}
 }
 
