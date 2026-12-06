@@ -21,6 +21,7 @@ import (
 	"github.com/Fridmak/maillens/internal/digest"
 	"github.com/Fridmak/maillens/internal/domain"
 	"github.com/Fridmak/maillens/internal/llm"
+	"github.com/Fridmak/maillens/internal/update"
 	"github.com/Fridmak/maillens/internal/web"
 )
 
@@ -45,6 +46,7 @@ type Check struct {
 // transport layer stays free of IMAP, LLM and file layout details.
 type Deps struct {
 	Version          string
+	UpdateCheck      func(ctx context.Context) (update.Result, error)
 	LoadConfig       func() (config.Config, error)
 	SaveConfig       func(config.Config) error
 	SaveSetup        func(config.Config, string, string) error
@@ -171,6 +173,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /settings", s.handleSettings)
 	mux.HandleFunc("POST /settings", s.handleSettingsSwitch)
 	mux.HandleFunc("GET /check", s.handleCheck)
+	mux.HandleFunc("GET /help/mail-password", s.handleHelpPassword)
 	mux.HandleFunc("GET /api/digest", s.handleDigest)
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	mux.HandleFunc("POST /api/settings", s.handleSaveSettings)
@@ -179,6 +182,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/account/remove", s.handleAccountRemove)
 	mux.HandleFunc("GET /api/accounts", s.handleAccounts)
 	mux.HandleFunc("GET /api/models", s.handleModels)
+	mux.HandleFunc("GET /api/update", s.handleUpdate)
 	mux.HandleFunc("GET /api/prompt", s.handleGetPrompt)
 	mux.HandleFunc("POST /api/prompt", s.handleSavePrompt)
 	mux.HandleFunc("POST /api/mark", s.handleMark)
@@ -349,6 +353,10 @@ func (s *Server) handleSettingsSwitch(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 	writeHTML(w, renderCheck())
+}
+
+func (s *Server) handleHelpPassword(w http.ResponseWriter, r *http.Request) {
+	writeHTML(w, web.RenderHelpPassword())
 }
 
 // digestResponse is the JSON view of the digest.
@@ -758,6 +766,20 @@ func applySettings(cfg *config.Config, payload settingsPayload) {
 		}
 	}
 	*cfg = normalized
+}
+
+// handleUpdate reports the latest published release.
+func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
+	if s.deps.UpdateCheck == nil {
+		writeJSON(w, map[string]string{"status": "update check is not configured"}, http.StatusNotImplemented)
+		return
+	}
+	result, err := s.deps.UpdateCheck(r.Context())
+	if err != nil {
+		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, result, http.StatusOK)
 }
 
 func (s *Server) handleGetPrompt(w http.ResponseWriter, r *http.Request) {

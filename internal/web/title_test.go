@@ -22,6 +22,10 @@ func TestSettingsPageRendersAccountOptions(t *testing.T) {
 		`<option value="acc-two" selected>two@example.com</option>`,
 		`value="two@example.com"`,
 		`data-account="acc-two"`,
+		`id="mail-form"`,
+		`id="model-form"`,
+		`id="limits-form"`,
+		`href="/help/mail-password"`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Fatalf("settings page misses %q", want)
@@ -45,6 +49,22 @@ func TestDailyTokenInputAcceptsTheDefault(t *testing.T) {
 	tag := page[start : start+end]
 	if !strings.Contains(tag, `step="1"`) {
 		t.Fatalf("token limit input rejects the default: %s", tag)
+	}
+}
+
+func TestHelpPasswordPage(t *testing.T) {
+	page := RenderHelpPassword()
+	for _, want := range []string{
+		"Пароль приложения",
+		"myaccount.google.com/security",
+		"myaccount.google.com/apppasswords",
+		"двухэтапную аутентификацию",
+		"16 символов",
+		`href="/settings"`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("help page misses %q", want)
+		}
 	}
 }
 

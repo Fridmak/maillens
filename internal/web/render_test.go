@@ -323,10 +323,12 @@ func TestRenderSettings(t *testing.T) {
 	cfg.LLM.Model = "test-model"
 	cfg.MaxEmails = 7
 	cfg.CutoffDate = "2026-12-01"
-	page := RenderSettings(cfg, `<script>alert("prompt")</script>`, `{"format": "<json>"}`, false, false, "")
+	page := RenderSettingsVersion(cfg, `<script>alert("prompt")</script>`, `{"format": "<json>"}`, false, false, "", "1.2.1")
 	markers := []string{
 		"Настройки",
-		"Подключение",
+		"Почта",
+		"Модель",
+		"Расписание и лимиты",
 		`id="model" type="hidden" value="test-model"`,
 		`id="model-trigger" type="button"`,
 		`id="model-sheet" hidden`,
@@ -339,11 +341,20 @@ func TestRenderSettings(t *testing.T) {
 		`id="prompt"`,
 		`id="contract"`,
 		`id="save"`,
-		`id="save-connection"`,
+		`id="save-mail"`,
+		`id="save-model"`,
+		`id="save-limits"`,
+		`id="mail-status"`,
+		`id="model-status"`,
+		`id="limits-status"`,
+		`id="check-update"`,
+		`id="release-link"`,
+		`id="update-status"`,
+		`id="app-version"`,
+		`href="/help/mail-password"`,
 		`data-run`,
 		`id="run-start"`,
 		`id="status"`,
-		`id="connection-status"`,
 		`id="model-list" role="listbox"`,
 		`id="model-search" type="search" placeholder="Найти или вписать модель"`,
 		`id="model-refresh" type="button">Обновить список</button>`,
@@ -376,7 +387,7 @@ func TestRenderSettings(t *testing.T) {
 
 func TestRenderSettingsVersion(t *testing.T) {
 	page := RenderSettingsVersion(config.Default(), "", "", false, false, "", "1.2.3")
-	if !strings.Contains(page, "<dt>Версия</dt>") || !strings.Contains(page, "<dd>1.2.3</dd>") {
+	if !strings.Contains(page, "<dt>Версия</dt>") || !strings.Contains(page, `<dd id="app-version">1.2.3</dd>`) {
 		t.Error("settings page does not show the build version")
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/Fridmak/maillens/internal/digest"
 	"github.com/Fridmak/maillens/internal/domain"
 	"github.com/Fridmak/maillens/internal/llm"
+	"github.com/Fridmak/maillens/internal/update"
 )
 
 type depsFixture struct {
@@ -51,6 +52,8 @@ type depsFixture struct {
 	accountErr       error
 	accountCalls     int
 	selectedAccount  string
+	updateResult     update.Result
+	updateErr        error
 }
 
 func newServer(t *testing.T) (*Server, *depsFixture) {
@@ -69,6 +72,9 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 	}
 	deps := Deps{
 		Version: "test",
+		UpdateCheck: func(context.Context) (update.Result, error) {
+			return fixture.updateResult, fixture.updateErr
+		},
 		LoadConfig: func() (config.Config, error) {
 			if fixture.loadConfigErr != nil {
 				return config.Config{}, fixture.loadConfigErr
@@ -211,6 +217,33 @@ func TestOpenAccountActivatesNotificationMailbox(t *testing.T) {
 	stale := do(t, server, http.MethodGet, "/open/missing", "", nil)
 	if stale.Code != http.StatusSeeOther || stale.Header().Get("Location") != "/" {
 		t.Fatalf("stale account: status=%d location=%q", stale.Code, stale.Header().Get("Location"))
+	}
+}
+
+func TestUpdateEndpoint(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.updateResult = update.Result{
+		Current: "v1.2.1",
+		Latest:  "v1.2.2",
+		URL:     "https://github.com/Fridmak/maillens/releases/tag/v1.2.2",
+		Update:  true,
+	}
+	response := do(t, server, http.MethodGet, "/api/update", "", nil)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"latest":"v1.2.2"`) {
+		t.Fatalf("update: status=%d body=%s", response.Code, response.Body.String())
+	}
+	fixture.updateErr = errors.New("github unavailable")
+	failed := do(t, server, http.MethodGet, "/api/update", "", nil)
+	if failed.Code != http.StatusBadGateway {
+		t.Fatalf("failed update: status=%d", failed.Code)
+	}
+}
+
+func TestHelpPasswordPageServed(t *testing.T) {
+	server, _ := newServer(t)
+	response := do(t, server, http.MethodGet, "/help/mail-password", "", nil)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "apppasswords") {
+		t.Fatalf("help page: status=%d", response.Code)
 	}
 }
 

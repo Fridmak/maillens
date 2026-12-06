@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -33,6 +34,7 @@ import (
 	"github.com/Fridmak/maillens/internal/secrets"
 	"github.com/Fridmak/maillens/internal/state"
 	"github.com/Fridmak/maillens/internal/timewindow"
+	"github.com/Fridmak/maillens/internal/update"
 	"github.com/Fridmak/maillens/internal/web"
 )
 
@@ -867,6 +869,12 @@ func (a *App) digestURLFor(accountID string) string {
 	return strings.TrimRight(base, "/") + "/open/" + url.PathEscape(accountID)
 }
 
+// UpdateCheck asks GitHub for the latest published release.
+func (a *App) UpdateCheck(ctx context.Context) (update.Result, error) {
+	client := &http.Client{Timeout: 10 * time.Second}
+	return update.Check(ctx, client, a.version)
+}
+
 // SetPort points notification links at the port the server actually uses.
 func (a *App) SetPort(port int) {
 	a.cfgMu.Lock()
@@ -1632,6 +1640,7 @@ func (a *App) NewServer() *httpapi.Server {
 		SecretStatusFor:   a.SecretStatusFor,
 		AddAccount:        a.AddAccount,
 		UpdateAccount:     a.UpdateAccount,
+		UpdateCheck:       a.UpdateCheck,
 		RemoveAccount:     a.RemoveAccount,
 		SetActiveAccount:  a.SetActiveAccount,
 		MaskedAPIKey:      a.MaskedAPIKey,

@@ -215,7 +215,7 @@ func RenderSettingsVersion(cfg config.Config, instructions, contract string, pas
 		Instructions:       instructions,
 		Contract:           contract,
 		Status:             "",
-		ConnectionStatus:   status,
+		LimitsStatus:       status,
 		RunFirst:           false,
 		RunHint:            "Собери свежий дайджест. Ход сбора виден на этой странице.",
 		RunTitle:           "Дайджест",
@@ -235,6 +235,11 @@ func RenderCheck() string {
 		JS:       template.JS(checkScript),
 	}
 	return executePage("check", page)
+}
+
+// RenderHelpPassword returns the Gmail app-password instructions.
+func RenderHelpPassword() string {
+	return executePage("help-password", newHead(uimark.Title("Пароль приложения"), settingsNav(), settingsCSS))
 }
 
 // newHead builds the shared page header.

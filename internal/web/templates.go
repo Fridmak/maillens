@@ -117,7 +117,7 @@ type settingsPage struct {
 	Instructions       string
 	Contract           string
 	Status             string
-	ConnectionStatus   string
+	LimitsStatus       string
 	RunFirst           bool
 	RunHint            string
 	RunTitle           string
@@ -180,6 +180,12 @@ const settingsCSS = `
   }
   .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
   .status { margin: 14px 0 0; color: var(--text-2); font-size: 13px; min-height: 18px; }
+  .hint a, .help-steps a { color: var(--accent); text-decoration: none; }
+  .hint a:hover, .help-steps a:hover { text-decoration: underline; }
+  .help-steps { margin: 12px 0 0; padding-left: 22px; color: var(--text-2); font-size: 13.5px; line-height: 1.6; }
+  .help-steps li { margin: 0 0 10px; }
+  .update-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .update-status { color: var(--muted); font-size: 12.5px; }
   .masked-key {
     padding: 1px 6px; border-radius: 6px;
     background: var(--surface-2); border: 1px solid var(--border);
@@ -235,15 +241,20 @@ const checkCSS = `
 
 // settingsScript is the page script for the settings page.
 //
-// The connection form posts every editable field to /api/settings: the server
-// validates them and stores non-empty secrets in separate files. The prompt
-// form posts only the textarea to /api/prompt. The model picker is one dialog
-// shared by desktop and Android: it lists /api/models, filters in place and
-// keeps manual input. A provider failure keeps the last loaded list and shows
-// the server detail. The script is static and contains no user data.
+// The mail, model and limits forms post only their own fields to
+// /api/settings: the server validates them and stores non-empty secrets in
+// separate files. The prompt form posts only the textarea to /api/prompt. The
+// model picker is one dialog shared by desktop and Android: it lists
+// /api/models, filters in place and keeps manual input. A provider failure
+// keeps the last loaded list and shows the server detail. The script is static
+// and contains no user data.
 const settingsScript = `
-  const connectionForm = document.getElementById('connection-form');
-  const connectionStatus = document.getElementById('connection-status');
+  const mailForm = document.getElementById('mail-form');
+  const modelForm = document.getElementById('model-form');
+  const limitsForm = document.getElementById('limits-form');
+  const mailStatus = document.getElementById('mail-status');
+  const modelStatus = document.getElementById('model-status');
+  const limitsStatus = document.getElementById('limits-status');
   const accountSelect = document.getElementById('account-select');
   const accountAddOpen = document.getElementById('account-add-open');
   const accountAddForm = document.getElementById('account-add-form');
@@ -273,6 +284,10 @@ const settingsScript = `
   const promptBox = document.getElementById('prompt');
   const cutoffBox = document.getElementById('cutoff');
   const status = document.getElementById('status');
+  const checkUpdateButton = document.getElementById('check-update');
+  const updateStatus = document.getElementById('update-status');
+  const releaseLink = document.getElementById('release-link');
+  const versionNode = document.getElementById('app-version');
   const modelHintFailed = 'Список моделей недоступен, можно вписать вручную.';
 
   let models = [];
@@ -367,39 +382,49 @@ const settingsScript = `
     }
   }
 
-  function connectionBody() {
+  function mailBody() {
     return {
       email: field('email').value.trim(),
       imap_host: field('imap-host').value.trim(),
+      password: passwordInput.value,
+      private_mode: field('private-mode').checked
+    };
+  }
+
+  function modelBody() {
+    return {
+      llm: {
+        base_url: field('base-url').value.trim(),
+        model: modelInput.value.trim()
+      },
+      api_key: apiKeyInput.value
+    };
+  }
+
+  function limitsBody() {
+    return {
       days_back: Number(field('days-back').value),
       max_emails: Number(field('count').value),
       body_chars: Number(field('body-chars').value),
       min_interval_minutes: Number(field('min-interval').value),
       daily_email_limit: Number(field('daily-limit').value),
       daily_token_limit: Number(field('daily-token-limit').value),
-      private_mode: field('private-mode').checked,
-      cutoff_date: field('cutoff').value,
-      llm: {
-        base_url: field('base-url').value.trim(),
-        model: modelInput.value.trim()
-      },
-      password: passwordInput.value,
-      api_key: apiKeyInput.value
+      cutoff_date: field('cutoff').value
     };
   }
 
-  async function saveConnection() {
-    connectionStatus.textContent = 'Сохраняю...';
+  async function savePayload(payload, statusBox) {
+    statusBox.textContent = 'Сохраняю...';
     try {
       const response = await fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(connectionBody())
+        body: JSON.stringify(payload)
       });
       const data = await response.json().catch(function () { return {}; });
       if (!response.ok) {
-        connectionStatus.textContent = data.detail || 'Не удалось сохранить. Проверь значения полей.';
-        return;
+        statusBox.textContent = data.detail || 'Не удалось сохранить. Проверь значения полей.';
+        return null;
       }
       if (typeof data.password_set === 'boolean') {
         passwordState.textContent = data.password_set ? 'задан' : 'не задан';
@@ -411,14 +436,85 @@ const settingsScript = `
         apiKeyMask.textContent = data.api_key_masked;
         apiKeyCurrent.hidden = false;
       }
-      passwordInput.value = '';
-      apiKeyInput.value = '';
-      connectionStatus.textContent = 'Сохранено.';
       if (window.MailLensRun && typeof window.MailLensRun.sync === 'function') {
         window.MailLensRun.sync();
       }
+      return data;
     } catch (error) {
-      connectionStatus.textContent = 'Сервер не ответил. Настройки не сохранены.';
+      statusBox.textContent = 'Сервер не ответил. Настройки не сохранены.';
+      return null;
+    }
+  }
+
+  async function saveMail() {
+    const option = accountSelect && accountSelect.selectedIndex >= 0
+      ? accountSelect.options[accountSelect.selectedIndex]
+      : null;
+    const before = option ? option.textContent : '';
+    const email = field('email').value.trim();
+    const data = await savePayload(mailBody(), mailStatus);
+    if (!data) return;
+    passwordInput.value = '';
+    if (option && email && before !== email) {
+      option.textContent = email;
+    }
+    const switcher = document.querySelector('.account-switch select');
+    if (switcher && email) {
+      const current = Array.from(switcher.options).find(function (item) {
+        return accountSelect && item.value === accountSelect.value;
+      });
+      if (current) current.textContent = email;
+    }
+    mailStatus.textContent = 'Почта сохранена.';
+  }
+
+  async function saveModel() {
+    const data = await savePayload(modelBody(), modelStatus);
+    if (!data) return;
+    apiKeyInput.value = '';
+    modelStatus.textContent = 'Модель сохранена.';
+  }
+
+  async function saveLimits() {
+    const data = await savePayload(limitsBody(), limitsStatus);
+    if (!data) return;
+    limitsStatus.textContent = 'Лимиты сохранены.';
+  }
+
+  async function checkUpdate() {
+    if (!updateStatus) return;
+    checkUpdateButton.disabled = true;
+    updateStatus.textContent = 'Проверяю...';
+    const controller = new AbortController();
+    const timer = setTimeout(function () { controller.abort(); }, 15000);
+    try {
+      const response = await fetch('/api/update', { cache: 'no-store', signal: controller.signal });
+      const result = await response.json().catch(function () { return {}; });
+      if (!response.ok) {
+        throw new Error(result.detail || ('status ' + response.status));
+      }
+      const latest = String(result.latest || '').trim();
+      const current = String(result.current || (versionNode ? versionNode.textContent : '')).trim();
+      if (releaseLink && typeof result.url === 'string' && result.url.indexOf('https://github.com/') === 0) {
+        releaseLink.href = result.url;
+      }
+      if (result.update) {
+        updateStatus.textContent = 'Доступна версия ' + latest + '.';
+        if (releaseLink) {
+          releaseLink.textContent = 'Скачать ' + latest;
+          releaseLink.classList.remove('btn-quiet');
+          releaseLink.classList.add('btn-primary');
+        }
+      } else if (!current || current === 'dev') {
+        updateStatus.textContent = 'Последний релиз: ' + latest + '.';
+      } else {
+        updateStatus.textContent = 'Установлена последняя версия (' + current + ').';
+      }
+    } catch (error) {
+      updateStatus.textContent = 'Не удалось проверить. Откройте последний релиз вручную.';
+    } finally {
+      clearTimeout(timer);
+      checkUpdateButton.disabled = false;
     }
   }
 
@@ -814,20 +910,29 @@ const settingsScript = `
 
   modelPanel.addEventListener('touchcancel', function () { stopDrag(true); });
 
-  connectionForm.addEventListener('submit', function (event) {
+  mailForm.addEventListener('submit', function (event) {
     event.preventDefault();
-    saveConnection();
+    saveMail();
+  });
+  modelForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    saveModel();
+  });
+  limitsForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    saveLimits();
   });
   document.getElementById('save').addEventListener('click', savePrompt);
   document.getElementById('today').addEventListener('click', function () {
     const now = new Date();
     cutoffBox.value = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-    saveConnection();
+    saveLimits();
   });
   document.getElementById('clear').addEventListener('click', function () {
     cutoffBox.value = '';
-    saveConnection();
+    saveLimits();
   });
+  if (checkUpdateButton) checkUpdateButton.addEventListener('click', checkUpdate);
 
   load();
 `
@@ -892,7 +997,7 @@ const checkScript = `
 // pageTemplates holds every page and shared block.
 var pageTemplates = template.Must(template.New("maillens").Funcs(template.FuncMap{
 	"icon": icon,
-}).Parse(sharedTemplates + digestTemplate + settingsTemplate + checkTemplate))
+}).Parse(sharedTemplates + digestTemplate + settingsTemplate + checkTemplate + helpPasswordTemplate))
 
 // sharedTemplates contains the head and the top bar reused by all pages.
 const sharedTemplates = `{{define "head"}}<meta charset="utf-8">
@@ -1116,8 +1221,8 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
   </section>
 
   <section class="panel">
-    <h2>Подключение</h2>
-    <p class="hint">Почта, пароль приложения и доступ к API. Секреты хранятся в отдельных файлах и не показываются на странице.</p>
+    <h2>Почта</h2>
+    <p class="hint">Выберите ящик или добавьте новый. Поля ниже сохраняются отдельно от модели и лимитов.</p>
     <div class="account-bar">
       <form class="account-pick" id="account-form" method="post" action="/settings">
         <label class="field" for="account-select">Аккаунт</label>
@@ -1132,7 +1237,7 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
         <button class="btn btn-ghost" id="account-remove" type="button"{{if le (len .Accounts) 1}} disabled{{end}}>Удалить</button>
       </div>
     </div>
-    <p class="hint">Поля ниже относятся к выбранной почте. «Добавить почту» создаёт ещё один ящик, «Удалить» убирает выбранный.</p>
+    <p class="hint">Эти поля относятся к выбранной почте. «Добавить почту» создаёт ещё один ящик, «Удалить» убирает выбранный.</p>
     <div id="account-add-form" hidden>
       <div class="two">
         <div>
@@ -1156,7 +1261,7 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
       </div>
       <p class="hint">До 5 почт. У каждой свой журнал, дайджест и история.</p>
     </div>
-    <form id="connection-form" autocomplete="off">
+    <form id="mail-form" autocomplete="off">
       <div class="two">
         <div>
           <label class="field" for="email">Адрес почты</label>
@@ -1172,14 +1277,24 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
 
       <label class="field" for="password">Пароль приложения</label>
       <input class="input" id="password" type="password" autocomplete="new-password" placeholder="оставьте пустым, чтобы не менять">
-      <p class="hint">Статус: <span id="password-state">{{if .PasswordSet}}задан{{else}}не задан{{end}}</span>. Для Gmail нужен пароль приложения, а не пароль аккаунта.</p>
+      <p class="hint">Статус: <span id="password-state">{{if .PasswordSet}}задан{{else}}не задан{{end}}</span>. <a href="/help/mail-password">Где взять пароль приложения?</a> Для Gmail нужен пароль приложения, а не пароль аккаунта.</p>
 
       <label class="toggle-row" for="private-mode">
         <input id="private-mode" type="checkbox"{{if .PrivateMode}} checked{{end}}>
         <span><b>Приватный режим</b> — модель видит только тему, отправителя и дату, без тела письма.</span>
       </label>
       <p class="hint">Включается отдельно для каждой почты. Локальный классификатор по-прежнему работает без сети.</p>
+      <div class="row">
+        <button class="btn btn-primary" id="save-mail" type="submit">Сохранить почту</button>
+      </div>
+      <p class="status" id="mail-status" role="status"></p>
+    </form>
+  </section>
 
+  <section class="panel">
+    <h2>Модель</h2>
+    <p class="hint">OpenAI-совместимый API. Ключ хранится отдельно и показывается только маской.</p>
+    <form id="model-form" autocomplete="off">
       <div class="two">
         <div>
           <label class="field" for="base-url">Адрес API</label>
@@ -1199,8 +1314,18 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
 
       <label class="field" for="api-key">Ключ API</label>
       <input class="input" id="api-key" type="password" autocomplete="new-password" placeholder="оставьте пустым, чтобы не менять">
-      <p class="hint">Статус: <span id="api-key-state">{{if .APIKeySet}}задан{{else}}не задан{{end}}</span>.<span id="api-key-current"{{if not .APIKeyMasked}} hidden{{end}}> Текущий ключ: <code class="masked-key" id="api-key-masked">{{.APIKeyMasked}}</code>.</span> Пустое поле сохраняет текущий ключ.</p>
+      <p class="hint">Статус: <span id="api-key-state">{{if .APIKeySet}}задан{{else}}не задан{{end}}</span>.<span id="api-key-current"{{if not .APIKeyMasked}} hidden{{end}}> Текущий ключ: <code class="masked-key" id="api-key-masked">{{.APIKeyMasked}}</code>.</span> Пустое поле сохраняет текущий ключ. <a href="https://github.com/Fridmak/maillens#бесплатный-ключ-api" target="_blank" rel="noopener">Где взять бесплатный ключ?</a></p>
+      <div class="row">
+        <button class="btn btn-primary" id="save-model" type="submit">Сохранить модель</button>
+      </div>
+      <p class="status" id="model-status" role="status"></p>
+    </form>
+  </section>
 
+  <section class="panel">
+    <h2>Расписание и лимиты</h2>
+    <p class="hint">Окно поиска, частота фоновой проверки и расход модели.</p>
+    <form id="limits-form" autocomplete="off">
       <div class="two">
         <div>
           <label class="field" for="days-back">Дней назад</label>
@@ -1247,11 +1372,11 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
       </div>
 
       <div class="row">
-        <button class="btn btn-primary" id="save-connection" type="submit">Сохранить подключение</button>
+        <button class="btn btn-primary" id="save-limits" type="submit">Сохранить лимиты</button>
         <button class="btn btn-ghost" id="today" type="button">Считать прочитанное до сегодня неактуальным</button>
         <button class="btn btn-ghost" id="clear" type="button">Убрать ограничение</button>
       </div>
-      <p class="status" id="connection-status" role="status">{{.ConnectionStatus}}</p>
+      <p class="status" id="limits-status" role="status">{{.LimitsStatus}}</p>
     </form>
   </section>
 
@@ -1277,7 +1402,13 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
     <h2>Система</h2>
     <dl class="facts">
       {{if .Version}}<dt>Версия</dt>
-      <dd>{{.Version}}</dd>{{end}}
+      <dd id="app-version">{{.Version}}</dd>{{end}}
+      <dt>Обновление</dt>
+      <dd class="update-row">
+        <button class="btn btn-ghost" id="check-update" type="button">Проверить обновления</button>
+        <a class="btn btn-quiet" id="release-link" href="https://github.com/Fridmak/maillens/releases/latest" target="_blank" rel="noopener">Последний релиз</a>
+        <span class="update-status" id="update-status" role="status"></span>
+      </dd>
       <dt>Автозапуск и уведомления</dt>
       <dd>Автозапуск - только на Windows. Уведомления - на обеих платформах.</dd>
       <dt>Фоновая работа</dt>
@@ -1285,6 +1416,7 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
       <dt>Остальные возможности</dt>
       <dd>Работают одинаково на обеих платформах.</dd>
     </dl>
+    <p class="hint">Кнопка проверяет последний релиз на GitHub. Установка вручную: скачайте файл для своей платформы и установите поверх.</p>
   </section>
 </main>
 
@@ -1362,4 +1494,36 @@ const checkTemplate = `{{define "check"}}<!doctype html>
 const accountSwitchCSS = `
   .select-wrap.account-switch { margin-right: 8px; }
   .account-switch select { max-width: 220px; }
+`
+
+// helpPasswordTemplate explains how to create a Gmail app password.
+const helpPasswordTemplate = `{{define "help-password"}}<!doctype html>
+<html lang="ru">
+<head>
+{{template "head" .}}
+</head>
+<body>
+{{template "topbar" .}}
+<main class="page">
+  <section class="hero">
+    <h1>Пароль приложения</h1>
+    <p class="hero-sub">Gmail не принимает обычный пароль аккаунта в IMAP.</p>
+  </section>
+
+  <section class="panel">
+    <h2>Gmail</h2>
+    <ol class="help-steps">
+      <li>Включите двухэтапную аутентификацию: <a href="https://myaccount.google.com/security" target="_blank" rel="noopener">myaccount.google.com/security</a>.</li>
+      <li>Откройте <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">myaccount.google.com/apppasswords</a> и создайте пароль с именем MailLens.</li>
+      <li>Скопируйте 16 символов и вставьте их в поле «Пароль приложения» на странице настроек.</li>
+    </ol>
+    <p class="hint">Пароль приложения действует только для этой почты. Обычный пароль Google не подойдёт.</p>
+    <p class="hint">В рабочем или учебном аккаунте администратор может запретить пароли приложений — тогда IMAP по паролю не заработает.</p>
+    <div class="row">
+      <a class="btn btn-ghost" href="/settings">Назад в настройки</a>
+    </div>
+  </section>
+</main>
+</body>
+</html>{{end}}
 `
