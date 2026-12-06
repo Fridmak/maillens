@@ -997,7 +997,7 @@ const checkScript = `
 // pageTemplates holds every page and shared block.
 var pageTemplates = template.Must(template.New("maillens").Funcs(template.FuncMap{
 	"icon": icon,
-}).Parse(sharedTemplates + digestTemplate + settingsTemplate + checkTemplate + helpPasswordTemplate))
+}).Parse(sharedTemplates + digestTemplate + settingsTemplate + checkTemplate + mailLoginHelpTemplate))
 
 // sharedTemplates contains the head and the top bar reused by all pages.
 const sharedTemplates = `{{define "head"}}<meta charset="utf-8">
@@ -1496,8 +1496,8 @@ const accountSwitchCSS = `
   .account-switch select { max-width: 220px; }
 `
 
-// helpPasswordTemplate explains how to create a Gmail app password.
-const helpPasswordTemplate = `{{define "help-password"}}<!doctype html>
+// mailLoginHelpTemplate explains how to create a Gmail app password.
+const mailLoginHelpTemplate = `{{define "help-password"}}<!doctype html>
 <html lang="ru">
 <head>
 {{template "head" .}}
