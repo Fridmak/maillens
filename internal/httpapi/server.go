@@ -1075,23 +1075,34 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 //
 // Host may arrive without a port (port 80), so the hostname is parsed with a
 // fallback; an empty or foreign hostname is rejected even without a port.
+//
+// An opaque origin ("null") is accepted only when the browser itself marks the
+// request as same-origin or user-initiated. Sandboxed webviews and proxy
+// renderers send it for a real same-origin navigation, while a form submitted
+// from a foreign page reports cross-site.
 func localRequest(r *http.Request) bool {
 	hostname, ok := localHostname(r.Host)
 	if !ok {
 		return false
 	}
-	if origin := r.Header.Get("Origin"); origin != "" {
-		parsed, err := url.Parse(origin)
-		if err != nil {
-			return false
-		}
-		if parsed.Scheme != "http" && parsed.Scheme != "https" {
-			return false
-		}
-		originHost, ok := localHostname(parsed.Host)
-		if !ok || originHost != hostname {
-			return false
-		}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	if origin == "null" {
+		site := r.Header.Get("Sec-Fetch-Site")
+		return site == "same-origin" || site == "none"
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return false
+	}
+	originHost, ok := localHostname(parsed.Host)
+	if !ok || originHost != hostname {
+		return false
 	}
 	return true
 }

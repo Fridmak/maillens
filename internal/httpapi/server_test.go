@@ -871,17 +871,22 @@ func TestLocalRequest(t *testing.T) {
 	cases := []struct {
 		host   string
 		origin string
+		site   string
 		want   bool
 	}{
-		{"127.0.0.1:47821", "", true},
-		{"127.0.0.1", "", true},
-		{"localhost:80", "", true},
-		{"[::1]:47821", "", true},
-		{"evil.example", "", false},
-		{"evil.example:47821", "", false},
-		{"127.0.0.1:47821", "http://evil.example", false},
-		{"127.0.0.1:47821", "http://127.0.0.1:47821", true},
-		{"127.0.0.1:47821", "ftp://127.0.0.1", false},
+		{"127.0.0.1:47821", "", "", true},
+		{"127.0.0.1", "", "", true},
+		{"localhost:80", "", "", true},
+		{"[::1]:47821", "", "", true},
+		{"evil.example", "", "", false},
+		{"evil.example:47821", "", "", false},
+		{"127.0.0.1:47821", "http://evil.example", "", false},
+		{"127.0.0.1:47821", "http://127.0.0.1:47821", "", true},
+		{"127.0.0.1:47821", "ftp://127.0.0.1", "", false},
+		{"127.0.0.1:47821", "null", "same-origin", true},
+		{"127.0.0.1:47821", "null", "none", true},
+		{"127.0.0.1:47821", "null", "cross-site", false},
+		{"127.0.0.1:47821", "null", "", false},
 	}
 	for _, testCase := range cases {
 		request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{}"))
@@ -889,8 +894,11 @@ func TestLocalRequest(t *testing.T) {
 		if testCase.origin != "" {
 			request.Header.Set("Origin", testCase.origin)
 		}
+		if testCase.site != "" {
+			request.Header.Set("Sec-Fetch-Site", testCase.site)
+		}
 		if got := localRequest(request); got != testCase.want {
-			t.Fatalf("host=%q origin=%q: got %v", testCase.host, testCase.origin, got)
+			t.Fatalf("host=%q origin=%q site=%q: got %v", testCase.host, testCase.origin, testCase.site, got)
 		}
 	}
 }
