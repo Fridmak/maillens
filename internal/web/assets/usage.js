@@ -65,7 +65,9 @@
     }
   }
 
-  // activeProvider prefers the identifier the page already knows (settings).
+  // activeProvider prefers the identifier the page already knows (settings),
+  // then the server's active flag. The busiest fallback only covers an older
+  // endpoint that predates the flag.
   function activeProvider(providers) {
     if (!Array.isArray(providers) || !providers.length) return null;
     var wanted = document.body ? document.body.getAttribute('data-provider') : '';
@@ -73,6 +75,9 @@
       for (var i = 0; i < providers.length; i += 1) {
         if (providers[i].id === wanted) return providers[i];
       }
+    }
+    for (var j = 0; j < providers.length; j += 1) {
+      if (providers[j].active) return providers[j];
     }
     var busiest = providers[0];
     providers.forEach(function (provider) {
@@ -115,7 +120,7 @@
       text('limit-hint', 'Дневной лимит токенов не задан.');
     }
     text('last-run-note', lastRun.time
-      ? 'Последний прогон — сегодня в ' + clock(lastRun.time) + '.'
+      ? 'Последний прогон — в ' + clock(lastRun.time) + '.'
       : 'Данных о последнем прогоне нет.');
 
     var provider = activeProvider(data.providers);
@@ -126,12 +131,23 @@
     }
     text('provider-name', provider.name ? String(provider.name) : DASH);
     text('provider-model', provider.model ? String(provider.model) : DASH);
-    text('provider-tail', number(provider.tokens));
-    text('provider-runs', number(provider.runs) + ' ' +
-      plural(provider.runs || 0, 'запрос', 'запроса', 'запросов'));
+
+    var quota = data.quota || {};
+    var quotaLimit = typeof quota.limit === 'number' ? quota.limit : 0;
+    var quotaRequests = typeof quota.requests === 'number' ? quota.requests : 0;
+    if (quotaLimit > 0) {
+      text('provider-quota', number(quotaRequests) + ' / ' + number(quotaLimit));
+      text('provider-quota-note', quota.exhausted ? 'лимит исчерпан' : 'запросов сегодня');
+      width('provider-bar', Math.max(0, Math.min(100, (quotaRequests / quotaLimit) * 100)) + '%');
+    } else {
+      text('provider-quota', DASH);
+      text('provider-quota-note', 'лимит не задан');
+      width('provider-bar', '0%');
+    }
+
     var spend = [
       number(provider.tokens) + ' токенов',
-      number(provider.runs) + ' ' + plural(provider.runs || 0, 'запрос', 'запроса', 'запросов')
+      number(provider.runs) + ' ' + plural(provider.runs || 0, 'прогон', 'прогона', 'прогонов')
     ];
     if (typeof lastRun.duration_ms === 'number' && lastRun.duration_ms > 0) {
       spend.push(duration(lastRun.duration_ms));

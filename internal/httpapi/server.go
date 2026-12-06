@@ -97,6 +97,8 @@ type UsageProvider struct {
 	Tokens int `json:"tokens"`
 	// Runs is the number of runs that used this model today.
 	Runs int `json:"runs"`
+	// Active reports the profile currently selected for future requests.
+	Active bool `json:"active"`
 }
 
 // UsageLastRun describes the latest recorded digest run.
@@ -125,6 +127,7 @@ type UsageStatus struct {
 	Today          UsageToday      `json:"today"`
 	Limits         UsageLimits     `json:"limits"`
 	Providers      []UsageProvider `json:"providers"`
+	Quota          QuotaStatus     `json:"quota"`
 	LastRun        *UsageLastRun   `json:"last_run,omitempty"`
 	NextRunSeconds int64           `json:"next_run_seconds"`
 }
@@ -302,6 +305,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/refresh", s.handleRefresh)
 	mux.HandleFunc("POST /api/selfcheck", s.handleSelfcheck)
 	mux.HandleFunc("GET /assets/digest.css", s.handleCSS)
+	mux.HandleFunc("GET /assets/fonts/{name}", s.handleFont)
 	mux.HandleFunc("GET /assets/icon-192.png", s.handleIcon)
 	mux.HandleFunc("GET /assets/icon-512.png", s.handleIcon)
 	mux.HandleFunc("GET /assets/icon-maskable-512.png", s.handleIcon)

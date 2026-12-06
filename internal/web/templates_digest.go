@@ -14,7 +14,7 @@ const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="
       <time class="entry-time-inline" datetime="{{.DateTimeISO}}" title="{{.DateFull}}">{{.TimeLabel}}</time>
       <span class="entry-sender">
         <span class="entry-from">{{.SenderName}}</span>
-        {{if .Domain}}<span class="entry-domain" title="{{.SenderEmail}}">{{.Domain}}</span>{{end}}
+        {{if and .Domain (ne .Domain .SenderName)}}<span class="entry-domain" title="{{.SenderEmail}}">{{.Domain}}</span>{{end}}
       </span>
       <span class="entry-cat-inline">{{.Category}}</span>
       <span class="entry-flag">{{.Badge}}</span>
@@ -126,7 +126,7 @@ const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="
 
         <div class="state-card" id="stateEmpty"{{if .HasItems}} hidden{{end}}>
           <p>{{if .HasGenerated}}Последний сбор — {{.Generated}}. {{end}}{{if .Cutoff}}Точка отсчёта — {{.Cutoff}}. {{end}}Письма лежат в SQLite на этом компьютере.</p>
-          <p class="state-actions"><a class="btn btn-quiet" href="/settings">Настроить почту</a></p>
+          <p class="state-actions"><button class="btn btn-primary" type="button" data-run-proxy>{{if .RunFirst}}Собрать дайджест{{else}}Пересобрать{{end}}</button> <a class="btn btn-quiet" href="/settings">Настроить почту</a></p>
         </div>
 
         <div class="state-card" id="stateError" role="alert" hidden>

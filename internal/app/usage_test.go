@@ -21,7 +21,7 @@ func TestSummarizeUsageSumsTodayAndKeepsLastRun(t *testing.T) {
 		{ID: "default", Name: "OpenCode", Model: "deepseek-v4.1-flash"},
 	}
 
-	status := summarizeUsage(entries, providers, 95000, today)
+	status := summarizeUsage(entries, providers, "free", 95000, today, time.UTC)
 
 	if status.Today.Date != today {
 		t.Fatalf("date = %q", status.Today.Date)
@@ -38,10 +38,10 @@ func TestSummarizeUsageSumsTodayAndKeepsLastRun(t *testing.T) {
 	if len(status.Providers) != 2 {
 		t.Fatalf("providers = %+v", status.Providers)
 	}
-	if status.Providers[0].Tokens != 2940 || status.Providers[0].Runs != 2 {
+	if status.Providers[0].Tokens != 2940 || status.Providers[0].Runs != 2 || !status.Providers[0].Active {
 		t.Fatalf("free provider = %+v", status.Providers[0])
 	}
-	if status.Providers[1].Tokens != 0 || status.Providers[1].Runs != 0 {
+	if status.Providers[1].Tokens != 0 || status.Providers[1].Runs != 0 || status.Providers[1].Active {
 		t.Fatalf("opencode provider = %+v", status.Providers[1])
 	}
 }
@@ -51,7 +51,7 @@ func TestSummarizeUsageKeepsUnknownModels(t *testing.T) {
 		At:     time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC),
 		Model:  "removed-model",
 		Tokens: 42,
-	}}, nil, 0, "2026-12-07")
+	}}, nil, "", 0, "2026-12-07", time.UTC)
 
 	if len(status.Providers) != 1 || status.Providers[0].Name != "removed-model" || status.Providers[0].Tokens != 42 {
 		t.Fatalf("providers = %+v", status.Providers)

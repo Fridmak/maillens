@@ -45,7 +45,8 @@ func (a *App) UsageStatus() httpapi.UsageStatus {
 		entries = append(entries, readUsageLog(runtime.paths.UsageLog)...)
 	}
 
-	status := summarizeUsage(entries, cfg.LLM.Providers, cfg.DailyTokenLimit, date)
+	status := summarizeUsage(entries, cfg.LLM.Providers, cfg.LLM.Active, cfg.DailyTokenLimit, date, a.location)
+	status.Quota = a.QuotaStatus()
 	delay := a.NextRunDelay()
 	switch {
 	case delay < 0:
@@ -63,7 +64,10 @@ func (a *App) UsageStatus() httpapi.UsageStatus {
 // Entries before date are ignored for Today but still count for LastRun. The
 // provider list keeps the configured order and appends models that are no
 // longer configured, so a removed profile cannot make its past usage vanish.
-func summarizeUsage(entries []usageEntry, providers []llmprovider.Profile, limit int, date string) httpapi.UsageStatus {
+func summarizeUsage(entries []usageEntry, providers []llmprovider.Profile, activeID string, limit int, date string, location *time.Location) httpapi.UsageStatus {
+	if location == nil {
+		location = time.Local
+	}
 	status := httpapi.UsageStatus{
 		Today:   httpapi.UsageToday{Date: date},
 		Limits:  httpapi.UsageLimits{Tokens: limit},
@@ -74,14 +78,15 @@ func summarizeUsage(entries []usageEntry, providers []llmprovider.Profile, limit
 	var order []string
 	for index := range entries {
 		entry := &entries[index]
+		at := entry.At.In(location)
 		if status.LastRun == nil || entry.At.After(mustParseUsageTime(status.LastRun.Time)) {
 			status.LastRun = &httpapi.UsageLastRun{
-				Time:   entry.At.Format(time.RFC3339),
+				Time:   at.Format(time.RFC3339),
 				Tokens: entry.Tokens,
 				Model:  entry.Model,
 			}
 		}
-		if entry.At.Format("2006-01-02") != date {
+		if at.Format("2006-01-02") != date {
 			continue
 		}
 		status.Today.Tokens += entry.Tokens
@@ -102,14 +107,19 @@ func summarizeUsage(entries []usageEntry, providers []llmprovider.Profile, limit
 	}
 
 	configured := make(map[string]bool, len(providers))
+	assigned := make(map[string]bool, len(providers))
 	for _, profile := range providers {
 		configured[profile.Model] = true
-		usage, ok := byModel[profile.Model]
-		if !ok {
-			usage = &httpapi.UsageProvider{Model: profile.Model}
+		usage := &httpapi.UsageProvider{Model: profile.Model}
+		if !assigned[profile.Model] {
+			if shared, ok := byModel[profile.Model]; ok {
+				usage = shared
+				assigned[profile.Model] = true
+			}
 		}
 		usage.ID = profile.ID
 		usage.Name = profile.Name
+		usage.Active = profile.ID == activeID
 		status.Providers = append(status.Providers, *usage)
 	}
 	for _, model := range order {

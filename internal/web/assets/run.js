@@ -518,6 +518,17 @@
     });
   }
 
+  // The empty state offers a primary call to action while the compact toolbar
+  // keeps the only run controller. A proxy avoids a second run root and the
+  // duplicate id it would need.
+  var proxies = document.querySelectorAll('[data-run-proxy]');
+  for (var p = 0; p < proxies.length; p += 1) {
+    proxies[p].addEventListener('click', function (event) {
+      event.preventDefault();
+      if (button) button.click();
+    });
+  }
+
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) {
       stopPolling();

@@ -82,10 +82,10 @@ if ('serviceWorker' in navigator && !/Android/i.test(navigator.userAgent)) {
       <div class="provider-mini-head">
         <span class="dot is-ok" aria-hidden="true"></span>
         <b data-usage="provider-name">—</b>
-        <span class="provider-mini-tail" data-usage="provider-tail">—</span>
+        <span class="provider-mini-tail" data-usage="provider-quota">—</span>
       </div>
       <div class="bar" aria-hidden="true"><span data-usage="provider-bar" style="width:0"></span></div>
-      <div class="provider-mini-note"><span data-usage="provider-runs">—</span> сегодня · <a href="/settings#model">Модель</a></div>
+      <div class="provider-mini-note"><span data-usage="provider-quota-note">—</span> · <a href="/settings#model">Модель</a></div>
     </div>
     {{template "theme_switch" .}}
   </div>
