@@ -1,0 +1,558 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/Fridmak/maillens/internal/config"
+	"github.com/Fridmak/maillens/internal/digest"
+	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/httpapi"
+	"github.com/Fridmak/maillens/internal/platform"
+	"github.com/Fridmak/maillens/internal/schedule"
+	"github.com/Fridmak/maillens/internal/timewindow"
+)
+
+// RunActive reports whether a digest run is in progress for the active account.
+func (a *App) RunActive() bool {
+	active := a.activeRuntime()
+	if active == nil {
+		return false
+	}
+	return platform.Active(active.lockPath, 30*time.Minute)
+}
+
+// Digest returns the current digest of the active account, limited by the
+// configured cutoff.
+func (a *App) Digest() (domain.Digest, error) {
+	current, _, err := a.DigestWithAccount()
+	return current, err
+}
+
+// DigestWithAccount returns the digest together with the mailbox it was read
+// from. Both come from one activeRuntime call, so the page label cannot
+// disagree with the cards after a concurrent switch.
+func (a *App) DigestWithAccount() (domain.Digest, string, error) {
+	active := a.activeRuntime()
+	if active == nil {
+		return domain.Digest{}, "", nil
+	}
+	current, err := digest.LoadDigest(active.paths.DigestJSON)
+	if errors.Is(err, os.ErrNotExist) {
+		return domain.Digest{}, active.id, nil
+	}
+	if err != nil {
+		return domain.Digest{}, active.id, err
+	}
+	cutoff := strings.TrimSpace(a.configSnapshot().CutoffDate)
+	window, err := a.Window()
+	if err != nil {
+		return domain.Digest{}, active.id, err
+	}
+	items := digest.FilterByWindow(current.Items, window)
+	if cutoff != "" {
+		current.Note = cutoffNote(current.Note, cutoff, len(items))
+	} else {
+		// Clearing the setting must also clear the old cutoff sentence;
+		// otherwise the page keeps claiming that older mail is hidden.
+		current.Note = clearCutoffNote(current.Note)
+	}
+	current.Items = items
+	current.Total = len(items)
+	current.Cutoff = cutoff
+	return current, active.id, nil
+}
+
+// clearCutoffNote removes the cutoff sentences added by cutoffNote while
+// keeping unrelated notes such as the previous-digest hint.
+func clearCutoffNote(existing string) string {
+	for _, prefix := range []string{
+		"Показаны только письма с ",
+		"Писем с ",
+		"Всё, что раньше, скрыто точкой отсчёта.",
+	} {
+		for {
+			index := strings.Index(existing, prefix)
+			if index < 0 {
+				break
+			}
+			end := strings.Index(existing[index:], ".")
+			if end < 0 {
+				existing = strings.TrimSpace(existing[:index])
+				break
+			}
+			existing = strings.TrimSpace(existing[:index] + existing[index+end+1:])
+		}
+	}
+	return strings.TrimSpace(existing)
+}
+
+func cutoffNote(existing, cutoff string, visible int) string {
+	existing = clearCutoffNote(existing)
+	if visible == 0 {
+		return fmt.Sprintf("Писем с %s нет. Всё, что раньше, скрыто точкой отсчёта.", cutoff)
+	}
+	marker := fmt.Sprintf("Показаны только письма с %s.", cutoff)
+	if existing == "" {
+		return marker
+	}
+	return existing + " " + marker
+}
+
+// MarkRead moves one card of the active account into the processed journal.
+func (a *App) MarkRead(uid string) (digest.MarkResult, error) {
+	active := a.activeRuntime()
+	if active == nil {
+		return digest.MarkResult{}, errors.New("app: no mail account configured")
+	}
+	window, err := a.Window()
+	if err != nil {
+		return digest.MarkResult{}, err
+	}
+	return active.service.MarkRead(context.Background(), uid, active.paths, window, a.historyLimit)
+}
+
+// MarkManyRead moves the selected cards into the processed journal.
+//
+// The selection comes from the page and is intersected with the visible cards
+// and the current time window, so a stale page cannot hide mail the user did
+// not see.
+func (a *App) MarkManyRead(uids []string, revision int) (digest.MarkResult, error) {
+	active := a.activeRuntime()
+	if active == nil {
+		return digest.MarkResult{}, errors.New("app: no mail account configured")
+	}
+	window, err := a.Window()
+	if err != nil {
+		return digest.MarkResult{}, err
+	}
+	return active.service.MarkManyRead(context.Background(), active.paths, digest.MarkRequest{
+		UIDs:     uids,
+		Revision: revision,
+		Window:   window,
+	}, a.historyLimit)
+}
+
+// MarkAllRead moves every current card into the processed journal.
+//
+// Deprecated: the page sends an explicit selection to MarkManyRead.
+func (a *App) MarkAllRead() (digest.MarkResult, error) {
+	active := a.activeRuntime()
+	if active == nil {
+		return digest.MarkResult{}, errors.New("app: no mail account configured")
+	}
+	window, err := a.Window()
+	if err != nil {
+		return digest.MarkResult{}, err
+	}
+	current, err := a.Digest()
+	if err != nil {
+		return digest.MarkResult{}, err
+	}
+	uids := make([]string, 0, len(current.Items))
+	for _, item := range current.Items {
+		uids = append(uids, item.UID)
+	}
+	return active.service.MarkManyRead(context.Background(), active.paths, digest.MarkRequest{
+		UIDs:   uids,
+		Window: window,
+	}, a.historyLimit)
+}
+
+// RunOnce performs one digest run of the active account.
+func (a *App) RunOnce(ctx context.Context, dryRun, force bool) (digest.Result, error) {
+	active := a.activeRuntime()
+	if active == nil {
+		return digest.Result{}, errors.New("app: no mail account configured")
+	}
+	return a.runRuntime(ctx, active, a.configSnapshot(), dryRun, force)
+}
+
+// runRuntime performs one digest run for a single account.
+func (a *App) runRuntime(ctx context.Context, runtime *accountRuntime, cfg config.Config, dryRun, force bool) (digest.Result, error) {
+	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
+	if !force && interval > 0 && !schedule.Due(runtime.runState.Snapshot(), interval, a.now()) {
+		return digest.Result{}, ErrTooSoon
+	}
+	lock, err := platform.Acquire(runtime.lockPath, 30*time.Minute)
+	if err != nil {
+		if platform.Active(runtime.lockPath, 30*time.Minute) {
+			return digest.Result{}, httpapi.ErrBusy
+		}
+		return digest.Result{}, fmt.Errorf("app: lock: %w", err)
+	}
+	defer func() { _ = lock.Release() }()
+	if err := runtime.runState.Attempt(); err != nil {
+		a.Log("run state: " + err.Error())
+	}
+
+	stopHeartbeat := make(chan struct{})
+	defer close(stopHeartbeat)
+	go func() {
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopHeartbeat:
+				return
+			case <-ticker.C:
+				if err := lock.Touch(); err != nil {
+					a.Log("lock heartbeat: " + err.Error())
+				}
+			}
+		}
+	}()
+
+	window, err := a.windowFor(cfg)
+	if err != nil {
+		_ = runtime.runState.Failure(err)
+		a.Log(fmt.Sprintf("run failed: %v", err))
+		return digest.Result{}, err
+	}
+
+	provider, err := a.resolvedProvider(cfg)
+	if err != nil {
+		_ = runtime.runState.Failure(err)
+		a.Log(fmt.Sprintf("run failed: %v", err))
+		return digest.Result{}, err
+	}
+
+	deps := a.baseDeps
+	if a.customModel != nil {
+		deps.Model = a.customModel
+	} else {
+		deps.Model = a.modelForProvider(provider)
+	}
+	deps.Journal = runtime.journal
+	deps.Mailboxes = a.dialerFor(runtime.id, a.customDial)
+	service := digest.New(deps)
+
+	private := false
+	email := ""
+	if account, ok := cfg.AccountByID(runtime.id); ok {
+		private = account.PrivateMode
+		email = account.Email
+	}
+	result, err := service.Run(ctx, digest.RunOptions{
+		Paths:        runtime.paths,
+		Window:       window,
+		Limit:        cfg.EffectiveMaxEmails(),
+		Cutoff:       window.DisplayCutoff(),
+		DailyLimit:   cfg.DailyEmailLimit,
+		BodyChars:    cfg.BodyChars,
+		DryRun:       dryRun,
+		ModelLabel:   provider.Model,
+		DigestURL:    a.digestURLFor(runtime.id),
+		LimitTokens:  true,
+		TokenBudget:  a.remainingTokens(cfg),
+		Private:      private,
+		AccountEmail: email,
+		BatchSize:    provider.BatchSize,
+	})
+	if err != nil {
+		_ = runtime.runState.Failure(err)
+		a.Log(fmt.Sprintf("run failed: %v", err))
+		return digest.Result{}, err
+	}
+	if err := runtime.runState.Success(); err != nil {
+		a.Log("run state: " + err.Error())
+	}
+	if a.cache != nil {
+		if err := a.cache.Flush(); err != nil {
+			a.Log("item cache: " + err.Error())
+		}
+	}
+	return result, nil
+}
+
+// remainingTokens reports the shared daily model budget left.
+func (a *App) remainingTokens(cfg config.Config) int {
+	limit := cfg.DailyTokenLimit
+	if limit <= 0 {
+		return 0
+	}
+	today := a.now().In(a.location).Format("2006-01-02")
+	used := 0
+	for _, runtime := range a.runtimeSnapshot() {
+		used += tokensUsedOn(runtime.paths.UsageLog, a.location, today)
+	}
+	remaining := limit - used
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+// tokensUsedOn sums the tokens recorded in usage.log for one local day.
+func tokensUsedOn(path string, location *time.Location, date string) int {
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	total := 0
+	for _, line := range strings.Split(string(payload), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var entry struct {
+			Time   string `json:"time"`
+			Tokens int    `json:"tokens"`
+		}
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			continue
+		}
+		moment, err := time.Parse(time.RFC3339, entry.Time)
+		if err != nil {
+			continue
+		}
+		if moment.In(location).Format("2006-01-02") == date {
+			total += entry.Tokens
+		}
+	}
+	return total
+}
+
+// A forced request that arrives while another run is active is remembered and
+// started after that run finishes, so a changed date window is not lost.
+func (a *App) RunAsync(force bool) error {
+	active := a.activeRuntime()
+	if active == nil {
+		return errors.New("app: no mail account configured")
+	}
+	cfg := a.configSnapshot()
+	a.runMu.Lock()
+	if a.closing {
+		a.runMu.Unlock()
+		return errors.New("app: closed")
+	}
+	if a.runBusy || a.RunActive() {
+		if force {
+			a.pendingForce = true
+		}
+		a.runMu.Unlock()
+		return httpapi.ErrBusy
+	}
+	a.runBusy = true
+	a.pendingForce = false
+	a.runMu.Unlock()
+
+	a.runWG.Add(1)
+	go func() {
+		defer a.runWG.Done()
+		ctx, cancel := context.WithTimeout(a.runCtx, 30*time.Minute)
+		defer cancel()
+		if _, err := a.runRuntime(ctx, active, cfg, false, force); err != nil &&
+			!errors.Is(err, ErrTooSoon) &&
+			!errors.Is(err, httpapi.ErrBusy) &&
+			!errors.Is(err, context.Canceled) {
+			a.Log(fmt.Sprintf("background run: %v", err))
+			title := "MailLens: ошибка сбора"
+			if account, ok := cfg.AccountByID(active.id); ok {
+				title = failureTitle(account.Email)
+			}
+			_ = a.notifier.Notify(title, truncateRunes(err.Error(), 160), a.digestURLFor(active.id))
+		}
+
+		a.runMu.Lock()
+		a.runBusy = false
+		pending := a.pendingForce && !a.closing
+		a.pendingForce = false
+		a.runMu.Unlock()
+		a.Wake()
+		if pending {
+			_ = a.RunAsync(true)
+		}
+	}()
+	return nil
+}
+
+func truncateRunes(value string, limit int) string {
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return string(runes[:limit])
+}
+
+// failureTitle labels a collection error with the mailbox it belongs to.
+func failureTitle(email string) string {
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return "MailLens: ошибка сбора"
+	}
+	return "Ошибка сбора: " + email
+}
+
+// Due reports whether any account needs a periodic run now.
+//
+// A non-positive interval disables periodic runs. While a run is active the
+// scheduler waits for it to finish; after a failure the schedule package
+// applies its backoff per account, so one broken mailbox does not stop the
+// others.
+func (a *App) Due() bool {
+	cfg := a.configSnapshot()
+	if cfg.MinIntervalMinutes <= 0 {
+		return false
+	}
+	a.runMu.Lock()
+	busy := a.runBusy
+	a.runMu.Unlock()
+	if busy {
+		return false
+	}
+	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
+	for _, account := range cfg.Accounts {
+		if !account.Enabled {
+			continue
+		}
+		runtime := a.runtimeFor(account.ID)
+		if runtime == nil {
+			continue
+		}
+		if schedule.Due(runtime.runState.Snapshot(), interval, a.now()) {
+			return true
+		}
+	}
+	return false
+}
+
+// NextRunDelay reports the shortest wait before any account is due.
+//
+// It returns 0 when a run is due now and a negative duration when periodic
+// runs are disabled. A run that is still active reports a short retry delay.
+func (a *App) NextRunDelay() time.Duration {
+	cfg := a.configSnapshot()
+	if cfg.MinIntervalMinutes <= 0 {
+		return -1
+	}
+	a.runMu.Lock()
+	busy := a.runBusy
+	a.runMu.Unlock()
+	if busy {
+		return 10 * time.Second
+	}
+	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
+	shortest := time.Duration(-1)
+	for _, account := range cfg.Accounts {
+		if !account.Enabled {
+			continue
+		}
+		runtime := a.runtimeFor(account.ID)
+		if runtime == nil {
+			continue
+		}
+		delay := schedule.Delay(runtime.runState.Snapshot(), interval, a.now())
+		if delay < 0 {
+			continue
+		}
+		if shortest < 0 || delay < shortest {
+			shortest = delay
+		}
+	}
+	if shortest < 0 {
+		return 30 * time.Second
+	}
+	return shortest
+}
+
+// Run checks every account that is due, one after another.
+//
+// Accounts run sequentially on purpose: it keeps the model calls and the disk
+// writes predictable and never sends several prompts at once.
+func (a *App) Run() error {
+	cfg := a.configSnapshot()
+	if cfg.MinIntervalMinutes <= 0 {
+		return nil
+	}
+	a.runMu.Lock()
+	if a.closing || a.runBusy {
+		a.runMu.Unlock()
+		return nil
+	}
+	a.runBusy = true
+	a.runMu.Unlock()
+
+	defer func() {
+		a.runMu.Lock()
+		a.runBusy = false
+		pending := a.pendingForce && !a.closing
+		a.pendingForce = false
+		a.runMu.Unlock()
+		a.Wake()
+		if pending {
+			_ = a.RunAsync(true)
+		}
+	}()
+
+	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
+	for _, account := range cfg.Accounts {
+		if !account.Enabled {
+			continue
+		}
+		runtime := a.runtimeFor(account.ID)
+		if runtime == nil {
+			continue
+		}
+		if !schedule.Due(runtime.runState.Snapshot(), interval, a.now()) {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(a.runCtx, 30*time.Minute)
+		_, err := a.runRuntime(ctx, runtime, cfg, false, false)
+		cancel()
+		if err != nil && !errors.Is(err, ErrTooSoon) &&
+			!errors.Is(err, httpapi.ErrBusy) && !errors.Is(err, context.Canceled) {
+			a.Log(fmt.Sprintf("background run %s: %v", account.Email, err))
+			_ = a.notifier.Notify(
+				failureTitle(account.Email),
+				truncateRunes(err.Error(), 140),
+				a.digestURLFor(account.ID),
+			)
+		}
+	}
+	return nil
+}
+
+// usageLastRun reports the completion time stored by older versions.
+//
+// It is used once, to seed the durable run state on an upgrade: before
+// run-state.json existed, usage.json was the only record of a check.
+func usageLastRun(path string) time.Time {
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		return time.Time{}
+	}
+	var usage struct {
+		LastRun string `json:"last_run"`
+	}
+	if err := json.Unmarshal(payload, &usage); err != nil || usage.LastRun == "" {
+		return time.Time{}
+	}
+	last, err := time.Parse(time.RFC3339, usage.LastRun)
+	if err != nil {
+		return time.Time{}
+	}
+	return last
+}
+
+// windowFor resolves the configured mail window in the user's location.
+func (a *App) windowFor(cfg config.Config) (timewindow.Window, error) {
+	return timewindow.Resolve(a.now(), a.location, cfg.CutoffDate, cfg.EffectiveDaysBack())
+}
+
+// Window resolves the current mail window with a fresh config snapshot.
+func (a *App) Window() (timewindow.Window, error) {
+	return a.windowFor(a.configSnapshot())
+}
+
+// Location returns the user's time zone used for dates and display.
+func (a *App) Location() *time.Location {
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	return a.location
+}

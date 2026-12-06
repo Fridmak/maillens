@@ -1,0 +1,116 @@
+package digest
+
+import (
+	"strings"
+	"time"
+
+	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/maildate"
+	"github.com/Fridmak/maillens/internal/timewindow"
+)
+
+// FilterByWindow keeps the cards whose date falls inside window.
+//
+// Cards with an unparseable date stay visible: losing mail because a Date
+// header is broken would be worse than showing it.
+func FilterByWindow(items []domain.Item, window timewindow.Window) []domain.Item {
+	if !window.Valid() {
+		return append([]domain.Item{}, items...)
+	}
+	visible := make([]domain.Item, 0, len(items))
+	for _, item := range items {
+		moment, ok := maildate.Parse(item.Date, window.Location)
+		if !ok || window.Contains(moment) {
+			visible = append(visible, item)
+		}
+	}
+	return visible
+}
+
+// filterWindow applies the window only when it hides stored cards.
+//
+// A rolling lookback limits fetching, not display: cards collected earlier
+// stay until the user marks them as read.
+func filterWindow(items []domain.Item, window timewindow.Window) []domain.Item {
+	if !window.FiltersDisplay() {
+		return append([]domain.Item{}, items...)
+	}
+	return FilterByWindow(items, window)
+}
+
+// selectWindow drops fetched messages outside the window before they reach
+// the model or the journal.
+func selectWindow(messages []domain.Message, window timewindow.Window) []domain.Message {
+	if !window.Valid() {
+		return messages
+	}
+	kept := make([]domain.Message, 0, len(messages))
+	for _, message := range messages {
+		if !window.Contains(message.Date) {
+			continue
+		}
+		kept = append(kept, message)
+	}
+	return kept
+}
+
+// filterByCutoff is the legacy string-based filter used by mark operations.
+//
+// Deprecated: callers should resolve a timewindow.Window and use
+// FilterByWindow, so the cutoff is interpreted in the user's zone.
+func filterByCutoff(items []domain.Item, cutoff string) []domain.Item {
+	if strings.TrimSpace(cutoff) == "" {
+		return append([]domain.Item{}, items...)
+	}
+	window, err := timewindow.Resolve(time.Now(), time.Local, cutoff, 7)
+	if err != nil {
+		return append([]domain.Item{}, items...)
+	}
+	return FilterByWindow(items, window)
+}
+
+// mergeItems keeps the fresh cards first and appends older cards that are
+// still visible in the previous digest. It deduplicates by UID and Message-ID,
+// so a re-fetched message does not create a second card.
+func mergeItems(fresh, previous []domain.Item) []domain.Item {
+	merged := make([]domain.Item, 0, len(fresh)+len(previous))
+	seenUID := make(map[string]bool, len(fresh)+len(previous))
+	seenID := make(map[string]bool, len(fresh)+len(previous))
+	add := func(item domain.Item) {
+		if item.UID != "" && seenUID[item.UID] {
+			return
+		}
+		if item.MessageID != "" && seenID[item.MessageID] {
+			return
+		}
+		if item.UID != "" {
+			seenUID[item.UID] = true
+		}
+		if item.MessageID != "" {
+			seenID[item.MessageID] = true
+		}
+		item.Index = len(merged) + 1
+		merged = append(merged, item)
+	}
+	for _, item := range fresh {
+		add(item)
+	}
+	for _, item := range previous {
+		add(item)
+	}
+	return merged
+}
+
+func attach(items []domain.Item, messages []domain.Message, start int) {
+	for i := range items {
+		items[i].Index = start + i + 1
+		if i < len(messages) {
+			items[i].UID = messages[i].UID
+			items[i].MessageID = messages[i].MessageID
+			items[i].Link = messages[i].Link
+			if items[i].Subject == "" {
+				items[i].Subject = messages[i].Subject
+			}
+		}
+	}
+}
