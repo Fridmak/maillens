@@ -32,7 +32,7 @@ IFS=. read -r version_major version_minor version_patch <<<"$windows_version"
 (
   cd build/windows
   go run github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.4.0 \
-    -platform-specific -icon maillens.ico \
+    -platform-specific -icon ../../cmd/maillens/maillens.ico \
     -product-version "$windows_version" -file-version "$windows_version" \
     -product-ver-major "$version_major" -product-ver-minor "$version_minor" \
     -product-ver-patch "$version_patch" versioninfo.json >/dev/null

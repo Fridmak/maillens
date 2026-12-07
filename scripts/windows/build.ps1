@@ -5,7 +5,7 @@ Push-Location $root
 $syso = Join-Path $root 'cmd\maillens\resource_windows_amd64.syso'
 try {
     New-Item -ItemType Directory -Force -Path dist | Out-Null
-    $icon = Join-Path $root 'build\windows\maillens.ico'
+    $icon = Join-Path $root 'cmd\maillens\maillens.ico'
     $info = Join-Path $root 'build\windows\versioninfo.json'
     if ((Test-Path $icon) -and (Test-Path $info)) {
         go run github.com/josephspurrier/goversioninfo/cmd/goversioninfo@v1.4.0 `
