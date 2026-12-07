@@ -220,7 +220,7 @@ func Default() Config {
 		DaysBack:           7,
 		CutoffDate:         "",
 		MaxEmails:          10,
-		BodyChars:          1400,
+		BodyChars:          4000,
 		MinIntervalMinutes: 240,
 		DailyEmailLimit:    120,
 		DailyTokenLimit:    DefaultDailyTokenLimit,

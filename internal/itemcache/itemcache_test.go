@@ -1,6 +1,7 @@
 package itemcache
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -32,6 +33,23 @@ func TestPutGetFlushReopen(t *testing.T) {
 	item, ok = reopened.Get("<one@example.com>")
 	if !ok || item.Importance != domain.ImportanceHigh {
 		t.Fatalf("reopened item = %+v, ok=%v", item, ok)
+	}
+}
+
+// TestOpenDropsOldFormat proves that a cache file written by an older rule set
+// is ignored instead of reusing outdated importance values.
+func TestOpenDropsOldFormat(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.json")
+	old := `{"order":["<old@example.com>"],"items":{"<old@example.com>":{"message_id":"<old@example.com>","summary":"старое","importance":"низкая"}}}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.Get("<old@example.com>"); ok {
+		t.Fatal("a cache written by another format version must be ignored")
 	}
 }
 

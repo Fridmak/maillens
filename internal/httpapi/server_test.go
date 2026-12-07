@@ -430,7 +430,7 @@ func TestGetSettingsHidesSecrets(t *testing.T) {
 	if payload.Email != "user@example.com" || payload.IMAPHost != "imap.example.com" {
 		t.Fatalf("account fields=%+v", payload)
 	}
-	if payload.DaysBack != 7 || payload.MaxEmails != 10 || payload.BodyChars != 1400 {
+	if payload.DaysBack != 7 || payload.MaxEmails != 10 || payload.BodyChars != 4000 {
 		t.Fatalf("limits=%+v", payload)
 	}
 	if payload.LLM.BaseURL == "" || payload.LLM.Model == "" || payload.LLM.MaxTokens <= 0 {

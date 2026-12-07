@@ -77,6 +77,8 @@ type settingsResponse struct {
 	Presets            []settingsPreset   `json:"presets"`
 	Quota              QuotaStatus        `json:"quota"`
 	PrivacyWarning     bool               `json:"privacy_warning"`
+	PrivacyEmails      []string           `json:"privacy_emails,omitempty"`
+	PrivacyActive      bool               `json:"privacy_active"`
 	PasswordSet        bool               `json:"password_set"`
 	APIKeySet          bool               `json:"api_key_set"`
 	Keyless            bool               `json:"keyless"`
@@ -218,15 +220,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	if s.deps.Quota != nil {
 		quota = s.deps.Quota()
 	}
-	privacyWarning := false
-	if providerErr == nil && provider.Public {
-		for _, account := range cfg.Accounts {
-			if !account.PrivateMode {
-				privacyWarning = true
-				break
-			}
-		}
-	}
+	privacyEmails := privacyOffenders(cfg)
+	privacyWarning := len(privacyEmails) > 0
 	writeJSON(w, settingsResponse{
 		Accounts:           accounts,
 		ActiveAccount:      cfg.ActiveAccount,
@@ -246,6 +241,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		Presets:            presets,
 		Quota:              quota,
 		PrivacyWarning:     privacyWarning,
+		PrivacyEmails:      privacyEmails,
+		PrivacyActive:      containsString(privacyEmails, active.Email),
 		PasswordSet:        passwordSet,
 		APIKeySet:          apiKeySet,
 		Keyless:            keyless,
@@ -310,24 +307,49 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	passwordSet, apiKeySet := s.secretStatus()
 	provider, providerErr := llmprovider.Resolve(cfg.LLM.Active, cfg.LLM.Providers)
 	keyless := providerErr == nil && provider.Keyless
-	privacyWarning := false
-	if providerErr == nil && provider.Public {
-		for _, account := range cfg.Accounts {
-			if !account.PrivateMode {
-				privacyWarning = true
-				break
-			}
-		}
+	privacyEmails := privacyOffenders(cfg)
+	activeEmail := ""
+	if active, ok := cfg.Active(); ok {
+		activeEmail = active.Email
 	}
 	writeJSON(w, map[string]any{
 		"status":          "ok",
 		"password_set":    passwordSet,
 		"api_key_set":     apiKeySet,
 		"keyless":         keyless,
-		"privacy_warning": privacyWarning,
+		"privacy_warning": len(privacyEmails) > 0,
+		"privacy_emails":  privacyEmails,
+		"privacy_active":  containsString(privacyEmails, activeEmail),
 		"api_key_masked":  s.maskedAPIKey(),
 		"secret_problem":  s.secretProblem(),
 	}, http.StatusOK)
+}
+
+// privacyOffenders lists the mailboxes whose bodies still reach a public
+// provider. The ordering follows the config so the message reads the same on
+// every request.
+func privacyOffenders(cfg config.Config) []string {
+	provider, err := llmprovider.Resolve(cfg.LLM.Active, cfg.LLM.Providers)
+	if err != nil || !provider.Public {
+		return nil
+	}
+	emails := make([]string, 0, len(cfg.Accounts))
+	for _, account := range cfg.Accounts {
+		if !account.PrivateMode {
+			emails = append(emails, account.Email)
+		}
+	}
+	return emails
+}
+
+// containsString reports whether values contains target.
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
 }
 
 // applySettings copies the present payload fields onto cfg.

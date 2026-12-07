@@ -143,6 +143,16 @@ func TestExtractBody(t *testing.T) {
 			want: "",
 		},
 		{
+			name: "unterminated style is dropped",
+			raw:  "Content-Type: text/html; charset=utf-8\r\n\r\n<style>p{color:red}",
+			want: "",
+		},
+		{
+			name: "text after a closed style survives",
+			raw:  "Content-Type: text/html; charset=utf-8\r\n\r\n<style>p{color:red}</style><p>hello</p>",
+			want: "hello",
+		},
+		{
 			name: "attachment only",
 			raw:  "Content-Type: application/pdf\r\n\r\nbinary",
 			want: "",

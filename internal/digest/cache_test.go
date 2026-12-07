@@ -90,8 +90,8 @@ func TestPrivateModeHidesBodyFromPrompt(t *testing.T) {
 		Body: "Секретный текст письма.",
 	}}
 	service.classifyPage(context.Background(), messages, "", RunOptions{BatchSize: 8, Private: true}, false)
-	if len(bodies) != 1 || bodies[0] != "" {
-		t.Fatalf("private prompt bodies = %q, want empty", bodies)
+	if len(bodies) != 1 || bodies[0] != HiddenBody {
+		t.Fatalf("private prompt bodies = %q, want the privacy marker %q", bodies, HiddenBody)
 	}
 	service.classifyPage(context.Background(), messages, "", RunOptions{BatchSize: 8}, false)
 	if len(bodies) != 1 || bodies[0] != "Секретный текст письма." {

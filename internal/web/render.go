@@ -310,13 +310,20 @@ func RenderSettingsWithProblem(cfg config.Config, instructions, contract string,
 		})
 	}
 	privateDefault := providerErr == nil && provider.Public
-	privacyWarning := false
+	privacyEmails := make([]string, 0, len(normalized.Accounts))
 	if privateDefault {
 		for _, item := range normalized.Accounts {
 			if !item.PrivateMode {
-				privacyWarning = true
-				break
+				privacyEmails = append(privacyEmails, item.Email)
 			}
+		}
+	}
+	privacyWarning := len(privacyEmails) > 0
+	privacyActive := false
+	for _, item := range privacyEmails {
+		if item == account.Email {
+			privacyActive = true
+			break
 		}
 	}
 	privateMode := account.PrivateMode
@@ -390,6 +397,8 @@ func RenderSettingsWithProblem(cfg config.Config, instructions, contract string,
 		ProviderPublic:     providerPublic,
 		ProviderNote:       providerNote,
 		PrivacyWarning:     privacyWarning,
+		PrivacyEmails:      strings.Join(privacyEmails, ", "),
+		PrivacyActive:      privacyActive,
 		PrivateDefault:     privateDefault,
 		DaysBack:           daysBack,
 		MaxEmails:          limit,

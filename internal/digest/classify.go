@@ -88,11 +88,18 @@ func (s *Service) classifyPage(
 	return items, sources, tokens, cost
 }
 
-// redactBodies returns copies without bodies for the model prompt.
+// HiddenBody replaces a message body when private mode keeps it local.
+//
+// The model must see that the text exists but is withheld by a setting, so it
+// does not treat privacy as an empty or unreadable letter and lower the
+// importance. The prompt contract explains this marker.
+const HiddenBody = "[тело письма скрыто приватным режимом]"
+
+// redactBodies returns copies with a privacy marker instead of the body.
 func redactBodies(messages []domain.Message) []domain.Message {
 	redacted := make([]domain.Message, len(messages))
 	for i, message := range messages {
-		message.Body = ""
+		message.Body = HiddenBody
 		redacted[i] = message
 	}
 	return redacted

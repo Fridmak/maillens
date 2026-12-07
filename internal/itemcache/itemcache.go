@@ -20,6 +20,18 @@ import (
 // maxEntries bounds the cache; the oldest entries are dropped first.
 const maxEntries = 2000
 
+// formatVersion is bumped whenever a cached answer must not be reused after a
+// rule change: a file written by another version is ignored as a whole. Version
+// 2 carries the rules that stop marking privacy-hidden mail as low.
+const formatVersion = 2
+
+// cacheFile is the on-disk shape shared by Open and Flush.
+type cacheFile struct {
+	Version int                    `json:"version"`
+	Order   []string               `json:"order"`
+	Items   map[string]domain.Item `json:"items"`
+}
+
 // Store is a small persistent cache safe for concurrent use.
 type Store struct {
 	mu    sync.Mutex
@@ -39,12 +51,12 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return store, fmt.Errorf("itemcache: read: %w", err)
 	}
-	var file struct {
-		Order []string               `json:"order"`
-		Items map[string]domain.Item `json:"items"`
-	}
+	var file cacheFile
 	if err := json.Unmarshal(payload, &file); err != nil {
 		return store, fmt.Errorf("itemcache: parse: %w", err)
+	}
+	if file.Version != formatVersion {
+		return store, nil
 	}
 	for _, id := range file.Order {
 		if item, ok := file.Items[id]; ok {
@@ -90,10 +102,7 @@ func (s *Store) Flush() error {
 	if !s.dirty {
 		return nil
 	}
-	payload, err := json.Marshal(struct {
-		Order []string               `json:"order"`
-		Items map[string]domain.Item `json:"items"`
-	}{Order: s.order, Items: s.items})
+	payload, err := json.Marshal(cacheFile{Version: formatVersion, Order: s.order, Items: s.items})
 	if err != nil {
 		return fmt.Errorf("itemcache: encode: %w", err)
 	}

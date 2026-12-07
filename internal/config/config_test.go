@@ -24,8 +24,8 @@ func TestDefault(t *testing.T) {
 	if cfg.MaxEmails != 10 {
 		t.Errorf("MaxEmails = %d, want 10", cfg.MaxEmails)
 	}
-	if cfg.BodyChars != 1400 {
-		t.Errorf("BodyChars = %d, want 1400", cfg.BodyChars)
+	if cfg.BodyChars != 4000 {
+		t.Errorf("BodyChars = %d, want 4000", cfg.BodyChars)
 	}
 	if cfg.MinIntervalMinutes != 240 {
 		t.Errorf("MinIntervalMinutes = %d, want 240", cfg.MinIntervalMinutes)

@@ -287,7 +287,26 @@ func htmlToText(markup string) string {
 	}
 	markup = scriptPattern.ReplaceAllString(markup, " ")
 	markup = stylePattern.ReplaceAllString(markup, " ")
+	markup = dropUnterminated(markup, "style")
+	markup = dropUnterminated(markup, "script")
 	markup = commentPattern.ReplaceAllString(markup, " ")
 	markup = tagPattern.ReplaceAllString(markup, " ")
 	return normalizeSpace(html.UnescapeString(markup))
+}
+
+// dropUnterminated removes a style or script block without its closing tag.
+//
+// A partial fetch can end in the middle of the head, and the closing tag then
+// never arrives. The regular expressions keep the whole stylesheet as text in
+// that case, so everything from the opening tag is dropped instead.
+func dropUnterminated(markup, tag string) string {
+	lower := strings.ToLower(markup)
+	open := strings.Index(lower, "<"+tag)
+	if open < 0 {
+		return markup
+	}
+	if strings.Contains(lower[open:], "</"+tag) {
+		return markup
+	}
+	return markup[:open]
 }

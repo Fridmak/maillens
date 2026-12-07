@@ -403,6 +403,14 @@ const settingsScript = `
       const privacyWarning = document.getElementById('privacy-warning');
       if (privacyWarning && typeof data.privacy_warning === 'boolean') {
         privacyWarning.hidden = !data.privacy_warning;
+        const emails = document.getElementById('privacy-emails');
+        if (emails && Array.isArray(data.privacy_emails)) {
+          emails.textContent = data.privacy_emails.join(', ');
+        }
+        const actions = privacyWarning.querySelector('.notice-actions');
+        if (actions && typeof data.privacy_active === 'boolean') {
+          actions.hidden = !data.privacy_active;
+        }
       }
       if (secretProblem && typeof data.secret_problem === 'string') {
         secretProblem.textContent = data.secret_problem;

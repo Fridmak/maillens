@@ -94,7 +94,7 @@ func (s *fakeServer) writeFetch(sequence int, uid, descriptor string, payload []
 func fetchScript(server *fakeServer, uid string, headers, body []byte) {
 	server.expectCommand(fmt.Sprintf("a1 UID FETCH %s (X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])", uid))
 	server.writeFetch(1, uid, "BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)]", headers, "a1")
-	server.expectCommand(fmt.Sprintf("a2 UID FETCH %s (BODY.PEEK[]<0.20000>)", uid))
+	server.expectCommand(fmt.Sprintf("a2 UID FETCH %s (BODY.PEEK[]<0.131072>)", uid))
 	server.writeFetch(1, uid, "BODY[]<0>", body, "a2")
 }
 
@@ -478,7 +478,7 @@ func TestFetchFallsBackWithoutGmailExtension(t *testing.T) {
 		server.write("a1 NO unsupported fetch item\r\n")
 		server.expectCommand("a2 UID FETCH 15 (BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
 		server.writeFetch(1, "15", "BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)]", headers, "a2")
-		server.expectCommand("a3 UID FETCH 15 (BODY.PEEK[]<0.20000>)")
+		server.expectCommand("a3 UID FETCH 15 (BODY.PEEK[]<0.131072>)")
 		server.writeFetch(1, "15", "BODY[]<0>", body, "a3")
 	})
 	message, err := client.Fetch(context.Background(), "15")
@@ -499,7 +499,7 @@ func TestFetchUsesGmailMessageID(t *testing.T) {
 	runScript(t, server, func() {
 		server.expectCommand("a1 UID FETCH 16 (X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
 		server.writeFetch(1, "16", "X-GM-MSGID 1278455344230334865 BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)]", headers, "a1")
-		server.expectCommand("a2 UID FETCH 16 (BODY.PEEK[]<0.20000>)")
+		server.expectCommand("a2 UID FETCH 16 (BODY.PEEK[]<0.131072>)")
 		server.writeFetch(1, "16", "BODY[]<0>", body, "a2")
 	})
 	message, err := client.Fetch(context.Background(), "16")
@@ -530,7 +530,7 @@ func TestFetchBodyServerError(t *testing.T) {
 	runScript(t, server, func() {
 		server.expectCommand("a1 UID FETCH 13 (X-GM-MSGID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])")
 		server.writeFetch(1, "13", "BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)]", []byte("Subject: x\r\n\r\n"), "a1")
-		server.expectCommand("a2 UID FETCH 13 (BODY.PEEK[]<0.20000>)")
+		server.expectCommand("a2 UID FETCH 13 (BODY.PEEK[]<0.131072>)")
 		server.write("a2 NO body unavailable\r\n")
 	})
 	_, err := client.Fetch(context.Background(), "13")

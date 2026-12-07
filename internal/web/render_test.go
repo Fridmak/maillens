@@ -526,7 +526,24 @@ func TestRenderSettingsPrivacyWarning(t *testing.T) {
 		t.Fatal("the privacy notice has no action")
 	}
 
+	// A second mailbox without private mode must be named in the notice, and
+	// the action must disappear because the visible mailbox is already private.
 	cfg.Accounts[0].PrivateMode = true
+	cfg.Accounts = append(cfg.Accounts, config.Account{
+		ID: "acc-two", Email: "second@example.com", IMAPHost: "imap.gmail.com", Enabled: true,
+	})
+	mixed := RenderSettings(cfg, "", "", false, false, "")
+	if !strings.Contains(mixed, "second@example.com") {
+		t.Fatal("the privacy notice must name the mailbox without private mode")
+	}
+	if strings.Contains(mixed, ">user@example.com — приватный режим выключен") {
+		t.Fatal("the privacy notice blames the active mailbox that is already private")
+	}
+	if !strings.Contains(mixed, `class="notice-actions" hidden`) {
+		t.Fatal("the privacy action must be hidden when the active mailbox is private")
+	}
+
+	cfg.Accounts = cfg.Accounts[:1]
 	private := RenderSettings(cfg, "", "", false, false, "")
 	if !strings.Contains(private, `id="privacy-warning" role="note" hidden`) {
 		t.Fatal("the privacy warning must be hidden when every mailbox is private")

@@ -33,8 +33,8 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
         <div class="notice notice-privacy" id="privacy-warning" role="note"{{if not .PrivacyWarning}} hidden{{end}}>
           {{icon "alert"}}
           <div class="notice-body">
-            <p><b>{{.Email}} — приватный режим выключен, активен публичный провайдер.</b> В публичный сервис уйдёт тело писем этого ящика. Включите приватный режим или выберите локального провайдера.</p>
-            <div class="notice-actions">
+            <p><b id="privacy-emails">{{.PrivacyEmails}}</b> — приватный режим выключен, активен публичный провайдер. В публичный сервис уйдёт тело писем этих ящиков. Включите приватный режим или выберите локального провайдера.</p>
+            <div class="notice-actions"{{if not .PrivacyActive}} hidden{{end}}>
               <button class="btn" type="button" id="enable-private">Включить приватный режим</button>
             </div>
           </div>

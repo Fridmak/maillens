@@ -30,8 +30,10 @@ const (
 	defaultPort = 993
 	// maxLiteralBytes protects the reader from an oversized server literal.
 	maxLiteralBytes = 1 << 20
-	// maxBodyBytes mirrors the partial fetch requested in Fetch.
-	maxBodyBytes = 20000
+	// maxBodyBytes bounds one partial body fetch. Marketing mail often hides
+	// the real text behind a long style block, so the window must cover the
+	// HTML part; the text sent to the model is cut later by body_chars.
+	maxBodyBytes = 131072
 )
 
 // Options configures a Gmail IMAP connection.
@@ -219,10 +221,10 @@ func (c *Client) SearchUnseenSince(ctx context.Context, since time.Time) ([]stri
 
 // Fetch returns one message with decoded headers and a readable body.
 //
-// The body is requested with BODY.PEEK[]<0.20000>, so the server sends at most
-// 20000 bytes and the message stays unread. Headers come from a separate
-// BODY.PEEK[HEADER.FIELDS ...] request. The returned body is whitespace
-// normalized but not shortened further.
+// The body is requested with BODY.PEEK[]<0.131072>, so the server sends at
+// most maxBodyBytes and the message stays unread. Headers come from a
+// separate BODY.PEEK[HEADER.FIELDS ...] request. The returned body is
+// whitespace normalized but not shortened further.
 func (c *Client) Fetch(ctx context.Context, uid string) (domain.Message, error) {
 	var message domain.Message
 	if !isDigits(uid) {
@@ -241,7 +243,7 @@ func (c *Client) Fetch(ctx context.Context, uid string) (domain.Message, error) 
 	if err != nil {
 		return message, fmt.Errorf("imap: fetch %s: %w", uid, err)
 	}
-	bodyCommand := fmt.Sprintf("UID FETCH %s (BODY.PEEK[]<0.20000>)", uid)
+	bodyCommand := fmt.Sprintf("UID FETCH %s (BODY.PEEK[]<0.%d>)", uid, maxBodyBytes)
 	bodyData, _, err := c.fetchLiteral(ctx, bodyCommand)
 	if err != nil {
 		return message, fmt.Errorf("imap: fetch %s: %w", uid, err)

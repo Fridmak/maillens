@@ -20,10 +20,15 @@ func TestContract(t *testing.T) {
 		"высокая", "средняя", "низкая",
 		"до 220 символов", "до 100 символов",
 		"без null", "двойные кавычки",
+		"скрыто приватным режимом",
+		"не повод занижать",
 	} {
 		if !strings.Contains(Contract, want) {
 			t.Errorf("Contract does not contain %q", want)
 		}
+	}
+	if strings.Contains(Contract, `importance "низкая", summary "неясно"`) {
+		t.Error("Contract still tells the model to mark an unclear letter as low")
 	}
 	if strings.Contains(Contract, ">100") || strings.Contains(Contract, "120 символов") {
 		t.Errorf("Contract still carries the old action limit:\n%s", Contract)

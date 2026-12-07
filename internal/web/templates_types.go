@@ -194,6 +194,8 @@ type settingsPage struct {
 	ProviderPublic     bool
 	ProviderNote       string
 	PrivacyWarning     bool
+	PrivacyEmails      string
+	PrivacyActive      bool
 	PrivateDefault     bool
 	DaysBack           int
 	MaxEmails          int
