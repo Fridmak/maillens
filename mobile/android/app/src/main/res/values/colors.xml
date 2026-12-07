@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="page_background">#F4F6F9</color>
-    <color name="brand_blue">#2563EB</color>
+    <color name="page_background">#E8E5D9</color>
+    <color name="brand_ink">#12150F</color>
+    <color name="brand_paper">#F7F4EB</color>
+    <color name="brand_brass">#C6A15B</color>
+    <color name="brand_blue">#C6A15B</color>
 </resources>

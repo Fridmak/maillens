@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Fridmak/maillens/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Fridmak/maillens/actions/workflows/ci.yml)
 [![Android APK](https://github.com/Fridmak/maillens/actions/workflows/android.yml/badge.svg?branch=main)](https://github.com/Fridmak/maillens/actions/workflows/android.yml)
-[![Release](https://img.shields.io/badge/release-2.0.1-blue)](https://github.com/Fridmak/maillens/releases)
+[![Release](https://img.shields.io/badge/release-2.0.2-blue)](https://github.com/Fridmak/maillens/releases)
 [![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android%20%7C%20Linux-informational)](#установка)
 

@@ -494,6 +494,8 @@ func newCardViewAt(item domain.Item, p Presenter) cardView {
 		link = gmailLink(item.MessageID, subject)
 	}
 	summary := strings.TrimSpace(item.Summary)
+	domain := domainOf(from.Email)
+	showDomain := domain != "" && !strings.Contains(from.Name, "@") && !strings.EqualFold(domain, from.Name)
 	return cardView{
 		UID:         item.UID,
 		Level:       level,
@@ -501,7 +503,8 @@ func newCardViewAt(item domain.Item, p Presenter) cardView {
 		Subject:     subject,
 		SenderName:  from.Name,
 		SenderEmail: from.Email,
-		Domain:      domainOf(from.Email),
+		Domain:      domain,
+		ShowDomain:  showDomain,
 		Category:    string(item.Category),
 		Summary:     summary,
 		Action:      action,

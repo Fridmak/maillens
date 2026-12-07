@@ -14,7 +14,7 @@ const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="
       <time class="entry-time-inline" datetime="{{.DateTimeISO}}" title="{{.DateFull}}">{{.TimeLabel}}</time>
       <span class="entry-sender">
         <span class="entry-from">{{.SenderName}}</span>
-        {{if and .Domain (ne .Domain .SenderName)}}<span class="entry-domain" title="{{.SenderEmail}}">{{.Domain}}</span>{{end}}
+        {{if .ShowDomain}}<span class="entry-domain" title="{{.SenderEmail}}">{{.Domain}}</span>{{end}}
       </span>
       <span class="entry-cat-inline">{{.Category}}</span>
       <span class="entry-flag">{{.Badge}}</span>

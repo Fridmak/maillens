@@ -185,7 +185,9 @@
       ? '<button class="entry-read" type="button" data-uid="' + esc(item.uid) + '"' +
         ' aria-label="Пометить прочитанным: ' + esc(item.subject) + '">Прочитано</button>'
       : '';
-    var domainHtml = domain
+    var showDomain = domain && sender.name.indexOf('@') === -1 &&
+      domain.toLowerCase() !== sender.name.toLowerCase();
+    var domainHtml = showDomain
       ? '<span class="entry-domain" title="' + esc(sender.email) + '">' + esc(domain) + '</span>'
       : '';
     var summary = item.summary

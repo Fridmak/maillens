@@ -58,10 +58,13 @@ type cardView struct {
 	SenderName  string
 	SenderEmail string
 	Domain      string
-	Category    string
-	Summary     string
-	Action      string
-	HasAction   bool
+	// ShowDomain hides a domain that repeats the sender name or is already
+	// contained in an email-shaped display name.
+	ShowDomain bool
+	Category   string
+	Summary    string
+	Action     string
+	HasAction  bool
 	// TimeLabel is the clock time for today and a short date otherwise.
 	TimeLabel   string
 	DateHuman   string

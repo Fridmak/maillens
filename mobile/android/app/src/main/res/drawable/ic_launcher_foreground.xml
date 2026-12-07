@@ -4,17 +4,38 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M27,34h54v40h-54z" />
+    <!-- The second sheet is only an edge: a stack without a heavy block. -->
     <path
         android:fillColor="@android:color/transparent"
-        android:pathData="M30,39 L54,57 L78,39"
-        android:strokeColor="@color/brand_blue"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:strokeWidth="5" />
+        android:strokeColor="@color/brand_brass"
+        android:strokeWidth="1.6"
+        android:pathData="M40,36 H78 Q81,36 81,39 V81 Q81,84 78,84 H40 Q37,84 37,81 V39 Q37,36 40,36 Z" />
+    <!-- Front sheet. -->
     <path
-        android:fillColor="#DC2626"
-        android:pathData="M81,27m-9,0a9,9 0 1,0 18,0a9,9 0 1,0 -18,0" />
+        android:fillColor="@color/brand_paper"
+        android:pathData="M31,30 H70 Q73,30 73,33 V78 Q73,81 70,81 H31 Q28,81 28,78 V33 Q28,30 31,30 Z" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="@color/brand_ink"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:pathData="M36,44 H64" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="@color/brand_ink"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:pathData="M36,52 H64" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="@color/brand_ink"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:pathData="M36,60 H55" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="@color/brand_brass"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:pathData="M36,69 H49" />
 </vector>

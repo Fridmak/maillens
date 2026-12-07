@@ -308,6 +308,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /assets/fonts/{name}", s.handleFont)
 	mux.HandleFunc("GET /assets/icon-192.png", s.handleIcon)
 	mux.HandleFunc("GET /assets/icon-512.png", s.handleIcon)
+	mux.HandleFunc("GET /assets/icon-1024.png", s.handleIcon)
 	mux.HandleFunc("GET /assets/icon-maskable-512.png", s.handleIcon)
 	mux.HandleFunc("GET /manifest.webmanifest", s.handleManifest)
 	mux.HandleFunc("GET /sw.js", s.handleServiceWorker)

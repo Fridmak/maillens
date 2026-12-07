@@ -1082,7 +1082,7 @@ func TestAssetsAndHealth(t *testing.T) {
 		!strings.Contains(worker.Body.String(), "addEventListener('fetch'") {
 		t.Fatalf("service worker: %d", worker.Code)
 	}
-	for _, path := range []string{"/assets/icon-192.png", "/assets/icon-512.png", "/assets/icon-maskable-512.png"} {
+	for _, path := range []string{"/assets/icon-192.png", "/assets/icon-512.png", "/assets/icon-1024.png", "/assets/icon-maskable-512.png"} {
 		icon := do(t, server, http.MethodGet, path, "", nil)
 		if icon.Code != http.StatusOK || !strings.HasPrefix(icon.Body.String(), "\x89PNG") {
 			t.Fatalf("%s: %d", path, icon.Code)

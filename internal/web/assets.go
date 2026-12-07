@@ -39,6 +39,9 @@ var icon192PNG []byte
 //go:embed assets/icon-512.png
 var icon512PNG []byte
 
+//go:embed assets/icon-1024.png
+var icon1024PNG []byte
+
 //go:embed assets/icon-maskable-512.png
 var iconMaskablePNG []byte
 
@@ -70,6 +73,9 @@ func Icon192() []byte { return cloneBytes(icon192PNG) }
 // Icon512 returns the 512x512 PNG icon.
 func Icon512() []byte { return cloneBytes(icon512PNG) }
 
+// Icon1024 returns the 1024x1024 PNG icon used by high-density launchers.
+func Icon1024() []byte { return cloneBytes(icon1024PNG) }
+
 // IconMaskable returns the 512x512 maskable PNG icon.
 func IconMaskable() []byte { return cloneBytes(iconMaskablePNG) }
 
@@ -80,11 +86,13 @@ func cloneBytes(value []byte) []byte {
 	return out
 }
 
-// faviconSVG is the ink-and-brass lens mark, matching the sidebar glyph.
+// faviconSVG is the ink-and-paper digest mark, matching the sidebar glyph.
 const faviconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">` +
 	`<rect width="64" height="64" rx="14" fill="#12150f"/>` +
-	`<circle cx="30" cy="32" r="19" fill="none" stroke="#c6a15b" stroke-width="5"/>` +
-	`<path d="M30 13v38" stroke="#e6e2d3" stroke-width="4" stroke-linecap="round"/>` +
+	`<rect x="21" y="17" width="30" height="36" rx="4" fill="none" stroke="#c6a15b" stroke-width="2"/>` +
+	`<rect x="17" y="13" width="30" height="36" rx="4" fill="#f7f4eb"/>` +
+	`<path d="M23 22h18M23 29h18M23 36h11" stroke="#181c15" stroke-width="2.2" stroke-linecap="round"/>` +
+	`<path d="M23 42h10" stroke="#c6a15b" stroke-width="2.2" stroke-linecap="round"/>` +
 	`</svg>`
 
 // faviconDataURI is the favicon as a data URI for the link element.
@@ -95,8 +103,9 @@ var faviconDataURI = template.URL("data:image/svg+xml;base64," + base64.StdEncod
 // The icon set is inline SVG: no icon font, no network request. Every glyph
 // uses currentColor and a 1.6 stroke so the CSS color and size win.
 const (
-	iconBrand = `<svg viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true">` +
-		`<circle cx="10" cy="11" r="6.4"/><path d="M10 4.6v12.8"/></svg>`
+	iconBrand = `<svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true">` +
+		`<rect x="5" y="3.5" width="12" height="15" rx="1.5"/>` +
+		`<path d="M8 8h6M8 11h6M8 14h3.5" stroke-linecap="round"/></svg>`
 
 	iconDigest = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">` +
 		`<path d="M4 5.5h16M4 12h16M4 18.5h10"/></svg>`

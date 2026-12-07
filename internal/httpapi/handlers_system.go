@@ -65,6 +65,8 @@ func (s *Server) handleIcon(w http.ResponseWriter, r *http.Request) {
 		payload = web.Icon192()
 	case "/assets/icon-512.png":
 		payload = web.Icon512()
+	case "/assets/icon-1024.png":
+		payload = web.Icon1024()
 	case "/assets/icon-maskable-512.png":
 		payload = web.IconMaskable()
 	default:
