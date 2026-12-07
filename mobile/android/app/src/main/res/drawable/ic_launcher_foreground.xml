@@ -4,38 +4,33 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- The second sheet is only an edge: a stack without a heavy block. -->
-    <path
-        android:fillColor="@android:color/transparent"
-        android:strokeColor="@color/brand_brass"
-        android:strokeWidth="1.6"
-        android:pathData="M40,36 H78 Q81,36 81,39 V81 Q81,84 78,84 H40 Q37,84 37,81 V39 Q37,36 40,36 Z" />
-    <!-- Front sheet. -->
+    <!-- One large sheet and three thick rules. At a 48 dp launcher cell the
+         thin back edge of the full mark would disappear, so it is omitted. -->
     <path
         android:fillColor="@color/brand_paper"
-        android:pathData="M31,30 H70 Q73,30 73,33 V78 Q73,81 70,81 H31 Q28,81 28,78 V33 Q28,30 31,30 Z" />
+        android:pathData="M31,29 H75 Q78,29 78,32 V75 Q78,78 75,78 H31 Q28,78 28,75 V32 Q28,29 31,29 Z" />
     <path
         android:fillColor="@android:color/transparent"
         android:strokeColor="@color/brand_ink"
-        android:strokeWidth="2.6"
+        android:strokeWidth="3.2"
         android:strokeLineCap="round"
-        android:pathData="M36,44 H64" />
+        android:pathData="M36,42 H69" />
     <path
         android:fillColor="@android:color/transparent"
         android:strokeColor="@color/brand_ink"
-        android:strokeWidth="2.6"
+        android:strokeWidth="3.2"
         android:strokeLineCap="round"
-        android:pathData="M36,52 H64" />
+        android:pathData="M36,52 H69" />
     <path
         android:fillColor="@android:color/transparent"
         android:strokeColor="@color/brand_ink"
-        android:strokeWidth="2.6"
+        android:strokeWidth="3.2"
         android:strokeLineCap="round"
-        android:pathData="M36,60 H55" />
+        android:pathData="M36,62 H57" />
     <path
         android:fillColor="@android:color/transparent"
         android:strokeColor="@color/brand_brass"
-        android:strokeWidth="2.6"
+        android:strokeWidth="3.2"
         android:strokeLineCap="round"
-        android:pathData="M36,69 H49" />
+        android:pathData="M36,72 H50" />
 </vector>

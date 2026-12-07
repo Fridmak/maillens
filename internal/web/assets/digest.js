@@ -169,9 +169,70 @@
   var readAllCount = document.getElementById('readAllCount');
   var liveStatus = document.getElementById('liveStatus');
   var retryButton = document.getElementById('retryDigest');
+  var detailSheet = document.getElementById('detailSheet');
+  var detailMeta = document.getElementById('detailMeta');
+  var detailTitle = document.getElementById('detailTitle');
+  var detailSummary = document.getElementById('detailSummary');
+  var detailAction = document.getElementById('detailAction');
+  var detailActionText = document.getElementById('detailActionText');
+  var detailGmail = document.getElementById('detailGmail');
+  var detailRead = document.getElementById('detailRead');
+  var detailClose = document.querySelector('[data-detail-close]');
   var toast = typeof window.MailLensToast === 'function'
     ? window.MailLensToast
     : function () { /* the shared shell always defines it */ };
+
+  // openDetail fills the native dialog from the card DOM. The card already
+  // contains the AI summary and action, so grid view does not need a second
+  // data path or a round trip.
+  function openDetail(card) {
+    if (!detailSheet || !card) return;
+    var from = card.querySelector('.entry-from');
+    var category = card.querySelector('.entry-cat');
+    var flag = card.querySelector('.entry-flag');
+    var title = card.querySelector('.entry-title');
+    var summary = card.querySelector('.entry-summary');
+    var action = card.querySelector('.entry-action');
+    var gmail = card.querySelector('.entry-gmail');
+    var read = card.querySelector('.entry-read');
+
+    var meta = [];
+    if (from) meta.push(from.textContent.trim());
+    if (category) meta.push(category.textContent.trim());
+    if (flag) meta.push(flag.textContent.trim());
+    detailMeta.textContent = meta.join(' · ');
+    detailTitle.textContent = title ? title.textContent : '';
+    detailSummary.textContent = summary && summary.textContent.trim()
+      ? summary.textContent
+      : 'Модель не оставила описания для этого письма.';
+    if (action && action.textContent.trim()) {
+      detailAction.hidden = false;
+      detailActionText.textContent = action.textContent.trim();
+    } else {
+      detailAction.hidden = true;
+    }
+    detailGmail.href = gmail ? gmail.href : '#';
+    if (read && read.getAttribute('data-uid')) {
+      detailRead.hidden = false;
+      detailRead.setAttribute('data-uid', read.getAttribute('data-uid'));
+      detailRead.disabled = false;
+    } else {
+      detailRead.hidden = true;
+      detailRead.removeAttribute('data-uid');
+    }
+    if (typeof detailSheet.showModal === 'function') {
+      detailSheet.showModal();
+    } else {
+      detailSheet.setAttribute('open', '');
+    }
+    if (detailClose) detailClose.focus();
+  }
+
+  function closeDetail() {
+    if (!detailSheet) return;
+    if (typeof detailSheet.close === 'function') detailSheet.close();
+    else detailSheet.removeAttribute('open');
+  }
 
   function entryHtml(item) {
     var sender = parseFrom(item.from);
@@ -212,6 +273,10 @@
         '<h2 class="entry-title">' + esc(item.subject) + '</h2>' +
         '<div class="entry-main">' + summary +
           '<div class="entry-actions">' + action +
+            '<button class="entry-detail" type="button" aria-label="Показать описание: ' + esc(item.subject) + '">' +
+            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">' +
+            '<circle cx="12" cy="12" r="8.5"></circle><path d="M12 8.2v.2M12 11v5"></path></svg>' +
+            '<span class="detail-label">Описание</span></button>' +
             '<a class="entry-gmail" href="' + esc(safeLink(item.link)) + '" target="_blank" rel="noopener"' +
             ' aria-label="Открыть в Gmail: ' + esc(item.subject) + '">' +
             '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">' +
@@ -613,10 +678,38 @@
 
   if (list) {
     list.addEventListener('click', function (event) {
+      var detail = event.target.closest('.entry-detail');
+      if (detail) {
+        event.preventDefault();
+        openDetail(detail.closest('.entry'));
+        return;
+      }
       var button = event.target.closest('.entry-read');
-      if (!button) return;
-      event.preventDefault();
-      markRead(button);
+      if (button) {
+        event.preventDefault();
+        markRead(button);
+        return;
+      }
+      // In grid view the summary is hidden, so a tap on the card opens the
+      // same description sheet. Links and buttons keep their own action.
+      if (document.body.getAttribute('data-view') !== 'grid') return;
+      if (event.target.closest('a, button')) return;
+      var card = event.target.closest('.entry');
+      if (card) openDetail(card);
+    });
+  }
+
+  if (detailClose) detailClose.addEventListener('click', closeDetail);
+  if (detailSheet) {
+    detailSheet.addEventListener('click', function (event) {
+      if (event.target === detailSheet) closeDetail();
+    });
+  }
+  if (detailRead) {
+    detailRead.addEventListener('click', function () {
+      var uid = detailRead.getAttribute('data-uid');
+      closeDetail();
+      if (uid) markRead(detailRead);
     });
   }
 

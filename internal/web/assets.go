@@ -89,10 +89,9 @@ func cloneBytes(value []byte) []byte {
 // faviconSVG is the ink-and-paper digest mark, matching the sidebar glyph.
 const faviconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">` +
 	`<rect width="64" height="64" rx="14" fill="#12150f"/>` +
-	`<rect x="21" y="17" width="30" height="36" rx="4" fill="none" stroke="#c6a15b" stroke-width="2"/>` +
-	`<rect x="17" y="13" width="30" height="36" rx="4" fill="#f7f4eb"/>` +
-	`<path d="M23 22h18M23 29h18M23 36h11" stroke="#181c15" stroke-width="2.2" stroke-linecap="round"/>` +
-	`<path d="M23 42h10" stroke="#c6a15b" stroke-width="2.2" stroke-linecap="round"/>` +
+	`<rect x="17" y="13" width="30" height="38" rx="4" fill="#f7f4eb"/>` +
+	`<path d="M23 22h18M23 30h18M23 38h12" stroke="#181c15" stroke-width="3" stroke-linecap="round"/>` +
+	`<path d="M23 46h10" stroke="#c6a15b" stroke-width="3" stroke-linecap="round"/>` +
 	`</svg>`
 
 // faviconDataURI is the favicon as a data URI for the link element.

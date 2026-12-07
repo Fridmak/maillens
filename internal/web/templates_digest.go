@@ -24,6 +24,7 @@ const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="
       {{if .Summary}}<p class="entry-summary">{{.Summary}}</p>{{end}}
       <div class="entry-actions">
         {{if .HasAction}}<a class="entry-action" href="{{.Link}}" target="_blank" rel="noopener">{{.Action}}</a>{{end}}
+        <button class="entry-detail" type="button" aria-label="Показать описание: {{.Subject}}">{{icon "info"}}<span class="detail-label">Описание</span></button>
         <a class="entry-gmail" href="{{.Link}}" target="_blank" rel="noopener" aria-label="Открыть в Gmail: {{.Subject}}">{{icon "gmail"}}<span class="gmail-label">Открыть в Gmail</span></a>
         {{if .HasUID}}<button class="entry-read" type="button" data-uid="{{.UID}}" aria-label="Пометить прочитанным: {{.Subject}}">Прочитано</button>{{end}}
       </div>
@@ -161,6 +162,23 @@ const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="
     </main>
   </div>
 </div>
+
+<dialog class="detail-sheet" id="detailSheet" aria-labelledby="detailTitle">
+  <div class="detail-head">
+    <p class="detail-meta" id="detailMeta"></p>
+    <button class="detail-close" type="button" data-detail-close aria-label="Закрыть описание">×</button>
+  </div>
+  <h2 class="detail-title" id="detailTitle"></h2>
+  <p class="detail-summary" id="detailSummary"></p>
+  <div class="detail-action" id="detailAction" hidden>
+    <span>Что сделать</span>
+    <p id="detailActionText"></p>
+  </div>
+  <div class="detail-actions">
+    <a class="entry-gmail" id="detailGmail" href="#" target="_blank" rel="noopener">{{icon "gmail"}}<span>Открыть в Gmail</span></a>
+    <button class="entry-read" id="detailRead" type="button">Прочитано</button>
+  </div>
+</dialog>
 
 {{template "tabbar" .}}
 {{template "toast" .}}
