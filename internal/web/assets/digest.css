@@ -718,6 +718,21 @@ h1 {
   background: var(--accent);
   transition: width 300ms ease;
 }
+.verdict.is-running .verdict-line::after {
+  content: "";
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-left: 8px;
+  border: 2px solid var(--accent-soft);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  vertical-align: -2px;
+  animation: ml-spin 900ms linear infinite;
+}
+@keyframes ml-spin {
+  to { transform: rotate(360deg); }
+}
 .verdict.is-empty {
   border-left-color: var(--line-2);
 }
@@ -969,11 +984,14 @@ h1 {
   min-width: 0;
 }
 .entry-from {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-weight: 600;
   color: var(--text-2);
   letter-spacing: 0.01em;
   white-space: nowrap;
-  flex: none;
+  flex: 0 1 auto;
 }
 .entry-domain {
   color: var(--text-3);
@@ -1110,19 +1128,22 @@ h1 {
   font-weight: 600;
 }
 .state-card .state-actions {
-  margin-top: 10px;
+  margin-top: 12px;
   display: flex;
+  align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
-.state-card .btn {
+/* Only the quiet link loses its chrome; the primary run button keeps its
+   normal height, padding and fill. */
+.state-card .btn-quiet {
   padding: 0;
   border: 0;
   text-decoration: underline;
   text-decoration-color: var(--line-2);
   text-underline-offset: 3px;
 }
-.state-card .btn:hover {
+.state-card .btn-quiet:hover {
   background: none;
   text-decoration-color: var(--accent);
 }
@@ -1191,6 +1212,14 @@ h1 {
   background: var(--accent);
   transition: width 300ms ease;
 }
+.run-progress.is-indeterminate > span {
+  width: 35%;
+  animation: ml-slide 1.2s ease-in-out infinite;
+}
+@keyframes ml-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(320%); }
+}
 .run-note {
   margin-top: 6px;
   font-size: var(--fs-micro);
@@ -1211,14 +1240,22 @@ h1 {
 }
 [data-view="grid"] .entry {
   display: block;
-  padding: 8px 9px;
+  padding: 8px 9px 8px 7px;
   border: 1px solid var(--line-2);
+  border-left: 3px solid var(--line-2);
   border-radius: var(--r);
   background: var(--bg);
+}
+[data-view="grid"] .entry[data-priority="medium"] {
+  border-left-color: var(--accent);
+}
+[data-view="grid"] .entry[data-priority="high"] {
+  border-left-color: var(--err);
 }
 [data-view="grid"] .entry:hover,
 [data-view="grid"] .entry:focus-within {
   border-color: var(--accent);
+  border-left-color: var(--accent);
 }
 [data-view="grid"] .entry-when,
 [data-view="grid"] .entry-mark {
@@ -1263,31 +1300,47 @@ h1 {
   line-height: 1.3;
 }
 [data-view="grid"] .entry-from {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--fs-small);
 }
 [data-view="grid"] .entry-domain {
   display: inline;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--fs-micro);
 }
 [data-view="grid"] .entry-flag {
   grid-area: flag;
   margin: 0;
   padding: 0;
-  font-size: var(--fs-micro);
+  font-size: var(--fs-small);
+  font-weight: 600;
+  color: var(--text-2);
   white-space: nowrap;
 }
 [data-view="grid"] .entry-flag::before {
   content: "";
   display: inline-block;
-  width: 5px;
-  height: 5px;
-  margin-right: 5px;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
   border-radius: 50%;
   vertical-align: 1px;
   background: var(--line-2);
 }
+[data-view="grid"] .entry[data-priority="medium"] .entry-flag {
+  color: var(--accent);
+}
 [data-view="grid"] .entry[data-priority="medium"] .entry-flag::before {
   background: var(--accent);
+}
+[data-view="grid"] .entry[data-priority="high"] .entry-flag {
+  color: var(--err);
 }
 [data-view="grid"] .entry[data-priority="high"] .entry-flag::before {
   background: var(--err);
@@ -1399,7 +1452,9 @@ h1 {
   margin-top: 14px;
   border-top: 1px solid var(--line);
 }
-.ledger summary {
+/* Only the outer History summary is a flex row. The per-mail summaries use
+   .ledger-row and must stay a CSS grid with one fixed line per message. */
+.ledger > summary {
   display: flex;
   align-items: baseline;
   gap: 12px;
@@ -1411,10 +1466,10 @@ h1 {
   list-style: none;
   border-radius: 3px;
 }
-.ledger summary::-webkit-details-marker {
+.ledger > summary::-webkit-details-marker {
   display: none;
 }
-.ledger summary:hover {
+.ledger > summary:hover {
   color: var(--text);
 }
 .ledger-sum {
@@ -1471,9 +1526,10 @@ h1 {
 .ledger-row {
   display: grid;
   grid-template-columns: 8px minmax(0, 1fr) auto 46px;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
-  padding: 6px 0;
+  min-height: 40px;
+  padding: 8px 0;
   font-size: var(--fs-small);
   cursor: pointer;
   list-style: none;
@@ -2461,6 +2517,7 @@ body.model-open {
   .mobile-bar .brand {
     padding: 0;
     gap: 7px;
+    flex: none;
   }
   .mobile-bar .brand-name {
     font-size: 19px;
@@ -2468,11 +2525,103 @@ body.model-open {
   .mobile-bar .brand-tail {
     display: none;
   }
+  .mobile-account {
+    position: relative;
+    min-width: 0;
+    max-width: 140px;
+  }
+  .mobile-account summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 4px 6px;
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    list-style: none;
+    cursor: pointer;
+    color: var(--text-2);
+    font-size: var(--fs-micro);
+  }
+  .mobile-account summary::-webkit-details-marker {
+    display: none;
+  }
+  .mobile-account summary:hover,
+  .mobile-account[open] summary {
+    border-color: var(--line-2);
+    color: var(--text);
+  }
+  .mobile-account-mail {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 88px;
+  }
+  .mobile-account summary svg {
+    color: var(--text-3);
+    flex: none;
+  }
+  .mobile-account-list {
+    position: absolute;
+    top: calc(100% + 8px);
+    left: 0;
+    z-index: 50;
+    width: 270px;
+    max-width: calc(100vw - 36px);
+    padding: 6px;
+    background: var(--surface);
+    border: 1px solid var(--line-2);
+    border-radius: var(--r-lg);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  }
+  .mobile-account-item,
+  .mobile-account-add {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    padding: 8px;
+    border-radius: 3px;
+    font-size: var(--fs-small);
+    color: var(--text-2);
+  }
+  .mobile-account-item:hover,
+  .mobile-account-add:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .mobile-account-item.is-active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .mobile-account-item-mail {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mobile-account-lock {
+    margin-left: auto;
+    color: var(--text-3);
+    flex: none;
+  }
+  .mobile-account-add {
+    margin-top: 4px;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+    border-radius: 0 0 3px 3px;
+    color: var(--accent);
+  }
+  .mobile-account-add svg {
+    color: var(--accent);
+  }
   .mobile-actions {
     margin-left: auto;
     display: flex;
     align-items: center;
     gap: 6px;
+    flex: none;
   }
   .mobile-actions .theme-switch {
     border-color: var(--line);
@@ -2739,7 +2888,14 @@ body.model-open {
     padding: 16px 0 0;
     gap: 6px 12px;
   }
-  .ledger summary {
+  .state-card {
+    padding: 18px 0 10px;
+    max-width: none;
+  }
+  .state-card .state-actions {
+    align-items: center;
+  }
+  .ledger > summary {
     padding: 14px 0;
     gap: 8px;
   }
@@ -2882,6 +3038,12 @@ body.model-open {
   }
   .ledger-row {
     grid-template-columns: 8px minmax(0, 1fr) 40px;
+  }
+  .mobile-account {
+    max-width: 120px;
+  }
+  .mobile-account-mail {
+    max-width: 68px;
   }
 }
 

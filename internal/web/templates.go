@@ -113,6 +113,7 @@ if ('serviceWorker' in navigator && !/Android/i.test(navigator.userAgent)) {
     <span class="brand-glyph">{{icon "brand"}}</span>
     <span class="brand-name">MailLens</span>
   </a>
+  <div class="mobile-account-slot" id="mobile-account-slot"></div>
   <div class="mobile-actions">{{template "theme_switch" .}}</div>
 </div>{{end}}
 

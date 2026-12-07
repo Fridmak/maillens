@@ -87,11 +87,14 @@
     }
   }
 
-  var storedView = 'list';
+  // Grid is the default for a new device. An explicit list choice made with
+  // the switch is still respected.
+  var storedView = 'grid';
   try {
-    if (localStorage.getItem(VIEW_KEY) === 'grid') storedView = 'grid';
+    var savedView = localStorage.getItem(VIEW_KEY);
+    if (savedView === 'list' || savedView === 'grid') storedView = savedView;
   } catch (error) {
-    storedView = 'list';
+    storedView = 'grid';
   }
   setView(storedView);
 
@@ -101,13 +104,62 @@
     });
   }
 
+  // Close the mobile mailbox menu when the user taps outside it.
+  document.addEventListener('click', function (event) {
+    var menu = document.querySelector('.mobile-account');
+    if (menu && menu.open && !menu.contains(event.target)) menu.open = false;
+  });
+  document.addEventListener('keydown', function (event) {
+    if (event.key !== 'Escape') return;
+    var menu = document.querySelector('.mobile-account');
+    if (menu && menu.open) {
+      menu.open = false;
+      var summary = menu.querySelector('summary');
+      if (summary) summary.focus();
+    }
+  });
+
   /* ---------- Sidebar accounts ---------- */
 
   var accountsBox = document.getElementById('side-accounts');
+  var mobileAccountSlot = document.getElementById('mobile-account-slot');
 
   function initials(email) {
     var local = String(email || '').split('@')[0];
     return local.slice(0, 2).toLowerCase();
+  }
+
+  var iconChevron = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>';
+  var iconPlus = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>';
+
+  // renderMobileAccount builds the mailbox switcher shown in the mobile top
+  // bar. The sidebar is hidden below 900 px, so this is the only account
+  // selector on a phone.
+  function renderMobileAccount(accounts) {
+    if (!mobileAccountSlot) return;
+    var active = null;
+    accounts.forEach(function (account) {
+      if (account.active) active = account;
+    });
+    if (!active) return;
+    var html = '<details class="mobile-account">' +
+      '<summary aria-label="Выбрать почту: ' + escapeHTML(active.email) + '">' +
+      '<span class="account-mono" aria-hidden="true">' + initials(active.email) + '</span>' +
+      '<span class="mobile-account-mail" title="' + escapeHTML(active.email) + '">' + escapeHTML(active.email) + '</span>' +
+      iconChevron +
+      '</summary>' +
+      '<div class="mobile-account-list" role="menu" aria-label="Почты">';
+    accounts.forEach(function (account) {
+      html += '<a class="mobile-account-item' + (account.active ? ' is-active' : '') + '"' +
+        ' href="/open/' + encodeURIComponent(account.id || '') + '" role="menuitem"' +
+        (account.active ? ' aria-current="true"' : '') + '>' +
+        '<span class="account-mono" aria-hidden="true">' + initials(account.email) + '</span>' +
+        '<span class="mobile-account-item-mail" title="' + escapeHTML(account.email) + '">' + escapeHTML(account.email) + '</span>' +
+        '</a>';
+    });
+    html += '<a class="mobile-account-add" href="/settings#mail" role="menuitem">' + iconPlus + 'Добавить аккаунт</a>' +
+      '</div></details>';
+    mobileAccountSlot.innerHTML = html;
   }
 
   function renderAccounts(accounts) {
@@ -132,7 +184,8 @@
     });
   }
 
-  if (accountsBox && accountsBox.getAttribute('data-rendered') !== '1') {
+  var needsAccounts = (accountsBox && accountsBox.getAttribute('data-rendered') !== '1') || mobileAccountSlot;
+  if (needsAccounts) {
     fetch('/api/accounts', { cache: 'no-store' })
       .then(function (response) {
         return response.ok ? response.json() : null;
@@ -140,6 +193,7 @@
       .then(function (data) {
         if (!data || !Array.isArray(data.accounts) || !data.accounts.length) return;
         renderAccounts(data.accounts);
+        renderMobileAccount(data.accounts);
       })
       .catch(function () {
         /* the sidebar keeps the server-rendered list, if any */

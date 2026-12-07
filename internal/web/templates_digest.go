@@ -53,7 +53,7 @@ const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="
 <head>
 {{template "head" .}}
 </head>
-<body data-account="{{.AccountID}}">
+<body data-account="{{.AccountID}}" data-view="grid">
 <a class="skip" href="#main">Перейти к дайджесту</a>
 
 <div class="shell">
@@ -104,7 +104,7 @@ const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="
                 <span class="sr-only">Поиск по дайджесту: отправитель, тема, категория</span>
                 <input type="search" id="digest-search" placeholder="Найти письмо…" autocomplete="off" spellcheck="false">
               </label>
-              <button class="btn btn-quiet view-btn" type="button" id="view-toggle" aria-label="Показать сеткой" aria-pressed="false">
+              <button class="btn btn-quiet view-btn" type="button" id="view-toggle" aria-label="Показать списком" aria-pressed="true">
                 <span class="view-icon-grid">{{icon "grid"}}</span>
                 <span class="view-icon-list">{{icon "list"}}</span>
               </button>

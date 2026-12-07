@@ -387,6 +387,7 @@
     if (!verdict) return;
     verdict.classList.toggle('is-empty', mode === 'empty');
     verdict.classList.toggle('is-error', mode === 'error');
+    verdict.classList.toggle('is-running', mode === 'running');
     if (verdictLine) verdictLine.textContent = line;
     if (verdictNote) verdictNote.textContent = note;
     var showBar = mode === 'running';
@@ -418,7 +419,7 @@
           percent
         );
       } else {
-        setVerdict('Собираю дайджест', 'Ищу непрочитанные письма.', 'running', 0);
+        setVerdict('Собираю дайджест', 'Ищу непрочитанные письма. Обычно это занимает до минуты.', 'running', 0);
       }
       return;
     }

@@ -93,6 +93,16 @@
       button.textContent = value;
     }
     button.setAttribute('aria-label', value);
+
+    // The empty state has its own primary call to action. Keep its label and
+    // disabled state in sync with the compact toolbar controller instead of
+    // leaving a blank brass rectangle while the run is in progress.
+    var proxies = document.querySelectorAll('[data-run-proxy]');
+    for (var index = 0; index < proxies.length; index += 1) {
+      proxies[index].disabled = disabled;
+      proxies[index].textContent = value;
+      proxies[index].setAttribute('aria-busy', disabled ? 'true' : 'false');
+    }
   }
 
   function setOpen(visible) {
