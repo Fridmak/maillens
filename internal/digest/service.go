@@ -347,13 +347,6 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		if err := s.write(ctx, d, view, history, opts, opts.DryRun); err != nil {
 			return Result{}, err
 		}
-		if pageIndex == 0 && len(pages) > 1 && !opts.DryRun {
-			_ = s.deps.Notifier.Notify(
-				notificationTitle(opts.AccountEmail, len(all), countHigh(all)),
-				"Открыть дайджест",
-				opts.DigestURL,
-			)
-		}
 	}
 
 	fresh := all

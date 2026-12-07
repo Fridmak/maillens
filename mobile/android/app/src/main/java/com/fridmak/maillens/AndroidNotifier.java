@@ -7,21 +7,23 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 
-import java.util.concurrent.atomic.AtomicInteger;
-
 import mobile.Notifier;
 
 /**
  * Implements the Go notifier with Android system notifications.
  *
  * Go calls this from a background goroutine, so the class only touches
- * thread-safe framework APIs and keeps no mutable state besides an atomic
- * notification id.
+ * thread-safe framework APIs and keeps no mutable state.
  */
 final class AndroidNotifier implements Notifier {
+    /**
+     * One notification slot: a newer batch replaces the previous notification
+     * instead of stacking one entry per batch of a long check.
+     */
+    private static final int MAIL_ID = 100;
+
     private final Context context;
     private final NotificationManager manager;
-    private final AtomicInteger nextId = new AtomicInteger(100);
 
     /** Creates a notifier bound to the application context. */
     AndroidNotifier(Context context) {
@@ -35,7 +37,7 @@ final class AndroidNotifier implements Notifier {
             return;
         }
         try {
-            int id = nextId.incrementAndGet();
+            int id = MAIL_ID;
             Intent open = new Intent(context, MainActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             if (url != null && !url.trim().isEmpty()) {

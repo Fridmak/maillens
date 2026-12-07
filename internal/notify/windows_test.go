@@ -38,6 +38,8 @@ func TestWindowsNotifyBuildsToastScript(t *testing.T) {
 		"ToastNotificationManager",
 		"ToastGeneric",
 		"$xml.LoadXml(",
+		"$toast.Tag = 'mail'",
+		"$toast.Group = 'maillens'",
 		`activationType="protocol"`,
 		`launch="https://example.com/a?b=1&amp;c=2"`,
 		`<action content="Открыть" activationType="protocol" arguments="https://example.com/a?b=1&amp;c=2"/>`,

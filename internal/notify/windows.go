@@ -122,6 +122,10 @@ func toastScript(title, message, url string) string {
 	script.WriteString(psQuote(xml.String()))
 	script.WriteString(")\n")
 	script.WriteString("$toast = New-Object Windows.UI.Notifications.ToastNotification $xml\n")
+	// A fixed tag and group make Windows replace the previous MailLens toast
+	// instead of piling every batch into the notification center.
+	script.WriteString("$toast.Tag = 'mail'\n")
+	script.WriteString("$toast.Group = 'maillens'\n")
 	script.WriteString("[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier(")
 	script.WriteString(psQuote(toastAppID))
 	script.WriteString(").Show($toast)\n")

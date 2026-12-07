@@ -507,6 +507,26 @@ func TestPageIndicesContinue(t *testing.T) {
 	}
 }
 
+func TestMultiPageRunNotifiesOnce(t *testing.T) {
+	paths := newPaths(t)
+	mailbox := &fakeMailbox{uidv: "1", messages: map[string]domain.Message{}}
+	for i := 0; i < 15; i++ {
+		message := testMessage(i, time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC))
+		mailbox.uids = append(mailbox.uids, message.UID)
+		mailbox.messages[message.UID] = message
+	}
+	notifier := &recordingNotifier{}
+	service := newService(mailbox, &fakeModel{}, notifier, &fakeJournal{})
+	if _, err := service.Run(context.Background(), RunOptions{
+		Paths: paths, Since: time.Now(), Limit: 15, PageSize: 10,
+	}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(notifier.titles) != 1 {
+		t.Fatalf("notifications = %d (%v), want exactly one per run", len(notifier.titles), notifier.titles)
+	}
+}
+
 func TestFetchSkipsBrokenMessage(t *testing.T) {
 	paths := newPaths(t)
 	mailbox := &fakeMailbox{
