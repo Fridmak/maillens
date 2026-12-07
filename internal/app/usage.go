@@ -40,14 +40,19 @@ func (a *App) UsageStatus() httpapi.UsageStatus {
 	now := a.now().In(a.location)
 	date := now.Format("2006-01-02")
 
-	var entries []usageEntry
+	var entries, activeEntries []usageEntry
 	for _, runtime := range a.runtimeSnapshot() {
-		entries = append(entries, readUsageLog(runtime.paths.UsageLog)...)
+		accountEntries := readUsageLog(runtime.paths.UsageLog)
+		entries = append(entries, accountEntries...)
+		if runtime.id == cfg.ActiveAccount {
+			activeEntries = append(activeEntries, accountEntries...)
+		}
 	}
 
 	status := summarizeUsage(entries, cfg.LLM.Providers, cfg.LLM.Active, cfg.DailyTokenLimit, date, a.location)
 	status.Quota = a.QuotaStatus()
-	delay := a.NextRunDelay()
+	status.LastRun = latestUsageRun(activeEntries, a.location)
+	delay := a.NextRunDelayFor(cfg.ActiveAccount)
 	switch {
 	case delay < 0:
 		status.NextRunSeconds = -1
@@ -135,6 +140,31 @@ func summarizeUsage(entries []usageEntry, providers []llmprovider.Profile, activ
 		status.Limits.TokenPercent = math.Round(float64(status.Today.Tokens)*1000/float64(limit)) / 10
 	}
 	return status
+}
+
+// latestUsageRun returns the newest entry for one mailbox.
+//
+// The sidebar and the check page describe the active mailbox, so the latest
+// run must not leak in from another account with a newer timestamp.
+func latestUsageRun(entries []usageEntry, location *time.Location) *httpapi.UsageLastRun {
+	if location == nil {
+		location = time.Local
+	}
+	var latest *usageEntry
+	for index := range entries {
+		entry := &entries[index]
+		if latest == nil || entry.At.After(latest.At) {
+			latest = entry
+		}
+	}
+	if latest == nil {
+		return nil
+	}
+	return &httpapi.UsageLastRun{
+		Time:   latest.At.In(location).Format(time.RFC3339),
+		Tokens: latest.Tokens,
+		Model:  latest.Model,
+	}
 }
 
 // mustParseUsageTime parses the RFC3339 value stored in LastRun.

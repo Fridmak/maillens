@@ -433,6 +433,30 @@ func (a *App) Due() bool {
 	return false
 }
 
+// NextRunDelayFor reports the wait before one account is due.
+//
+// It returns 0 when the account is due now, a negative duration when periodic
+// runs are disabled, and 10 seconds while a run is active. An unknown or
+// disabled account also yields a negative duration.
+func (a *App) NextRunDelayFor(accountID string) time.Duration {
+	cfg := a.configSnapshot()
+	if cfg.MinIntervalMinutes <= 0 {
+		return -1
+	}
+	a.runMu.Lock()
+	busy := a.runBusy
+	a.runMu.Unlock()
+	if busy {
+		return 10 * time.Second
+	}
+	runtime := a.runtimeFor(accountID)
+	if runtime == nil {
+		return -1
+	}
+	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
+	return schedule.Delay(runtime.runState.Snapshot(), interval, a.now())
+}
+
 // NextRunDelay reports the shortest wait before any account is due.
 //
 // It returns 0 when a run is due now and a negative duration when periodic

@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -23,6 +23,7 @@ import (
 	"github.com/Fridmak/maillens/internal/instance"
 	"github.com/Fridmak/maillens/internal/platform"
 	"github.com/Fridmak/maillens/internal/schedule"
+	"github.com/Fridmak/maillens/internal/tray"
 	"github.com/Fridmak/maillens/internal/uistate"
 )
 
@@ -69,7 +70,7 @@ func run() error {
 	if *openOnly {
 		base := resolveBaseURL(*port)
 		if serverRunning(base) {
-			launchUI([]string{"maillens://open?url=" + url.QueryEscape(base)})
+			launchUI([]string{"maillens://open?url=" + neturl.QueryEscape(base)})
 			return nil
 		}
 	}
@@ -154,7 +155,7 @@ func run() error {
 		application.Log(err.Error())
 		base := resolveBaseURL(*port)
 		if waitForServer(base, 5*time.Second) {
-			focusMailLens([]string{"maillens://open?url=" + url.QueryEscape(linkWithAccount(base, target))})
+			focusMailLens([]string{"maillens://open?url=" + neturl.QueryEscape(linkWithAccount(base, target))})
 			return nil
 		}
 		return err
@@ -183,6 +184,27 @@ func run() error {
 			application.Log("open account: " + err.Error())
 		}
 	}
+
+	trayQuit := make(chan struct{})
+	trayStop, trayErr := tray.Start(tray.Options{
+		Title: "MailLens",
+		OnOpen: func() {
+			launchUI([]string{"maillens://open?url=" + neturl.QueryEscape(url)})
+		},
+		OnQuit: func() {
+			select {
+			case <-trayQuit:
+			default:
+				close(trayQuit)
+			}
+		},
+	})
+	if trayErr != nil {
+		application.Log("tray: " + trayErr.Error())
+	} else {
+		defer trayStop()
+	}
+
 	if !*noBrowser && (target != "" || application.Config().OpenBrowser) {
 		// A restarted server must focus the window left from the previous
 		// process instead of opening a second one. A notification opens the
@@ -217,6 +239,8 @@ func run() error {
 			application.Log("server: " + err.Error())
 			return err
 		}
+	case <-trayQuit:
+		application.Log("stopped from tray")
 	case <-stop:
 		application.Log("stopped")
 	}
@@ -249,7 +273,7 @@ func serverRunning(base string) bool {
 
 // healthURL points at /health on the same origin, dropping a digest query.
 func healthURL(base string) string {
-	parsed, err := url.Parse(base)
+	parsed, err := neturl.Parse(base)
 	if err != nil {
 		return strings.TrimRight(base, "/") + "/health"
 	}
@@ -276,7 +300,7 @@ func waitForServer(base string, timeout time.Duration) bool {
 // focusTarget extracts the loopback URL from a maillens:// argument.
 func focusTarget(args []string) string {
 	for _, arg := range args {
-		parsed, err := url.Parse(arg)
+		parsed, err := neturl.Parse(arg)
 		if err != nil || parsed.Scheme != "maillens" {
 			continue
 		}
@@ -316,7 +340,7 @@ func handleExistingInstance(port int, target string) error {
 	if !waitForServer(base, 10*time.Second) {
 		return fmt.Errorf("maillens: another instance is running but did not answer on %s", base)
 	}
-	focusMailLens([]string{"maillens://open?url=" + url.QueryEscape(linkWithAccount(base, target))})
+	focusMailLens([]string{"maillens://open?url=" + neturl.QueryEscape(linkWithAccount(base, target))})
 	return nil
 }
 
@@ -400,7 +424,7 @@ func installAutostart(application *app.App) error {
 
 // isLoopbackURL accepts only the local digest URL passed by the toast.
 func isLoopbackURL(raw string) bool {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
+	parsed, err := neturl.Parse(strings.TrimSpace(raw))
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return false
 	}
