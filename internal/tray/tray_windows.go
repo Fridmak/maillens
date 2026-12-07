@@ -14,6 +14,7 @@ import (
 const (
 	wmClose       = 0x0010
 	wmDestroy     = 0x0002
+	wmCommand     = 0x0111
 	wmNull        = 0x0000
 	wmApp         = 0x8000
 	wmContextMenu = 0x007B
@@ -33,7 +34,6 @@ const (
 
 	tpmRightButton  = 0x0002
 	tpmBottomAlign  = 0x0020
-	tpmReturnCmd    = 0x0100
 	wsExToolWindow  = 0x00000080
 	idiApplication  = 32512
 	menuOpenCommand = 1
@@ -291,6 +291,16 @@ func windowProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 			s.showMenu(hwnd)
 		}
 		return 0
+	case wmCommand:
+		// TrackPopupMenu posts the chosen item here. Dispatch the action from
+		// the message queue so the menu can close before the server stops.
+		switch wparam & 0xFFFF { // #nosec G115 -- a menu command id fits in the low word
+		case menuOpenCommand:
+			call(s.opts.OnOpen)
+		case menuQuitCommand:
+			call(s.opts.OnQuit)
+		}
+		return 0
 	case wmClose:
 		s.removeIcon()
 		procDestroyWindow.Call(hwnd)
@@ -318,9 +328,9 @@ func (s *state) showMenu(hwnd uintptr) {
 	var pt point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	procSetForeground.Call(hwnd)
-	command, _, _ := procTrackPopupMenu.Call(
+	procTrackPopupMenu.Call(
 		menu,
-		tpmRightButton|tpmBottomAlign|tpmReturnCmd,
+		tpmRightButton|tpmBottomAlign,
 		uintptr(pt.X), // #nosec G115 -- cursor coordinates are passed back to the same Win32 API
 		uintptr(pt.Y), // #nosec G115 -- cursor coordinates are passed back to the same Win32 API
 		0,
@@ -329,12 +339,6 @@ func (s *state) showMenu(hwnd uintptr) {
 	)
 	procDestroyMenu.Call(menu)
 	procPostMessageW.Call(hwnd, wmNull, 0, 0)
-	switch command {
-	case menuOpenCommand:
-		call(s.opts.OnOpen)
-	case menuQuitCommand:
-		call(s.opts.OnQuit)
-	}
 }
 
 func call(fn func()) {
