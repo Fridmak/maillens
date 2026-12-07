@@ -7,6 +7,7 @@ import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -242,24 +243,48 @@ public final class MainActivity extends Activity {
     }
 
     /**
-     * Opens a link outside the WebView, preferring the Gmail app for Gmail
-     * messages and falling back to the default handler.
+     * Opens a link outside the WebView.
+     *
+     * Gmail message links go to the default browser instead of the Gmail app
+     * only. Handing mail.google.com to Gmail launches its message activity
+     * directly, and on devices where that activity is missing from the dex
+     * the Gmail process dies with ClassNotFoundException. A browser always
+     * opens the same message page, so the click never ends in a crash dialog.
      */
     private void openExternal(Uri uri) {
+        Intent view = new Intent(Intent.ACTION_VIEW, uri);
         if ("mail.google.com".equalsIgnoreCase(uri.getHost())) {
-            Intent gmail = new Intent(Intent.ACTION_VIEW, uri).setPackage("com.google.android.gm");
-            try {
-                startActivity(gmail);
-                return;
-            } catch (ActivityNotFoundException ignored) {
-                // Gmail is not installed; the default handler still works.
+            String browser = defaultBrowser();
+            if (browser != null) {
+                view.setPackage(browser);
             }
+        }
+        try {
+            startActivity(view);
+            return;
+        } catch (ActivityNotFoundException ignored) {
+            // The chosen handler disappeared; the plain intent still works.
         }
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, uri));
         } catch (ActivityNotFoundException ignored) {
             // A device without a browser keeps the page as it is.
         }
+    }
+
+    /** Returns the package that opens ordinary web links, or null when none. */
+    private String defaultBrowser() {
+        Intent probe = new Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com/"));
+        ResolveInfo resolved = getPackageManager()
+                .resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY);
+        if (resolved == null || resolved.activityInfo == null) {
+            return null;
+        }
+        String name = resolved.activityInfo.packageName;
+        if (name == null || name.equals(getPackageName()) || name.equals("com.google.android.gm")) {
+            return null;
+        }
+        return name;
     }
 
     /** Shows a readable startup error instead of a blank screen. */
