@@ -52,10 +52,10 @@
     }
   }
 
-  function width(key, value) {
+  function scaleX(key, value) {
     var nodes = document.querySelectorAll('[data-usage="' + key + '"]');
     for (var i = 0; i < nodes.length; i += 1) {
-      nodes[i].style.width = value;
+      nodes[i].style.transform = value;
     }
   }
 
@@ -104,7 +104,7 @@
     var shareText = typeof share === 'number' && isFinite(share)
       ? Math.max(0, Math.min(100, share)).toFixed(1).replace('.', ',') + '%'
       : DASH;
-    width('token-bar', Math.max(0, Math.min(100, share)) + '%');
+    scaleX('token-bar', Math.max(0, Math.min(1, share)));
 
     if (limits.tokens > 0) {
       text('limit-hint', 'Сегодня ' + number(today.tokens) + ' из ' + number(limits.tokens) +
@@ -131,11 +131,11 @@
     if (quotaLimit > 0) {
       text('provider-quota', number(quotaRequests) + ' / ' + number(quotaLimit));
       text('provider-quota-note', quota.exhausted ? 'лимит исчерпан' : 'запросов сегодня');
-      width('provider-bar', Math.max(0, Math.min(100, (quotaRequests / quotaLimit) * 100)) + '%');
+      scaleX('provider-bar', Math.max(0, Math.min(1, quotaRequests / (quotaLimit || 1))));
     } else {
       text('provider-quota', DASH);
       text('provider-quota-note', 'лимит не задан');
-      width('provider-bar', '0%');
+      scaleX('provider-bar', 0);
     }
 
     var spend = [
