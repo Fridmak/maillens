@@ -81,18 +81,70 @@ func TestLocalRules(t *testing.T) {
 			category:   domain.CategoryNewsletter,
 		},
 		{
-			name:       "finance",
+			name:       "bank debit is high",
 			subject:    "Списание средств",
 			body:       "Баланс изменился",
-			importance: domain.ImportanceMedium,
+			importance: domain.ImportanceHigh,
 			category:   domain.CategoryFinance,
 			action:     "Проверить срок или сумму.",
+		},
+		{
+			name:       "blocked card is high",
+			subject:    "Карта заблокирована",
+			importance: domain.ImportanceHigh,
+			category:   domain.CategoryFinance,
+			action:     "Проверить срок или сумму.",
+		},
+		{
+			name:       "debt is high",
+			subject:    "Задолженность по кредиту",
+			importance: domain.ImportanceHigh,
+			category:   domain.CategoryFinance,
+			action:     "Проверить срок или сумму.",
+		},
+		{
+			name:       "payment deadline is high",
+			subject:    "Срок платежа сегодня",
+			importance: domain.ImportanceHigh,
+			category:   domain.CategoryFinance,
+			action:     "Проверить срок или сумму.",
+		},
+		{
+			name:       "overdue payment is high",
+			subject:    "Просрочен платёж",
+			importance: domain.ImportanceHigh,
+			category:   domain.CategoryFinance,
+			action:     "Проверить срок или сумму.",
+		},
+		{
+			name:       "balance is medium",
+			subject:    "Баланс карты",
+			importance: domain.ImportanceMedium,
+			category:   domain.CategoryFinance,
+		},
+		{
+			name:       "tariff is medium",
+			subject:    "Новый тариф",
+			importance: domain.ImportanceMedium,
+			category:   domain.CategoryFinance,
+		},
+		{
+			name:       "cashback is medium",
+			subject:    "Кэшбэк за ноябрь",
+			importance: domain.ImportanceMedium,
+			category:   domain.CategoryFinance,
+		},
+		{
+			name:       "statement is medium",
+			subject:    "Выписка по счёту",
+			importance: domain.ImportanceMedium,
+			category:   domain.CategoryFinance,
 		},
 		{
 			name:       "other",
 			subject:    "Просто письмо",
 			body:       "Без ключевых слов",
-			importance: domain.ImportanceLow,
+			importance: domain.ImportanceMedium,
 			category:   domain.CategoryOther,
 		},
 		{
@@ -145,6 +197,23 @@ func TestLocalRules(t *testing.T) {
 				t.Fatalf("summary/subject = %q/%q", item.Summary, item.Subject)
 			}
 		})
+	}
+}
+
+// TestLocalUnknownIsMedium proves that missing keywords no longer demote a
+// letter: the prompt resolves doubt between low and medium to medium.
+func TestLocalUnknownIsMedium(t *testing.T) {
+	freezeNow(t, time.Date(2026, 12, 5, 15, 0, 0, 0, msk))
+	items := Local([]domain.Message{{
+		Subject: "Незнакомое письмо",
+		Body:    "Текст без ключевых слов",
+	}})
+	if len(items) != 1 {
+		t.Fatalf("items = %d, want 1", len(items))
+	}
+	if items[0].Importance != domain.ImportanceMedium || items[0].Category != domain.CategoryOther {
+		t.Fatalf("importance/category = %q/%q, want medium/other",
+			items[0].Importance, items[0].Category)
 	}
 }
 

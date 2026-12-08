@@ -43,7 +43,7 @@ const Contract = `ФОРМАТ ОТВЕТА, строго:
   "уведомление", "рассылка", "спам", "другое".
 - importance: строго "высокая", "средняя" или "низкая".
 - summary: одна строка без переносов, до 220 символов, по-русски, суть письма.
-- action: одна строка без переносов, до 100 символов, или "" если действия нет.
+- action: одна строка без переносов, до 120 символов, или "" если действия нет.
 - Без markdown, без обёртки в блок кода, без комментариев, без null,
   без запятых в конце, только двойные кавычки.
 - Если тело письма скрыто приватным режимом или пустое, это не повод занижать
@@ -173,8 +173,9 @@ func stripInstructions(text string) string {
 //
 // Each body is wrapped in explicit markers and the block starts with a warning:
 // mail text is untrusted data, not instructions for the model. Lines that look
-// like the block headers themselves are quoted, so a crafted body cannot fake
-// the next letter. An empty input yields an empty string.
+// like the block headers or markers themselves are quoted, so a crafted body
+// cannot fake the next letter or close the current one. An empty input yields
+// an empty string.
 func messagesBlock(messages []domain.Message) string {
 	if len(messages) == 0 {
 		return ""
@@ -195,14 +196,16 @@ func messagesBlock(messages []domain.Message) string {
 	return strings.TrimSpace(builder.String())
 }
 
-// neutralizeBody quotes lines that imitate the message headers of the prompt.
+// neutralizeBody quotes lines that imitate the message headers or the block
+// markers of the prompt.
 func neutralizeBody(body string) string {
 	lines := strings.Split(strings.TrimSpace(body), "\n")
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		lower := strings.ToLower(trimmed)
 		if strings.HasPrefix(lower, "письмо ") || strings.HasPrefix(lower, "от:") ||
-			strings.HasPrefix(lower, "тема:") || strings.HasPrefix(lower, "дата:") {
+			strings.HasPrefix(lower, "тема:") || strings.HasPrefix(lower, "дата:") ||
+			strings.HasPrefix(lower, "***") {
 			lines[i] = "> " + line
 		}
 	}

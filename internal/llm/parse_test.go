@@ -222,6 +222,9 @@ func TestParseItemsLongSummaryKeepsEarlyBoundaryInsideLimit(t *testing.T) {
 }
 
 func TestParseItemsClampsAction(t *testing.T) {
+	if maxActionRunes != 120 {
+		t.Fatalf("maxActionRunes = %d, want 120 to match the prompt contract", maxActionRunes)
+	}
 	item := parseOne(t, "Коротко", strings.Repeat("д", 200))
 	if got := utf8.RuneCountInString(item.Action); got != maxActionRunes {
 		t.Fatalf("action length = %d, want %d", got, maxActionRunes)

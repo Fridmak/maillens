@@ -89,6 +89,8 @@ func ParseItems(content string, messages []domain.Message) ([]domain.Item, error
 		if summary == "" {
 			summary = collapseSpace(message.Subject)
 		}
+		// Unknown importance degrades to "низкая" on purpose: promoting a
+		// failed value would invent a priority the model never chose.
 		items = append(items, domain.Item{
 			Index:      position + 1,
 			UID:        message.UID,

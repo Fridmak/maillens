@@ -44,7 +44,6 @@ var (
 	}
 	// promoWords match marketing and bulk mail.
 	promoWords = []string{
-		"кэшбэк",
 		"скидк",
 		"акци",
 		"промокод",
@@ -55,17 +54,32 @@ var (
 		"рассылк",
 		"подписк",
 	}
-	// financeWords match payments, invoices and contracts.
-	financeWords = []string{
+	// financeActionWords match financial mail that needs a decision: money was
+	// taken, a card was blocked, a debt or a payment deadline exists. Stems
+	// cover the inflected forms used in mail.
+	financeActionWords = []string{
+		"списан",       // списание, списаны, списал
+		"блокиров",     // блокировка, заблокирована
+		"долг",         // долг, долги
+		"задолженност", // задолженность
+		"срок платежа",
+		"просроч", // просрочка, просрочен
+	}
+	// financeInfoWords match financial mail that is useful to know but needs no
+	// action today: balances, tariffs, statements and payment confirmations.
+	financeInfoWords = []string{
 		"платеж",
 		"платёж",
-		"списан",
-		"баланс",
 		"оплат",
 		"счет",
 		"счёт",
 		"документ",
 		"договор",
+		"баланс",
+		"тариф",
+		"кэшбэк",
+		"кешбэк",
+		"выписк",
 	}
 	// monthNames are the short Russian month names used in date labels.
 	monthNames = [...]string{
@@ -76,10 +90,12 @@ var (
 
 // Local classifies messages without a model.
 //
-// The first matching rule wins: bounce, invitation, rejection, promo, finance,
-// everything else. The subject and body are matched case-insensitively. Every
-// item gets its 1-based Index, the message metadata, Summary equal to the
-// subject, a short human date and the action required by the matched rule.
+// The first matching rule wins: bounce, invitation, rejection, promo, finance
+// action, finance information, everything else. The subject and body are
+// matched case-insensitively. Every item gets its 1-based Index, the message
+// metadata, Summary equal to the subject, a short human date and the action
+// required by the matched rule. Unknown mail is medium importance, matching the
+// prompt rule that doubt between low and medium resolves to medium.
 func Local(messages []domain.Message) []domain.Item {
 	return LocalAt(messages, clockNow())
 }
@@ -128,10 +144,12 @@ func rule(text string) (domain.Importance, domain.Category, string) {
 		return domain.ImportanceMedium, domain.CategoryNotice, ""
 	case containsAny(text, promoWords):
 		return domain.ImportanceLow, domain.CategoryNewsletter, ""
-	case containsAny(text, financeWords):
-		return domain.ImportanceMedium, domain.CategoryFinance, "Проверить срок или сумму."
+	case containsAny(text, financeActionWords):
+		return domain.ImportanceHigh, domain.CategoryFinance, "Проверить срок или сумму."
+	case containsAny(text, financeInfoWords):
+		return domain.ImportanceMedium, domain.CategoryFinance, ""
 	default:
-		return domain.ImportanceLow, domain.CategoryOther, ""
+		return domain.ImportanceMedium, domain.CategoryOther, ""
 	}
 }
 

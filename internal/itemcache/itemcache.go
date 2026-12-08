@@ -1,9 +1,15 @@
-// Package itemcache remembers model classifications by Message-ID.
+// Package itemcache remembers model classifications by Message-ID and scope.
 //
 // The same message can arrive in several mailboxes, and one user may keep a
 // personal and a work copy. Classifying it twice would spend tokens twice, so
 // the first answer is reused and only the account-specific fields are taken
 // from the new message.
+//
+// A scope fingerprints the settings that shape an answer: the instructions,
+// the model label and the private-mode flag. An answer produced under other
+// settings is never reused, because its importance may no longer match the
+// current prompt. Entries written before scopes were added stay in the file,
+// but a scoped lookup cannot match their Message-ID-only keys.
 package itemcache
 
 import (
@@ -22,7 +28,9 @@ const maxEntries = 2000
 
 // formatVersion is bumped whenever a cached answer must not be reused after a
 // rule change: a file written by another version is ignored as a whole. Version
-// 2 carries the rules that stop marking privacy-hidden mail as low.
+// 2 carries the rules that stop marking privacy-hidden mail as low. It stays 2
+// after scoped keys were introduced: version-2 entries keyed by Message-ID
+// alone are still loaded, but no scoped lookup can match them.
 const formatVersion = 2
 
 // cacheFile is the on-disk shape shared by Open and Flush.
@@ -67,32 +75,47 @@ func Open(path string) (*Store, error) {
 	return store, nil
 }
 
-// Get returns a cached classification.
-func (s *Store) Get(messageID string) (domain.Item, bool) {
+// Get returns the cached classification stored for scope and messageID.
+//
+// A message classified under other instructions, another model or the opposite
+// private mode has a different scope and is reported as a miss.
+func (s *Store) Get(scope, messageID string) (domain.Item, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	item, ok := s.items[messageID]
+	item, ok := s.items[cacheKey(scope, messageID)]
 	return item, ok
 }
 
-// Put stores one classification and marks the cache dirty.
-func (s *Store) Put(item domain.Item) {
+// Put stores one classification under scope and marks the cache dirty.
+//
+// Items without a Message-ID are ignored: they cannot be found again. Storing
+// the same message and scope again replaces the old answer without growing the
+// order.
+func (s *Store) Put(scope string, item domain.Item) {
 	id := item.MessageID
 	if id == "" {
 		return
 	}
+	key := cacheKey(scope, id)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, exists := s.items[id]; !exists {
-		s.order = append(s.order, id)
+	if _, exists := s.items[key]; !exists {
+		s.order = append(s.order, key)
 	}
-	s.items[id] = item
+	s.items[key] = item
 	s.dirty = true
 	for len(s.order) > maxEntries {
 		oldest := s.order[0]
 		s.order = s.order[1:]
 		delete(s.items, oldest)
 	}
+}
+
+// cacheKey joins the message identity with the settings scope. The NUL
+// separator cannot appear in a Message-ID or in the hex scope, so two pairs
+// cannot collide.
+func cacheKey(scope, messageID string) string {
+	return messageID + "\x00" + scope
 }
 
 // Flush writes the cache when it changed.
