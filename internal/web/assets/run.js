@@ -117,7 +117,7 @@
     if (mode === 'indeterminate') {
       progress.removeAttribute('aria-valuenow');
       progress.setAttribute('aria-valuetext', 'Ожидание запуска');
-      if (bar) bar.style.width = '';
+      if (bar) bar.style.transform = '';
       return;
     }
     var total = target > 0 ? target : 0;
@@ -125,7 +125,7 @@
     progress.setAttribute('aria-valuemax', String(total));
     progress.setAttribute('aria-valuenow', String(done));
     progress.setAttribute('aria-valuetext', 'Обработано ' + done + ' из ' + total);
-    if (bar) bar.style.width = (total ? Math.round(done / total * 100) : 0) + '%';
+    if (bar) bar.style.transform = 'scaleX(' + (total ? done / total : 0) + ')';
   }
 
   function lastRunText() {

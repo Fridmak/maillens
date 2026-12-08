@@ -126,7 +126,7 @@ const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="
         </div>
 
         <div class="state-card" id="stateEmpty"{{if .HasItems}} hidden{{end}}>
-          <p>{{if .HasGenerated}}Последний сбор — {{.Generated}}. {{end}}{{if .Cutoff}}Точка отсчёта — {{.Cutoff}}. {{end}}Письма лежат в SQLite на этом компьютере.</p>
+          <p>{{if .HasGenerated}}Последний сбор — {{.Generated}}. {{end}}{{if .Cutoff}}Точка отсчёта — {{.Cutoff}}.{{end}}</p>
           <p class="state-actions"><button class="btn btn-primary" type="button" data-run-proxy>{{if .RunFirst}}Собрать дайджест{{else}}Пересобрать{{end}}</button> <a class="btn btn-quiet" href="/settings">Настроить почту</a></p>
         </div>
 
@@ -166,7 +166,7 @@ const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="
 <dialog class="detail-sheet" id="detailSheet" aria-labelledby="detailTitle">
   <div class="detail-head">
     <p class="detail-meta" id="detailMeta"></p>
-    <button class="detail-close" type="button" data-detail-close aria-label="Закрыть описание">×</button>
+    <button class="detail-close" type="button" data-detail-close aria-label="Закрыть описание">{{icon "close"}}</button>
   </div>
   <h2 class="detail-title" id="detailTitle"></h2>
   <p class="detail-summary" id="detailSummary"></p>

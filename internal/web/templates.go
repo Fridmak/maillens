@@ -13,13 +13,12 @@ var pageTemplates = template.Must(template.New("maillens").Funcs(template.FuncMa
 const sharedTemplates = `{{define "head"}}<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#12150f">
+<meta name="theme-color" content="#0a0a0a">
 <title>{{.Title}}</title>
 <link rel="icon" href="{{.Favicon}}">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/assets/icon-192.png">
 <link rel="preload" href="/assets/fonts/manrope-cyr.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/assets/fonts/serif4-cyr.woff2" as="font" type="font/woff2" crossorigin>
 <script>
 (function () {
   try {
@@ -27,7 +26,7 @@ const sharedTemplates = `{{define "head"}}<meta charset="utf-8">
     if (theme === 'light' || theme === 'dark') {
       document.documentElement.setAttribute('data-theme', theme);
       var meta = document.querySelector('meta[name="theme-color"]');
-      if (meta) meta.setAttribute('content', theme === 'light' ? '#e8e5d9' : '#12150f');
+      if (meta) meta.setAttribute('content', theme === 'light' ? '#ffffff' : '#0a0a0a');
     }
     if (localStorage.getItem('mailLens.view') === 'grid') {
       document.documentElement.setAttribute('data-view', 'grid');

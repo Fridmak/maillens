@@ -476,7 +476,7 @@
     if (verdictNote) verdictNote.textContent = note;
     var showBar = mode === 'running';
     if (verdictBar) verdictBar.hidden = !showBar;
-    if (verdictFill) verdictFill.style.width = showBar ? Math.max(0, Math.min(100, percent || 0)) + '%' : '0%';
+    if (verdictFill) verdictFill.style.transform = 'scaleX(' + (showBar ? Math.max(0, Math.min(100, percent || 0)) / 100 : 0) + ')';
     if (verdictLink) verdictLink.hidden = mode !== 'error';
   }
 
