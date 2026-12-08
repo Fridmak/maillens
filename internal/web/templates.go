@@ -83,7 +83,7 @@ if ('serviceWorker' in navigator && !/Android/i.test(navigator.userAgent)) {
         <b data-usage="provider-name">—</b>
         <span class="provider-mini-tail" data-usage="provider-quota">—</span>
       </div>
-      <div class="bar" aria-hidden="true"><span data-usage="provider-bar" style="width:0"></span></div>
+      <div class="bar" aria-hidden="true"><span data-usage="provider-bar"></span></div>
       <div class="provider-mini-note"><span data-usage="provider-quota-note">—</span> · <a href="/settings#model">Модель</a></div>
     </div>
     {{template "theme_switch" .}}

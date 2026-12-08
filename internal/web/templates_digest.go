@@ -77,7 +77,7 @@ const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="
             <div class="verdict-body">
               <p class="verdict-line" id="verdictLine">{{.VerdictLine}}</p>
               <p class="verdict-note" id="verdictNote">{{.VerdictNote}}</p>
-              <div class="verdict-bar" id="verdictBar"{{if not .ShowProgress}} hidden{{end}}><span id="verdictFill" style="width:{{.Percent}}%"></span></div>
+              <div class="verdict-bar" id="verdictBar"{{if not .ShowProgress}} hidden{{end}}><span id="verdictFill" style="transform:scaleX({{.PercentScale}})"></span></div>
             </div>
             <a class="verdict-link" id="verdictLink" href="/check" hidden>Проверить настройки</a>
           </div>

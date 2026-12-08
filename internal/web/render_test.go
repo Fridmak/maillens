@@ -237,8 +237,8 @@ func TestRenderDigestShowsProgress(t *testing.T) {
 	if strings.Contains(banner, "hidden") {
 		t.Errorf("running digest hides the verdict bar: %s", banner)
 	}
-	if !strings.Contains(page, `id="verdictFill" style="width:30%"`) {
-		t.Error("progress bar width is not 30%")
+	if !strings.Contains(page, `id="verdictFill" style="transform:scaleX(0.3)"`) {
+		t.Error("progress bar is not scaled to 30%")
 	}
 	if !strings.Contains(page, `id="verdictNote"`) {
 		t.Error("progress state has no verdict note")

@@ -267,7 +267,7 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
                     <div class="spend">
                       <p class="spend-head" data-usage="provider-spend">—</p>
                       <div class="spend-meter">
-                        <div class="bar" aria-hidden="true"><span data-usage="token-bar" style="width:0"></span></div>
+                        <div class="bar" aria-hidden="true"><span data-usage="token-bar"></span></div>
                         <span class="spend-pct" data-usage="token-percent">—</span>
                       </div>
                     </div>
@@ -278,7 +278,7 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
                   <span class="field-label">Дневная квота</span>
                   <div class="field-control">
                     <div class="quota">
-                      <div class="bar" aria-hidden="true"><span data-quota-bar style="width:0"></span></div>
+                      <div class="bar" aria-hidden="true"><span data-quota-bar></span></div>
                       <b><span data-quota-requests>—</span> / <span data-quota-limit>—</span> запросов</b>
                     </div>
                     <p class="quota-line" id="quota-status" role="status" hidden></p>

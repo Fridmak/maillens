@@ -97,6 +97,13 @@ type historyView struct {
 	Link         string
 }
 
+// PercentScale returns the progress fraction used by the verdict bar's
+// scaleX transform. The bar keeps a full width and only its transform changes,
+// so the browser can animate it without a layout pass.
+func (p digestPage) PercentScale() float64 {
+	return float64(p.Percent) / 100
+}
+
 // historyGroup is one day of the history ledger.
 type historyGroup struct {
 	Label string

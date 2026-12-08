@@ -304,9 +304,9 @@ const settingsScript = `
     const limit = typeof quota.limit === 'number' && quota.limit > 0 ? quota.limit : null;
     setAll('[data-quota-requests]', requests === null ? '—' : String(requests));
     setAll('[data-quota-limit]', limit === null ? '—' : String(limit));
-    const share = requests !== null && limit ? Math.max(0, Math.min(100, requests / limit * 100)) : 0;
+    const share = requests !== null && limit ? Math.max(0, Math.min(1, requests / limit)) : 0;
     const bars = document.querySelectorAll('[data-quota-bar]');
-    for (let i = 0; i < bars.length; i += 1) bars[i].style.width = share + '%';
+    for (let i = 0; i < bars.length; i += 1) bars[i].style.transform = 'scaleX(' + share + ')';
   }
 
   function setAll(selector, value) {
