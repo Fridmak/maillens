@@ -22,12 +22,6 @@
     return value.toFixed(1).replace('.', ',') + '%';
   }
 
-  function duration(ms) {
-    if (typeof ms !== 'number' || !isFinite(ms) || ms <= 0) return DASH;
-    if (ms < 1000) return Math.round(ms) + ' мс';
-    return (ms / 1000).toFixed(1).replace('.', ',') + ' с';
-  }
-
   function clock(value) {
     if (!value) return DASH;
     var date = new Date(value);
@@ -103,7 +97,6 @@
     text('last-run-time', clock(lastRun.time));
     text('last-run-model', lastRun.model ? String(lastRun.model) : DASH);
     text('last-run-tokens', number(lastRun.tokens));
-    text('last-run-duration', duration(lastRun.duration_ms));
 
     var share = typeof limits.token_percent === 'number'
       ? limits.token_percent
@@ -149,9 +142,6 @@
       number(provider.tokens) + ' токенов',
       number(provider.runs) + ' ' + plural(provider.runs || 0, 'прогон', 'прогона', 'прогонов')
     ];
-    if (typeof lastRun.duration_ms === 'number' && lastRun.duration_ms > 0) {
-      spend.push(duration(lastRun.duration_ms));
-    }
     text('provider-spend', spend.join(' · '));
     if (box) box.hidden = false;
   }

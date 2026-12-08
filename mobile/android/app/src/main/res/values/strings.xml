@@ -9,4 +9,8 @@
     <string name="notification_channel_background_hint">Нужна, чтобы сбор почты не прерывался при свёрнутом приложении.</string>
     <string name="notification_channel_mail">Новые письма</string>
     <string name="notification_channel_mail_hint">Итоги фонового сбора дайджеста.</string>
+    <string name="notification_foreground_blocked">Система запретила фоновый запуск. Откройте MailLens, чтобы возобновить проверку почты.</string>
+    <string name="error_foreground_blocked">Система не разрешила фоновую службу. Нажмите «Запустить MailLens», чтобы попробовать снова.</string>
+    <string name="status_stopped">MailLens остановлен.\n\nФоновая проверка почты не выполняется.</string>
+    <string name="action_start">Запустить MailLens</string>
 </resources>

@@ -19,7 +19,9 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.Collections;
@@ -67,6 +69,11 @@ public final class MainActivity extends Activity {
                 @Override
                 public void onFailed(Exception error) {
                     runOnUiThread(() -> showFailure(error));
+                }
+
+                @Override
+                public void onStopped() {
+                    runOnUiThread(MainActivity.this::showStopped);
                 }
             });
         }
@@ -296,20 +303,72 @@ public final class MainActivity extends Activity {
         if (message == null || message.trim().isEmpty()) {
             message = error.getClass().getSimpleName();
         }
-        showMessage("MailLens не запустился:\n\n" + message);
+        showMessage("MailLens не запустился:\n\n" + message, true);
+    }
+
+    /** Shows the stopped state with a way to start the server again. */
+    private void showStopped() {
+        if (destroyed || isFinishing()) {
+            return;
+        }
+        showMessage(getString(R.string.status_stopped), true);
+    }
+
+    /** Starts the foreground service again from the stopped or failed screen. */
+    private void restartServer() {
+        if (destroyed || isFinishing()) {
+            return;
+        }
+        showMessage("Запуск MailLens…");
+        startForegroundService(new Intent(this, MailLensService.class));
     }
 
     /** Replaces the content with a centered text message. */
     private void showMessage(String text) {
+        showMessage(text, false);
+    }
+
+    /**
+     * Replaces the content with a message and, when requested, a start button.
+     *
+     * The previous WebView belongs to a server that is no longer running, so
+     * it is released before the message appears; a later restart creates a
+     * fresh WebView for the new loopback address and token.
+     */
+    private void showMessage(String text, boolean offerStart) {
         if (destroyed || isFinishing()) {
             return;
         }
-        TextView view = new TextView(this);
+        releaseWebView();
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
         int padding = Math.round(24 * getResources().getDisplayMetrics().density);
+        TextView view = new TextView(this);
         view.setPadding(padding, padding, padding, padding);
         view.setTextSize(15);
         view.setText(text);
-        setContentView(view);
+        layout.addView(view);
+        if (offerStart) {
+            Button start = new Button(this);
+            start.setText(R.string.action_start);
+            start.setOnClickListener(ignored -> restartServer());
+            layout.addView(start);
+        }
+        setContentView(layout);
+    }
+
+    /** Destroys the embedded browser and forgets the previous server address. */
+    private void releaseWebView() {
+        if (webView == null) {
+            return;
+        }
+        webView.stopLoading();
+        webView.loadUrl("about:blank");
+        webView.destroy();
+        webView = null;
+        currentUrl = null;
+        appOrigin = null;
+        appToken = null;
     }
 
     @Override
@@ -355,12 +414,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
-        if (webView != null) {
-            webView.stopLoading();
-            webView.loadUrl("about:blank");
-            webView.destroy();
-            webView = null;
-        }
+        releaseWebView();
         super.onDestroy();
     }
 }

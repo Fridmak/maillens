@@ -131,6 +131,7 @@
 
   var iconChevron = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg>';
   var iconPlus = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>';
+  var iconLock = '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"></rect><path d="M8 10V7a4 4 0 0 1 8 0v3"></path></svg>';
 
   // renderMobileAccount builds the mailbox switcher shown in the mobile top
   // bar. The sidebar is hidden below 900 px, so this is the only account
@@ -166,7 +167,11 @@
     if (!accountsBox) return;
     var html = '';
     accounts.forEach(function (account) {
-      var note = account.active ? 'основной' : 'нажмите, чтобы открыть';
+      // The private note wins over «основной», exactly like the server
+      // template, so a redraw never hides the privacy state of a mailbox.
+      var note = account.private_mode
+        ? iconLock + 'приватный режим'
+        : (account.active ? 'основной' : 'нажмите, чтобы открыть');
       html += '<a class="account' + (account.active ? ' is-active' : '') + '"' +
         ' href="#" data-account-id="' + String(account.id || '').replace(/"/g, '&quot;') + '">' +
         '<span class="account-mono" aria-hidden="true">' + initials(account.email) + '</span>' +
@@ -211,7 +216,11 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: id })
     })
-      .then(function () {
+      .then(function (response) {
+        // The server rejects an unknown mailbox with a 4xx/5xx status. Keep
+        // the page on its current account and report the failure instead of
+        // reloading into an unchanged digest.
+        if (!response.ok) throw new Error('status ' + response.status);
         window.location.href = '/';
       })
       .catch(function () {

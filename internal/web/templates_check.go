@@ -233,7 +233,6 @@ const checkTemplate = `{{define "check"}}<!doctype html>
             <div><span class="lbl">Начало</span><b data-usage="last-run-time">—</b></div>
             <div><span class="lbl">Модель</span><b data-usage="last-run-model">—</b></div>
             <div><span class="lbl">Токенов</span><b data-usage="last-run-tokens">—</b></div>
-            <div><span class="lbl">Длительность</span><b data-usage="last-run-duration">—</b></div>
             <div><span class="lbl">Сегодня</span><b><span data-usage="tokens">—</span> токенов · <span data-usage="runs">—</span> запусков</b></div>
           </div>
         </section>

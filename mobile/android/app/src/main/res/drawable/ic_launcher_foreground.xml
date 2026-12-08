@@ -4,33 +4,34 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- One large sheet and three thick rules. At a 48 dp launcher cell the
-         thin back edge of the full mark would disappear, so it is omitted. -->
+    <!-- One large sheet and three thick rules. The card fills the adaptive
+         safe zone, so the launcher mask, the Windows tray and the taskbar show
+         the same proportions as the generated PNG set. -->
     <path
         android:fillColor="@color/brand_paper"
-        android:pathData="M31,29 H75 Q78,29 78,32 V75 Q78,78 75,78 H31 Q28,78 28,75 V32 Q28,29 31,29 Z" />
+        android:pathData="M28,22 H80 Q86,22 86,28 V80 Q86,86 80,86 H28 Q22,86 22,80 V28 Q22,22 28,22 Z" />
     <path
         android:fillColor="@android:color/transparent"
         android:strokeColor="@color/brand_ink"
-        android:strokeWidth="3.2"
+        android:strokeWidth="4"
         android:strokeLineCap="round"
-        android:pathData="M36,42 H69" />
+        android:pathData="M32,38 H76" />
     <path
         android:fillColor="@android:color/transparent"
         android:strokeColor="@color/brand_ink"
-        android:strokeWidth="3.2"
+        android:strokeWidth="4"
         android:strokeLineCap="round"
-        android:pathData="M36,52 H69" />
+        android:pathData="M32,50 H76" />
     <path
         android:fillColor="@android:color/transparent"
         android:strokeColor="@color/brand_ink"
-        android:strokeWidth="3.2"
+        android:strokeWidth="4"
         android:strokeLineCap="round"
-        android:pathData="M36,62 H57" />
+        android:pathData="M32,62 H62" />
     <path
         android:fillColor="@android:color/transparent"
         android:strokeColor="@color/brand_brass"
-        android:strokeWidth="3.2"
+        android:strokeWidth="4"
         android:strokeLineCap="round"
-        android:pathData="M36,72 H50" />
+        android:pathData="M32,74 H52" />
 </vector>

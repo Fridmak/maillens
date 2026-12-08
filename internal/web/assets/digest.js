@@ -127,16 +127,28 @@
     items: [], history: [], generated: '', revision: 0,
     running: false, complete: true, scanned: 0, target: 0, pending: 0, note: '', mode: ''
   };
+  var FILTERS = { all: true, high: true, medium: true, low: true };
+  var SORTS = { important: true, newest: true, oldest: true, sender: true };
+  var HISTORY_SORTS = { date: true, important: true };
   var state = { filter: 'all', sort: 'important', hsort: 'date' };
   try {
     var saved = JSON.parse(localStorage.getItem('maillens.digest') || '{}');
-    if (saved.filter) state.filter = saved.filter;
-    if (saved.sort) state.sort = saved.sort;
-    if (saved.hsort) state.hsort = saved.hsort;
+    if (!saved || typeof saved !== 'object') saved = {};
+    // Unknown values from an older version must not leave the list empty
+    // under «По фильтру «undefined»»: only documented keys are restored.
+    if (FILTERS[saved.filter] === true) state.filter = saved.filter;
+    if (SORTS[saved.sort] === true) state.sort = saved.sort;
+    if (HISTORY_SORTS[saved.hsort] === true) state.hsort = saved.hsort;
   } catch (error) { /* private mode */ }
 
   function saveView() {
     try { localStorage.setItem('maillens.digest', JSON.stringify(state)); } catch (error) { /* ignore */ }
+  }
+
+  // currentAccount is the mailbox the page was rendered for. Mark requests
+  // carry it explicitly so a background tab cannot label another mailbox.
+  function currentAccount() {
+    return document.body ? (document.body.getAttribute('data-account') || '') : '';
   }
 
   var list = document.getElementById('list');
@@ -358,10 +370,15 @@
     return state.filter === 'all' ? '' : ' «' + LEVEL_TABS[state.filter] + '»';
   }
 
+  // updateReadAll keeps the button disabled while the confirmation guard is
+  // active or the requests are in flight, so a double click cannot send the
+  // mark twice and a poll cannot re-enable a busy button.
   function updateReadAll() {
     var count = actionableItems().length;
     if (readAllCount) readAllCount.textContent = String(count);
-    if (readAllButton) readAllButton.disabled = count === 0;
+    if (readAllButton) {
+      readAllButton.disabled = count === 0 || readAllBusy || (readAllArmed && readAllGuarded);
+    }
     if (readAllLabel && !readAllArmed) readAllLabel.textContent = 'Прочитать все';
   }
 
@@ -573,11 +590,24 @@
   var lastKey = null;
 
   function applyPayload(payload, forceRender) {
+    var incomingRevision = payload.revision || 0;
+    // The cards belong to the mailbox that rendered the page. A payload with
+    // another account_id means the mailbox was switched in another tab; the
+    // page must reload instead of pairing its UIDs with the wrong account.
+    var incomingAccount = typeof payload.account_id === 'string' ? payload.account_id : '';
+    var pageAccount = currentAccount();
+    if (incomingAccount && pageAccount && incomingAccount !== pageAccount) {
+      window.location.reload();
+      return;
+    }
+    // A slow poll started before a mark or a run may arrive after a newer
+    // payload. Do not roll the page back to the older cards.
+    if (incomingRevision < data.revision) return;
     data = {
       items: (payload.items || []).map(mapItem),
       history: (payload.history || []).map(mapHistory),
       generated: payload.generated || '',
-      revision: payload.revision || 0,
+      revision: incomingRevision,
       running: payload.running === true,
       complete: payload.complete !== false,
       scanned: payload.scanned || 0,
@@ -721,9 +751,16 @@
       var response = await fetch('/api/mark', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uid: uid })
+        body: JSON.stringify({ uid: uid, account_id: currentAccount(), revision: data.revision })
       });
+      var payload = {};
+      try { payload = await response.json(); } catch (parseError) { payload = {}; }
       if (response.status === 409) {
+        if (payload.status === 'stale' || payload.status === 'stale-validity') {
+          toast('Список обновился. Показываю актуальные письма.');
+          await refresh(true);
+          return;
+        }
         toast('Идёт сбор дайджеста, попробуйте через минуту.');
         button.disabled = false;
         return;
@@ -740,63 +777,143 @@
   }
 
   var readAllArmed = false;
+  var readAllBusy = false;
   var readAllTimer = null;
+  // The confirmation fixes the exact selection and its revision when it is
+  // shown, so a refresh or a filter change cannot silently alter what the
+  // second click sends.
+  var readAllUIDs = [];
+  var readAllRevision = 0;
+  // The guard swallows the second click of a double click. The label changes
+  // at once, but the button can confirm the action only after this short
+  // pause; requests in flight keep it disabled through updateReadAll.
+  var readAllGuarded = false;
+  var readAllGuardTimer = null;
+  var READ_ALL_GUARD_MS = 600;
 
   function disarmReadAll() {
     readAllArmed = false;
+    readAllUIDs = [];
+    readAllRevision = 0;
+    readAllGuarded = false;
     if (readAllTimer !== null) {
       clearTimeout(readAllTimer);
       readAllTimer = null;
     }
-    if (readAllButton) readAllButton.disabled = false;
-    if (readAllLabel) readAllLabel.textContent = 'Прочитать все';
+    if (readAllGuardTimer !== null) {
+      clearTimeout(readAllGuardTimer);
+      readAllGuardTimer = null;
+    }
+    updateReadAll();
   }
 
   if (readAllButton) {
-    readAllButton.addEventListener('click', async function () {
-      var targets = actionableItems();
-      if (!targets.length) {
-        toast('В этом фильтре нечего убирать.');
-        return;
-      }
+    readAllButton.addEventListener('click', async function (event) {
       if (!readAllArmed) {
+        var targets = actionableItems();
+        if (!targets.length) {
+          toast('В этом фильтре нечего убирать.');
+          return;
+        }
         readAllArmed = true;
-        readAllLabel.textContent = 'Точно убрать ' + targets.length + filterSuffix() + '?';
+        readAllGuarded = true;
+        readAllUIDs = targets.map(function (item) { return item.uid; });
+        readAllRevision = data.revision;
+        readAllLabel.textContent = 'Точно убрать ' + readAllUIDs.length + filterSuffix() + '?';
+        updateReadAll();
+        readAllGuardTimer = setTimeout(function () {
+          readAllGuardTimer = null;
+          readAllGuarded = false;
+          updateReadAll();
+        }, READ_ALL_GUARD_MS);
         readAllTimer = setTimeout(disarmReadAll, 5000);
         return;
       }
+      // The second click of a double click must not confirm the action. The
+      // pause above already covers the usual interval; detail > 1 also covers
+      // a slower OS double-click setting and keyboard repeats.
+      if (event && event.detail > 1) return;
+      var uids = readAllUIDs.slice();
+      var revision = readAllRevision;
+      readAllBusy = true;
       disarmReadAll();
-      readAllButton.disabled = true;
+      if (!uids.length) {
+        readAllBusy = false;
+        updateReadAll();
+        return;
+      }
+      var totals = { marked: 0, already: 0, skipped: 0, failed: 0 };
+      var chunkSize = 400;
+      // A fragment that cannot be marked stops the whole selection only when
+      // the mailbox was renumbered (stale-validity): every other UID is then
+      // invalid too. Other failures are counted and the next fragment goes on.
+      var stop = false;
       try {
-        var response = await fetch('/api/mark-all', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            uids: targets.map(function (item) { return item.uid; }),
-            revision: data.revision
-          })
-        });
-        var payload = {};
-        try { payload = await response.json(); } catch (parseError) { payload = {}; }
-        if (response.status === 409) {
-          if (payload.status === 'stale') {
-            toast('Список обновился. Показываю актуальные письма.');
-            await refresh(true);
-          } else {
-            toast('Идёт сбор дайджеста, попробуйте через минуту.');
-            readAllButton.disabled = false;
+        for (var start = 0; start < uids.length && !stop; start += chunkSize) {
+          var part = uids.slice(start, start + chunkSize);
+          // A stale revision means the digest moved on, not that these
+          // letters became unmarkable. Refresh and retry the same fragment
+          // once; advancing the loop here would silently skip up to 400
+          // letters. A second 409 or any other error counts one failed
+          // fragment, and the remaining parts still get their own request.
+          for (var attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              var chunkResponse = await fetch('/api/mark-all', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  uids: part,
+                  revision: revision,
+                  account_id: currentAccount()
+                })
+              });
+              var chunkPayload = {};
+              try { chunkPayload = await chunkResponse.json(); } catch (parseError) { chunkPayload = {}; }
+              if (chunkResponse.status === 409) {
+                if (chunkPayload.status === 'stale' && attempt === 0) {
+                  toast('Список обновился. Показываю актуальные письма.');
+                  await refresh(true);
+                  revision = data.revision;
+                  continue;
+                }
+                totals.failed += 1;
+                if (chunkPayload.status === 'stale' || chunkPayload.status === 'stale-validity') {
+                  toast('Список обновился. Показываю актуальные письма.');
+                  await refresh(true);
+                  revision = data.revision;
+                  if (chunkPayload.status === 'stale-validity') stop = true;
+                }
+                break;
+              }
+              if (!chunkResponse.ok) {
+                totals.failed += 1;
+                break;
+              }
+              totals.marked += chunkPayload.marked || 0;
+              totals.already += chunkPayload.already || 0;
+              totals.skipped += chunkPayload.skipped || 0;
+              if (typeof chunkPayload.revision === 'number' && chunkPayload.revision > 0) {
+                revision = chunkPayload.revision;
+              }
+              break;
+            } catch (chunkError) {
+              // One failed part must not cancel the rest of the selection.
+              totals.failed += 1;
+              break;
+            }
           }
-          return;
         }
-        if (!response.ok) throw new Error('status ' + response.status);
-        var message = 'Убрано ' + (payload.marked || 0);
-        if (payload.already) message += ', уже было ' + payload.already;
-        if (payload.skipped) message += ', пропущено ' + payload.skipped;
+        var message = 'Убрано ' + totals.marked;
+        if (totals.already) message += ', уже было ' + totals.already;
+        if (totals.skipped) message += ', пропущено ' + totals.skipped;
+        if (totals.failed) message += ', частей с ошибкой ' + totals.failed;
         toast(message + '.');
         await refresh(true);
       } catch (error) {
         toast('Не удалось убрать письма. Попробуйте ещё раз.');
-        readAllButton.disabled = false;
+      } finally {
+        readAllBusy = false;
+        updateReadAll();
       }
     });
   }

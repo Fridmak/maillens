@@ -9,11 +9,12 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Binder;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 
 import java.util.TimeZone;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 import mobile.App;
 import mobile.Mobile;
@@ -25,7 +26,9 @@ import mobile.Mobile;
  * binds to it for the loopback URL and token; closing the activity no longer
  * stops the server, so a manual run finishes and the configured background
  * interval keeps working. Android requires the ongoing notification for a
- * foreground service; its stop action ends the service and the server.
+ * foreground service; its stop action ends the server and reports the stopped
+ * state to a bound activity, which can start the server again without leaving
+ * the screen.
  */
 public final class MailLensService extends Service {
     /** Action that stops the service and the Go server. */
@@ -39,6 +42,14 @@ public final class MailLensService extends Service {
 
     private static final int ONGOING_ID = 1;
 
+    /** Persistent state that survives a service recreation. */
+    private static final String PREFS_NAME = "maillens_lifecycle";
+
+    private static final String PREF_FOREGROUND_PENDING = "foreground_pending";
+
+    /** Notification id used when the system refuses the foreground start. */
+    private static final int FOREGROUND_BLOCKED_ID = 2;
+
     /** Receives the server instance or a startup error. */
     public interface Listener {
         /** Called when the Go server is listening. */
@@ -46,6 +57,9 @@ public final class MailLensService extends Service {
 
         /** Called when the server could not start. */
         void onFailed(Exception error);
+
+        /** Called after the server stopped while the activity was bound. */
+        void onStopped();
     }
 
     /** Binder that exposes the service to the activity. */
@@ -57,17 +71,26 @@ public final class MailLensService extends Service {
     }
 
     private final IBinder binder = new LocalBinder();
-    private final AtomicBoolean starting = new AtomicBoolean();
     private final Object lifecycle = new Object();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile App app;
     private volatile Listener listener;
     private volatile boolean destroyed;
-    private volatile boolean stopping;
+    private volatile boolean foregroundPending;
+    /** Startup failure that a listener connected after the failure must see. */
+    private volatile Exception lastFailure;
+    private boolean starting;
+    private boolean stopping;
+    private boolean startWanted;
+    private long stopEpoch;
+    private volatile int lastStartId;
     private PowerManager.WakeLock wakeLock;
 
     @Override
     public void onCreate() {
         super.onCreate();
+        foregroundPending = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getBoolean(PREF_FOREGROUND_PENDING, false);
         acquireWakeLock();
         createChannels();
     }
@@ -77,24 +100,33 @@ public final class MailLensService extends Service {
      * are not postponed by the screen turning off.
      *
      * A partial wake lock does not keep the screen on; the ongoing notification
-     * still tells the user that collection is active.
+     * still tells the user that collection is active. Repeated calls are
+     * harmless, which lets the start paths share the same guard.
      */
     private void acquireWakeLock() {
-        PowerManager manager = getSystemService(PowerManager.class);
-        if (manager == null) {
-            return;
+        synchronized (lifecycle) {
+            if (wakeLock != null && wakeLock.isHeld()) {
+                return;
+            }
+            PowerManager manager = getSystemService(PowerManager.class);
+            if (manager == null) {
+                return;
+            }
+            PowerManager.WakeLock lock = manager.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK, "maillens:background");
+            lock.setReferenceCounted(false);
+            lock.acquire();
+            wakeLock = lock;
         }
-        PowerManager.WakeLock lock = manager.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK, "maillens:background");
-        lock.setReferenceCounted(false);
-        lock.acquire();
-        wakeLock = lock;
     }
 
     /** Releases the wake lock; a missing or already released lock is fine. */
     private void releaseWakeLock() {
-        PowerManager.WakeLock lock = wakeLock;
-        wakeLock = null;
+        PowerManager.WakeLock lock;
+        synchronized (lifecycle) {
+            lock = wakeLock;
+            wakeLock = null;
+        }
         if (lock != null && lock.isHeld()) {
             lock.release();
         }
@@ -103,21 +135,63 @@ public final class MailLensService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            boolean alreadyStopping;
             synchronized (lifecycle) {
+                alreadyStopping = stopping;
                 stopping = true;
+                startWanted = false;
+                // A start that is already inside Mobile.startVersioned must
+                // notice that this stop was requested after it began.
+                stopEpoch++;
             }
             stopForeground(STOP_FOREGROUND_REMOVE);
-            stopAppAndSelf();
+            if (alreadyStopping) {
+                // A stop worker is already winding the server down; it owns
+                // the lifecycle transition and reports the stopped state.
+                stopSelf(startId);
+            } else {
+                stopAppAndSelf(startId, true);
+            }
             return START_NOT_STICKY;
         }
         synchronized (lifecycle) {
-            stopping = false;
+            if (destroyed) {
+                return START_NOT_STICKY;
+            }
+            startWanted = true;
+            lastFailure = null;
+            // Pair the command id with the request it represents: the worker
+            // copies it only together with startWanted, so a newer command
+            // can never lend its id to an older start attempt.
+            lastStartId = startId;
         }
         int text = app == null ? R.string.notification_starting : R.string.notification_running;
         if (!startForegroundNow(getString(text))) {
-            stopSelf();
+            // A background start may be forbidden on Android 12+. Persist the
+            // state and tell the user instead of silently disabling the
+            // background forever; the next start from the activity retries.
+            rememberForegroundFailure();
+            IllegalStateException error = new IllegalStateException(
+                    getString(R.string.error_foreground_blocked));
+            boolean alreadyStopping;
+            synchronized (lifecycle) {
+                alreadyStopping = stopping;
+                stopping = true;
+                startWanted = false;
+                stopEpoch++;
+                lastFailure = error;
+            }
+            notifyFailed(error);
+            if (alreadyStopping) {
+                stopSelf(startId);
+            } else {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopAppAndSelf(startId, false);
+            }
             return START_NOT_STICKY;
         }
+        clearForegroundFailure();
+        acquireWakeLock();
         ensureStarted();
         return START_STICKY;
     }
@@ -127,54 +201,49 @@ public final class MailLensService extends Service {
         return binder;
     }
 
-    /** Registers the activity listener and delivers an already started app. */
+    /**
+     * Registers the activity listener and delivers the current outcome.
+     *
+     * A remembered startup failure is replayed for an activity that connected
+     * after the failure, so its screen never stays on the startup message.
+     */
     public void setListener(Listener value) {
-        listener = value;
-        App current = app;
-        if (value != null && current != null) {
+        App current;
+        Exception failure;
+        synchronized (lifecycle) {
+            listener = value;
+            // A stop owns the app while it is winding down; delivering onReady
+            // here would show a page for a server that is already closing.
+            current = value == null || stopping ? null : app;
+            failure = value == null ? null : lastFailure;
+        }
+        if (value == null) {
+            return;
+        }
+        if (current != null) {
             value.onReady(current);
+        } else if (failure != null) {
+            value.onFailed(failure);
         }
     }
 
-    /** Starts the Go server once, off the main thread. */
+    /**
+     * Starts the Go server once, off the main thread.
+     *
+     * The worker waits for an in-flight stop before it calls into Go. That
+     * ordering is what keeps a quick stop-to-start cycle from running two Go
+     * servers and deleting the run lock of the digest that is still winding
+     * down. A start request that arrives while the stop is running is kept in
+     * startWanted and served after the stop completes.
+     */
     private void ensureStarted() {
-        if (app != null || !starting.compareAndSet(false, true)) {
-            return;
-        }
-        new Thread(() -> {
-            try {
-                App started = Mobile.startVersioned(
-                        getFilesDir().getAbsolutePath(),
-                        TimeZone.getDefault().getID(),
-                        TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000,
-                        new AndroidNotifier(this),
-                        new AndroidSecretCipher(),
-                        BuildConfig.VERSION_NAME);
-                synchronized (lifecycle) {
-                    if (destroyed || stopping) {
-                        started.stop();
-                        if (stopping) {
-                            stopSelf();
-                        }
-                        return;
-                    }
-                    app = started;
-                }
-                updateOngoing(getString(R.string.notification_running));
-                Listener current = listener;
-                if (current != null) {
-                    current.onReady(started);
-                }
-            } catch (Exception error) {
-                Listener current = listener;
-                if (current != null) {
-                    current.onFailed(error);
-                }
-                stopSelf();
-            } finally {
-                starting.set(false);
+        synchronized (lifecycle) {
+            if (destroyed || starting || app != null) {
+                return;
             }
-        }, "maillens-start").start();
+            starting = true;
+        }
+        startWorker();
     }
 
     /** Posts the ongoing notification that makes the process foreground. */
@@ -193,8 +262,72 @@ public final class MailLensService extends Service {
         }
     }
 
-    /** Stops the Go server off the main thread and then stops the service. */
-    private void stopAppAndSelf() {
+    /**
+     * Remembers that the system refused the foreground start and explains the
+     * suspended background in a regular notification.
+     *
+     * The next start, normally when the user opens the activity, retries and
+     * clears the flag. This replaces the previous silent stopSelf().
+     */
+    private void rememberForegroundFailure() {
+        if (foregroundPending) {
+            return;
+        }
+        foregroundPending = true;
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_FOREGROUND_PENDING, true)
+                .apply();
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager == null) {
+            return;
+        }
+        Intent open = new Intent(this, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent content = PendingIntent.getActivity(this, 2, open,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        String text = getString(R.string.notification_foreground_blocked);
+        Notification notification = new Notification.Builder(this, CHANNEL_BACKGROUND)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(getString(R.string.notification_title))
+                .setContentText(text)
+                .setStyle(new Notification.BigTextStyle().bigText(text))
+                .setContentIntent(content)
+                .setAutoCancel(true)
+                .build();
+        manager.notify(FOREGROUND_BLOCKED_ID, notification);
+    }
+
+    /** Clears a persisted foreground refusal after a successful start. */
+    private void clearForegroundFailure() {
+        if (!foregroundPending) {
+            return;
+        }
+        foregroundPending = false;
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_FOREGROUND_PENDING, false)
+                .apply();
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager != null) {
+            manager.cancel(FOREGROUND_BLOCKED_ID);
+        }
+    }
+
+    /**
+     * Stops the Go server off the main thread and then stops the service.
+     *
+     * The stop completion is published through the lifecycle monitor before
+     * stopSelf: a start request that arrives meanwhile waits for the Go server
+     * to finish, then brings up a fresh instance. stopSelf(startId) only stops
+     * the service when no newer start command has arrived, so a quick
+     * stop-to-start cycle is not torn down by the old stop.
+     *
+     * The wake lock is released as soon as the server is down. A bound
+     * activity keeps the service object alive, so without this release the
+     * CPU would stay awake until onDestroy, which may never come.
+     */
+    private void stopAppAndSelf(int stopId, boolean notifyListener) {
         new Thread(() -> {
             App current;
             synchronized (lifecycle) {
@@ -204,8 +337,167 @@ public final class MailLensService extends Service {
             if (current != null) {
                 current.stop();
             }
-            stopSelf();
+            boolean restart;
+            boolean keepWakeLock;
+            synchronized (lifecycle) {
+                stopping = false;
+                restart = startWanted && !destroyed && app == null && !starting;
+                keepWakeLock = startWanted && !destroyed;
+                if (restart) {
+                    // The stop won the race against a start worker that had
+                    // already exited; serve the pending start here. The worker
+                    // consumes startWanted itself.
+                    starting = true;
+                }
+                lifecycle.notifyAll();
+            }
+            if (restart) {
+                startWorker();
+            }
+            if (!keepWakeLock) {
+                releaseWakeLock();
+            }
+            if (notifyListener) {
+                notifyStopped();
+            }
+            stopSelf(stopId);
         }, "maillens-stop").start();
+    }
+
+    /** Starts the worker thread for a claimed start slot. */
+    private void startWorker() {
+        new Thread(() -> {
+            try {
+                for (;;) {
+                    long epoch;
+                    int attemptStartId;
+                    synchronized (lifecycle) {
+                        while (stopping && !destroyed) {
+                            try {
+                                lifecycle.wait();
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                return;
+                            }
+                        }
+                        if (destroyed || !startWanted) {
+                            return;
+                        }
+                        startWanted = false;
+                        epoch = stopEpoch;
+                        // A newer start command may replace lastStartId while
+                        // Go is starting; this attempt keeps the id it serves.
+                        attemptStartId = lastStartId;
+                    }
+                    acquireWakeLock();
+                    App started;
+                    try {
+                        started = Mobile.startVersioned(
+                                getFilesDir().getAbsolutePath(),
+                                TimeZone.getDefault().getID(),
+                                TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60000,
+                                new AndroidNotifier(this),
+                                new AndroidSecretCipher(),
+                                BuildConfig.VERSION_NAME);
+                    } catch (Exception error) {
+                        boolean reportFailure;
+                        synchronized (lifecycle) {
+                            // A stop or a newer start owns the lifecycle now;
+                            // reporting this attempt would race with it.
+                            reportFailure = !destroyed && !stopping
+                                    && stopEpoch == epoch && !startWanted;
+                            if (reportFailure) {
+                                lastFailure = error;
+                            }
+                        }
+                        if (reportFailure) {
+                            notifyFailed(error);
+                            releaseWakeLock();
+                            stopSelf(attemptStartId);
+                        }
+                        return;
+                    }
+                    boolean discarded;
+                    synchronized (lifecycle) {
+                        discarded = destroyed || stopping || stopEpoch != epoch;
+                        if (!discarded) {
+                            app = started;
+                            lastFailure = null;
+                        }
+                    }
+                    if (discarded) {
+                        started.stop();
+                        continue;
+                    }
+                    deliverReady(started, epoch);
+                    return;
+                }
+            } finally {
+                boolean restart;
+                synchronized (lifecycle) {
+                    starting = false;
+                    restart = startWanted && !destroyed && !stopping && app == null;
+                    lifecycle.notifyAll();
+                }
+                if (restart) {
+                    ensureStarted();
+                }
+            }
+        }, "maillens-start").start();
+    }
+
+    /**
+     * Publishes a started app on the main thread.
+     *
+     * ACTION_STOP also runs on the main thread, so the check here is ordered
+     * after any stop that was requested while Go was starting. A stale publish
+     * must neither deliver onReady for a closing app nor re-post the ongoing
+     * notification after stopForeground removed it.
+     */
+    private void deliverReady(App ready, long epoch) {
+        mainHandler.post(() -> {
+            synchronized (lifecycle) {
+                if (destroyed || stopping || stopEpoch != epoch || app != ready) {
+                    return;
+                }
+            }
+            updateOngoing(getString(R.string.notification_running));
+            Listener current = listener;
+            if (current != null) {
+                current.onReady(ready);
+            }
+        });
+    }
+
+    /** Delivers a startup failure unless a newer start has replaced it. */
+    private void notifyFailed(Exception error) {
+        mainHandler.post(() -> {
+            synchronized (lifecycle) {
+                if (destroyed || lastFailure != error) {
+                    return;
+                }
+            }
+            Listener current = listener;
+            if (current != null) {
+                current.onFailed(error);
+            }
+        });
+    }
+
+    /** Delivers the stopped state unless a start already replaced the stop. */
+    private void notifyStopped() {
+        mainHandler.post(() -> {
+            synchronized (lifecycle) {
+                if (destroyed || stopping || startWanted
+                        || app != null || lastFailure != null) {
+                    return;
+                }
+            }
+            Listener current = listener;
+            if (current != null) {
+                current.onStopped();
+            }
+        });
     }
 
     /** Replaces the text of the ongoing notification. */
@@ -265,6 +557,7 @@ public final class MailLensService extends Service {
             listener = null;
             current = app;
             app = null;
+            lifecycle.notifyAll();
         }
         if (current != null) {
             // Avoid blocking the main thread while a digest run is winding down.

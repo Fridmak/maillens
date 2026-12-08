@@ -3,7 +3,9 @@
 // The local server owns live data, so pages and API calls always go to the
 // network. Only the manifest and the icons are cached for the install prompt
 // and for a fast standalone window start.
-const CACHE = 'maillens-pwa-v1';
+// Bump the suffix whenever the cached icons or the manifest change; the
+// activate handler deletes every older cache, so an installed PWA updates.
+const CACHE = 'maillens-pwa-v2';
 const PRECACHE = [
   '/manifest.webmanifest',
   '/assets/icon-192.png',
