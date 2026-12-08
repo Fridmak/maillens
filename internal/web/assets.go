@@ -47,7 +47,7 @@ var iconMaskablePNG []byte
 
 // The WOFF2 files live in assets/fonts and are served from /assets/fonts/.
 // The stylesheet refers to that absolute path, so a page opened from output/
-// as a file falls back to the system serif and sans instead of breaking.
+// as a file falls back to the system sans stack instead of breaking.
 
 // CSS returns the embedded stylesheet.
 //
