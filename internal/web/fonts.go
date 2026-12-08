@@ -8,7 +8,7 @@ import (
 // fontFS holds the local text faces used by the Reading Room design.
 //
 // The files are served by the local HTTP server; the standalone digest opened
-// from output/ falls back to Georgia and Segoe UI because a file:// page cannot
+// from output/ falls back to the system sans stack because a file:// page cannot
 // fetch /assets. Keeping the fonts as separate files avoids adding hundreds of
 // kilobytes of base64 to every generated page.
 //
@@ -23,9 +23,6 @@ var fontNames = map[string]bool{
 	"manrope-cyr-ext.woff2": true,
 	"manrope-cyr.woff2":     true,
 	"manrope-lat.woff2":     true,
-	"serif4-cyr-ext.woff2":  true,
-	"serif4-cyr.woff2":      true,
-	"serif4-lat.woff2":      true,
 }
 
 // Font returns one embedded WOFF2 face by its bare file name.

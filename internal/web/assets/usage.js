@@ -55,7 +55,7 @@
   function scaleX(key, value) {
     var nodes = document.querySelectorAll('[data-usage="' + key + '"]');
     for (var i = 0; i < nodes.length; i += 1) {
-      nodes[i].style.transform = value;
+      nodes[i].style.transform = 'scaleX(' + value + ')';
     }
   }
 
