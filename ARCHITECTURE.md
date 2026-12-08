@@ -9,10 +9,10 @@
 - Пакеты не знают о `main`, не читают глобальные переменные и не пишут в `stdout` без необходимости.
 - Все внешние эффекты (IMAP, LLM, файлы, уведомления, часы) скрыты за интерфейсами и подменяются в тестах.
 - Секретов в коде нет. Пароли почт и ключи модели шифруются и лежат в локальной SQLite `secrets.db`; env и старые файлы остаются fallback-источниками и читаются при миграции. `config.json`, `maillens.db`, `secrets.db`, `secrets.key`, `llm-quota.json`, `state.json`, `output/`, логи и `.exe` в `.gitignore`.
-- Источник истины — SQLite (`maillens.db`): обработанные письма, UIDVALIDITY, история. `state.json` читается только при миграции, `digest.json`/`digest.html` — производные артефакты для страницы.
+- Источник истины — SQLite (`maillens.db`): обработанные письма, UIDVALIDITY, история и Message-ID писем, отмеченных пользователем. `state.json` читается только при миграции, `digest.json`/`digest.html` — производные артефакты для страницы.
 - Ошибки оборачиваются с контекстом: `fmt.Errorf("imap: select inbox: %w", err)`.
 - Документация — по-английски, комментарии к экспортируемым сущностям обязательны.
-- Тесты рядом с кодом: `X.go` → `X_test.go`. Цель — не ниже 75% покрытия по всему модулю.
+- Тесты рядом с кодом: `X.go` → `X_test.go`. Порог CI — 80% покрытия библиотечных пакетов; `cmd/maillens` в расчёт не входит.
 
 ## Пакеты
 
@@ -23,10 +23,10 @@
 | `internal/timewindow` | Окно дат: `cutoff_date` в зоне пользователя, `days_back`, запас для IMAP |
 | `internal/maildate` | Единый разбор дат писем, заголовков и старых файлов |
 | `internal/runstate` | Durable-состояние проверок: попытка, успех, ошибка |
-| `internal/itemcache` | Кэш разбора по Message-ID между аккаунтами |
+| `internal/itemcache` | Кэш разбора по Message-ID и scope между аккаунтами |
 | `internal/schedule` | Политика интервала, бэкофф и общий цикл планировщика |
 | `internal/journal` | Интерфейс журнала: UIDVALIDITY, дедупликация, история |
-| `internal/journal/sqlite` | SQLite-журнал: схема, транзакции, импорт `state.json` |
+| `internal/journal/sqlite` | SQLite-журнал: схема, транзакции, `seen_message_ids`, импорт `state.json` |
 | `internal/state` | Чтение старого `state.json` для миграции |
 | `internal/psrun` | Запуск PowerShell через UTF-16 `-EncodedCommand` |
 | `internal/secrets` | Пароль Gmail; ключ модели: SQLite → env → legacy-файл |
@@ -38,7 +38,7 @@
 | `internal/imap` | Минимальный IMAP-клиент: login, select, search unseen, fetch |
 | `internal/llm` | HTTP-клиент OpenAI-совместимого API, парсинг и валидация JSON |
 | `internal/classify` | Локальный резервный классификатор по ключевым словам |
-| `internal/digest` | Сценарий сборки: страницы, cutoff, дедуп, история, запись файлов, отметка «прочитано» |
+| `internal/digest` | Сценарий сборки: страницы, `VisibleItems`, cutoff, дедуп, история, запись файлов, отметка «прочитано» |
 | `internal/web` | Встроенные CSS/JS и HTML-страницы дайджеста, настроек, проверки |
 | `internal/httpapi` | Локальный HTTP-сервер: маршруты, CSRF, самопроверка |
 | `internal/notify` | Уведомление Windows за интерфейсом |
@@ -75,7 +75,7 @@ type Result struct { Content string; Usage Usage; Cost float64 }
 func New(opts Options) *Client
 func (c *Client) Complete(ctx context.Context, prompt string) (Result, error) // пауза и хук перед каждой попыткой; повтор не выше MaxTokensCap
 func (c *Client) Models(ctx context.Context) ([]string, error) // GET /models, 20 с, 1 MiB; ErrModelsUnsupported для не-JSON
-func ParseItems(content string, messages []domain.Message) ([]domain.Item, error) // строгая валидация
+func ParseItems(content string, messages []domain.Message) ([]domain.Item, error) // структура и индексы; значения нормализуются
 
 // llmprovider
 type Profile struct { ID, Name, BaseURL, Model string; MaxTokens int; Keyless bool; BatchSize, MinIntervalSeconds int; APIKeyEnv, APIKeyFile string }
@@ -122,12 +122,13 @@ func (s *Store) Load() (domain.State, error)
 type Journal interface {
     UIDValidity(ctx) (string, error)
     SetUIDValidity(ctx, string) error
-    Reset(ctx) error
+    Reset(ctx) error // удаляет UID-записи; seen_message_ids переживает сброс
     SeenUIDs(ctx) (map[string]bool, error)
-    SeenMessageIDs(ctx) (map[string]bool, error)
+    SeenMessageIDs(ctx) (map[string]bool, error) // mails + seen_message_ids
     Contains(ctx, uid string) (bool, error)
-    MarkProcessed(ctx, domain.HistoryEntry) (bool, error)
-    AddProcessed(ctx, []domain.HistoryEntry) (int, error)
+    MarkProcessed(ctx, domain.HistoryEntry) (bool, error) // отметка пользователя
+    AddProcessed(ctx, []domain.HistoryEntry) (int, error) // карточки прогона, без seen_message_ids
+    AddMarked(ctx, []domain.HistoryEntry) (int, error)    // отметки пользователя, с seen_message_ids
     History(ctx, limit int) ([]domain.HistoryEntry, error)
     Count(ctx) (int, error)
 }
@@ -177,11 +178,13 @@ func Default() Config
 func (c Config) Validate() error // делегирует llmprovider.Validate: https кроме loopback, лимиты, уникальные id
 
 // digest
-type Service struct { ... } // зависимости через интерфейсы; Run и отметки сериализованы мьютексом
+type Service struct { ... } // каждый аккаунт держит свой Service для отметок; прогон ограничен его run.lock
+func VisibleItems(items []domain.Item, window timewindow.Window) []domain.Item // days_back не скрывает, cutoff скрывает
 func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error)
-func (s *Service) MarkRead(ctx context.Context, uid string, paths Paths, window timewindow.Window, historyLimit int) (MarkResult, error)
+func (s *Service) MarkRead(ctx context.Context, paths Paths, req MarkRequest, historyLimit int) (MarkResult, error)
 func (s *Service) MarkManyRead(ctx context.Context, paths Paths, req MarkRequest, historyLimit int) (MarkResult, error)
-// MarkRequest{UIDs, Revision, Window}; ErrStaleRevision -> 409 stale
+// MarkRequest{UIDs, Revision, Window}; ErrStaleRevision -> 409 stale;
+// ErrStaleUIDValidity -> 409 stale-validity
 
 // httpapi
 func New(deps Deps) *Server
@@ -192,7 +195,7 @@ func (s *Server) Serve(listener net.Listener) error
 
 // app
 func Build(cfgPath string, opts ...Option) (*App, error)
-func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error // сначала валидация, потом секреты и config.json
+func (a *App) SaveSetup(cfg config.Config, password, apiKey string) error // валидация -> config.json -> секреты; сбой секрета откатывает конфиг
 func (a *App) SecretStatus() (passwordSet, apiKeySet bool) // только флаги, без значений
 func (a *App) MaskedAPIKey() string // частично скрытый ключ активного профиля
 func (a *App) AddProvider(llmprovider.Profile, string) (llmprovider.Profile, error)
@@ -214,7 +217,7 @@ func (a *App) PrivateDefault() bool // публичный профиль вкл�
 Каждый профиль получает отдельный каталог `data/accounts/<id>/`:
 
 ```text
-maillens.db      журнал UID и Message-ID
+maillens.db      журнал UID и Message-ID, seen_message_ids
 output/          digest.json, digest.html, digest.md
 usage.json       дневная статистика
 usage.log        строки по каждому прогону с токенами
@@ -227,13 +230,72 @@ run.lock         блокировка одного прогона
 редиректит на `/`; сервер принимает её только для навигационных запросов
 (`Sec-Fetch-Mode: navigate`, сайт `none` или `same-origin`), чтобы сторонняя
 картинка не меняла активный ящик. Клиенты без Fetch Metadata допускаются.
-Планировщик обходит включённые профили последовательно,
-поэтому модель никогда не получает несколько промптов одновременно. Общий
-`daily_token_limit` считается по `usage.log` всех профилей, а `itemcache` хранит
-разбор по Message-ID: одинаковое письмо в двух ящиках классифицируется один раз.
+
+Планировщик обходит включённые профили последовательно, поэтому модель никогда не
+получает несколько промптов одновременно. У каждого аккаунта свой `digest.Service`
+для отметок и свой `run.lock`: два прогона одного ящика не идут одновременно,
+отметки одного ящика сериализует мьютекс сервиса. Общего мьютекса на всё
+приложение нет. Пока активный ящик собирается, HTTP отвечает на отметки 409
+`busy`. `daily_email_limit` и `usage.json` считаются на ящик. Лимит
+определяет переход в локальный режим, а не остановку: все письма прогона, включая
+разобранные локальным резервом, попадают в `usage.json`.
+`daily_token_limit` — общий для всех профилей: на старте прогон получает
+остаток по `usage.log` всех ящиков и расходует его на все пакеты, не сбрасывая
+между ними. Токены и стоимость неудачных вызовов, которые уже дошли до
+провайдера, тоже входят в бюджет и `usage.log`.
+
+`itemcache` хранит разбор по Message-ID и scope: инструкции, метка модели и
+приватный режим. Одинаковое письмо в двух ящиках классифицируется один раз, но
+после смены этих настроек старый ответ не переиспользуется. Ответ из кэша
+считается модельным: он попадает в журнал, а прогон получает `source: llm`.
+Прогон считается локальным, только если ни одна карточка не пришла от модели или
+её кэша.
+
 Флаг `private_mode` у профиля убирает тела писем из промпта: модель получает
-только тему, отправителя и дату, локальный классификатор по-прежнему читает
-письмо внутри процесса.
+тему, отправителя, дату и маркер `[тело письма скрыто приватным режимом]`,
+локальный классификатор по-прежнему читает письмо внутри процесса. Контракт
+запрещает занижать важность из-за скрытого тела и разрешает «неясно» только когда
+ни тема, ни отправитель не дают сути.
+
+Если модель недоступна или ответ не разобран, `classify.LocalAt` применяет первое
+совпадение правил: неизвестное письмо — «средняя», банковское списание,
+блокировка, долг и срок платежа — «высокая», баланс и тариф — «средняя».
+Локальные карточки не журналируются автоматически и до отметки могут быть
+разобраны повторно.
+
+## Журнал, окно дат и отметки
+
+`maillens.db` хранит `mails` (UID, Message-ID, карточки и история) и
+`meta.uidvalidity`. При смене `UIDVALIDITY` `Reset` удаляет `mails`: история и
+UID-записи очищаются, а `seen_message_ids` остаётся. `AddProcessed` (карточки
+прогона) пишет только `mails`; `AddMarked` и импорт `state.json` дополнительно
+запоминают непустой Message-ID. Поэтому после сброса непомеченное письмо
+возвращается как новое под новым UID, а помеченное — нет.
+
+`digest.VisibleItems` — единственное правило видимости сохранённых карточек:
+`days_back` ограничивает только выборку IMAP, поэтому уже собранные карточки
+остаются, пока пользователь их не отметит; `cutoff_date` — явный фильтр
+отображения и скрывает карточки раньше даты. Карточки с неразбираемой датой
+остаются видимыми. То же правило используют прогон, чтение страницы и отметки.
+
+`pending` в `digest.json` — число писем, которые следующий запуск ещё должен
+обработать: ошибки загрузки и письма сверх `max_emails` считаются, успешно
+загруженные письма — нет. Дедуп по Message-ID применяется к загруженным письмам;
+письмо за лимитом не загружается, поэтому его Message-ID не проверяется. Поле
+пишется и тогда, когда новых писем нет.
+
+Прогон сначала пишет `digest.json`, затем журналирует модельные карточки (свежие и
+из кэша); локальные остаются вне журнала. Сбой журнала оставляет карточку видимой:
+следующий прогон может показать её снова, но не теряет.
+
+`POST /api/mark` принимает `uid`, `account_id` и `revision`; `POST /api/mark-all`
+— `uids`, `account_id` и `revision`. Пустой `account_id` — активный ящик,
+неизвестный — 404. Устаревшая ревизия — 409 `stale`, карточка из старой
+`UIDVALIDITY` — 409 `stale-validity`, идущий сбор активного ящика — 409 `busy`;
+`revision: 0` отключает проверку для старых страниц. Обе операции идут через
+общий `markSelected`: пересекают выборку с окном, идемпотентны, а при опустошении
+сбрасывают `scanned`, `target`, `note` и ставят `complete: true`. «Прочитать все»
+отправляет карточки частями по 400; сервер принимает до 500 UID за запрос.
 
 ## Поставщики модели
 
@@ -255,9 +317,17 @@ URL (https, кроме loopback), требует модель, зажимает 
 токенов ответа, 8 писем — 462 из 1500, поэтому пять оставляют запас на длинные
 summary.
 
+`prompt.Contract` требует JSON-массив с элементом на каждое письмо и индексами
+1..N. `llm.ParseItems` допускает одну markdown-обёртку, обрезает summary до 220
+символов и action до 120, а неизвестные значения нормализует: категория —
+«другое», важность — «низкая». Строгой проверки значений нет, поэтому ответ с
+неизвестной важностью не отклоняется, а становится низким.
+
 `llm.Client` выдерживает паузу и вызывает `BeforeRequest` перед каждой попыткой,
 включая повтор. Повтор не поднимает бюджет выше `MaxTokensCap`, который `app`
 равен объявленному `max_tokens` профиля: для бесплатного это 1500, а не 3000.
+`Complete` суммирует usage и cost всех попыток, включая неудачные: `runUsage`
+считает их в бюджете прогона, а `usage.json` — в дневной статистике.
 Ответ 429 или 402 возвращается как `llm.ErrRateLimited`.
 
 `internal/llmquota` считает запросы к бесплатному провайдеру в `llm-quota.json`
@@ -313,14 +383,15 @@ Keystore blob на Android). Значение шифруется до `INSERT`, 
 
 ## Настройки
 
-- `GET /api/settings` отдаёт `email`, `imap_host`, `days_back`, `cutoff_date`, `max_emails`, `body_chars`, `min_interval_minutes`, `daily_email_limit`, `llm`, `providers`, `active_provider`, `presets`, `quota` (включая `blocked` и `blocked_until`), `privacy_warning`, флаги `password_set`, `api_key_set`, `keyless`, `api_key_masked` и `secret_problem` — понятное сообщение при ошибке расшифровки. Полных значений секретов и путей к их файлам в ответе нет.
+- `GET /api/settings` отдаёт `accounts`, `active_account`, `email`, `imap_host`, `days_back`, `cutoff_date`, `max_emails`, `body_chars`, `min_interval_minutes`, `daily_email_limit`, `daily_token_limit`, `private_mode`, `llm`, `providers`, `active_provider`, `presets`, `quota` (включая `blocked` и `blocked_until`), `privacy_warning`, `privacy_emails`, `privacy_active`, флаги `password_set`, `api_key_set`, `keyless`, `api_key_masked` и `secret_problem` — понятное сообщение при ошибке расшифровки. Полных значений секретов и путей к их файлам в ответе нет.
 - `POST /api/settings` принимает частичный набор: `nil` сохраняет текущее значение, пустые `password` и `api_key` оставляют прежние. `llm` из legacy-формы обновляет активный профиль. Обработчик валидирует конфиг до `SaveSetup`, поэтому отклонённая форма не трогает ни конфиг, ни секреты.
+- Все мутации конфига (`SaveConfig`, `SaveSetup`, аккаунты, провайдеры, промпт) сериализованы `cfgMut`. `SaveSetup`, `AddAccount` и `UpdateAccount` пишут в порядке валидация → `config.json` → секрет; при ошибке секрета предыдущий конфиг возвращается на диск. `RemoveAccount` сохраняет конфиг до закрытия журнала и удаления пароля.
 - `POST /api/provider/{add,update,remove,select,test}` управляют профилями: валидация до записи, пустой `api_key` сохраняет текущий, последний профиль удалить нельзя. `test` делает один запрос через выбранный профиль и возвращает модель, ответ и время.
 - `GET /api/update` спрашивает GitHub о последнем релизе через `Deps.UpdateCheck`: 200 отдаёт `current`, `latest`, `url` и `update`, 502 — ошибку сети или ответа. Ничего не скачивается и не устанавливается.
 - `SaveSetup` шифрует пароль почты и ключ модели в `secrets.db`, очищает legacy-поля `password_file`/`api_key_file` в `config.json` и удаляет старый файл только внутри каталога данных.
 - `MaskedAPIKey` оставляет первые и последние символы, середину заменяет на `...`; короткие значения скрываются полностью. Страница и JSON получают только эту маску.
 - `GET /api/models` идёт через `Deps.Models`: 200 с `{"models":[...],"supported":true}`, 400 без ключа, 502 при ошибке провайдера с `{"detail":"..."}`. Провайдер без JSON-списка даёт 200 с `supported:false`. Ключ не попадает ни в ответ, ни в текст ошибки.
-- `GET /api/digest` отдаёт `domain.Digest` и транспортное поле `running` из `Deps.RunActive`. Поле не пишется в `output/digest.json`: файл остаётся доменным.
+- `GET /api/digest` отдаёт `domain.Digest` с `pending` из последнего прогона и транспортное поле `running` из `Deps.RunActive`. `running` не пишется в `output/digest.json`: файл остаётся доменным.
 - `POST /api/refresh` при повторе раньше минуты отвечает 429, `Retry-After` в секундах и `retry_after` в JSON. Остаток считается от `lastRefresh` и `Deps.Now`, минимум одна секунда.
 - `POST /api/prompt` сначала сохраняет инструкцию и вызывает `SaveConfig` только для legacy-полей `model`, `cutoff`, `max_emails`: промпт можно сохранить до заполнения аккаунта.
 - Модель выбирается в одном диалоге на обеих платформах: кнопка с текущим значением, поиск, список провайдера, ручной ввод и «Обновить список». На ширине до 640 px это нижняя панель, шире - центрированный диалог; DOM, скрипт и тексты общие. При ошибке провайдера список не очищается; для провайдера без JSON-списка (бесплатный Pollinations) показываются подсказки пресета и ручной ввод.
@@ -335,8 +406,10 @@ Keystore blob на Android). Значение шифруется до `INSERT`, 
 - `MainActivity` держит в WebView только origin приложения, остальные http(s)-ссылки открывает через системный обработчик (Gmail для `mail.google.com`), а `file:`, `intent:`, `javascript:` блокирует. `allowBackup=false`, cleartext разрешён только для `127.0.0.1`.
 - `StartAt` получает IANA-зону и запасное смещение из Java: Go на Android считает `time.Local` равным UTC. Пакет `mobile` встраивает `time/tzdata`, а `app.WithLocation` передаёт зону во все расчёты дат и в отображение.
 - `AndroidSecretCipher` реализует `mobile.SecretCipher` через Android Keystore: AES-256-GCM, alias `maillens-secrets-v1`, без user-authentication, формат `version(1) || nonce(12) || ciphertext+tag`. Ключ не экспортируется; копия `secrets.db` на другом устройстве не расшифровывается.
-- `app.SaveSetup` шифрует пароль и ключ в `secrets.db` и обновляет `config.json`; `SecretStatus` отдаёт только булевы флаги, `SecretProblem` — текст ошибки расшифровки без значения.
+- `app.SaveSetup` пишет `config.json`, затем шифрует пароль и ключ в `secrets.db`; сбой секрета откатывает конфиг. `SecretStatus` отдаёт только булевы флаги, `SecretProblem` — текст ошибки расшифровки без значения.
 - `MailLensService` — foreground-служба с постоянным уведомлением: владеет единственным Go-приложением, переживает закрытие Activity и запускает фоновый сбор. Activity только привязывается к службе. Действие «Остановить» останавливает сервер и службу.
+- `StartVersioned` до `app.Build` удаляет корневой `run.lock` и все `accounts/*/run.lock`: после убитого процесса эти блокировки заведомо мертвы. Сбой удаления останавливает старт, чтобы приложение не осталось навсегда «занятым».
+- `RunStartup` занимает тот же busy-флаг и `runWG`, что и периодический цикл, до возврата управления; поэтому стартовый прогон не пересекается с `schedule.Loop`. `Stop` сначала отменяет прогон, затем ждёт завершения планировщика и `App.Close`.
 - Планировщик общий с ПК (`internal/schedule`): интервал и durable-состояние одинаковы, различаются только источник пробуждения и питание. Wake lock берётся на время прогона, а не на всю жизнь службы.
 
 ## Фоновые проверки
@@ -346,9 +419,40 @@ Keystore blob на Android). Значение шифруется до `INSERT`, 
 | ПК | старт процесса, задача Планировщика Windows при входе и разблокировке, периодический цикл по `min_interval_minutes`, кнопка в интерфейсе |
 | Android | старт foreground-службы, периодический цикл по `min_interval_minutes`, кнопка в интерфейсе |
 
-Периодический цикл один и тот же: `schedule.Loop` спрашивает `App.Due` и `App.NextRunDelay`. Время попытки хранится в `run-state.json` (`internal/runstate`), поэтому пустой прогон и перезапуск процесса не сбивают расписание. После ошибки действует пауза `schedule.Backoff` (5 минут). На ПК цикл живёт только пока запущен процесс: во время сна или выключения проверок нет, и это явно описано в README.
+Периодический цикл один и тот же: `schedule.Loop` спрашивает `App.Due` и
+`App.NextRunDelay`. Время попытки хранится в `run-state.json` (`internal/runstate`),
+поэтому пустой прогон и перезапуск процесса не сбивают расписание. После ошибки
+действует пауза `schedule.Backoff` (5 минут). Пока проверка включена, `Loop`
+пересчитывает таймер не реже раза в минуту, чтобы сон и пробуждение не сдвигали
+интервал. `NextRunDelay` и `NextRunDelayFor` поднимают ожидание до остатка чужого
+`run.lock`; сам backoff не больше минуты, поэтому занятый лок не заставляет цикл
+пробовать раз в секунду.
+
+`RunStartup` занимает busy-флаг и `runWG` до возврата, поэтому стартовый прогон не
+пересекается с периодическим. `App.Close` отменяет прогоны, ждёт `runWG` и только
+потом закрывает журналы и keystore; `Run`, `RunStartup`, `RunOnce` и `RunAsync`
+регистрируются в `runWG` до работы с журналом. На ПК цикл живёт только пока
+запущен процесс: во сне или после выключения проверок нет.
 
 За проход проверяются все включённые почты по очереди; выключенная почта пропускается, её файлы остаются на диске. Страница «Проверка» повторяет этот обход: отдельные строки пароля и IMAP для каждого включённого ящика, приватный режим в деталях и состояние активного аккаунта.
+
+## Уведомления
+
+Оба notifier используют один слот почтовых уведомлений на приложение: Windows —
+фиксированные `Tag = mail` и `Group = maillens`, Android — постоянный id `100`.
+Новое уведомление заменяет предыдущее, в том числе уведомление другого ящика. Это
+осознанное решение: длинная проверка не заваливает центр уведомлений, а адрес
+ящика остаётся в заголовке. Один прогон одного ящика отправляет не больше одного
+уведомления; ошибка сбора тоже заменяет предыдущее уведомление. Windows использует
+AppUserModelID Windows PowerShell: у программы без установщика нет собственной
+toast-identity.
+
+## Иконки
+
+`scripts/windows/make-icon.py` — источник `cmd/maillens/maillens.ico` (exe и
+значок трея) и PWA PNG в `internal/web/assets/`. Рисунок один: тёмная плитка и
+кремовая карточка. Android adaptive icon задан отдельными vector drawable с той же
+палитрой; скрипт его не генерирует.
 
 ## Окно приложения
 
