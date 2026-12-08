@@ -147,6 +147,9 @@ type State struct {
 
 // Digest is the content of digest.json consumed by the page.
 type Digest struct {
+	// AccountID names the mailbox the digest was served for. The application
+	// attaches it to the returned copy; digest.json does not store it.
+	AccountID   string         `json:"account_id,omitempty"`
 	Generated   string         `json:"generated"`
 	Updated     string         `json:"updated,omitempty"`
 	Revision    int            `json:"revision"`
