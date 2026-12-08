@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -103,7 +104,7 @@ func TestMarkProcessedEnrichesMissingFields(t *testing.T) {
 	if history[0].Summary != "подробности" || history[0].Action != "ответить" || history[0].Link == "" {
 		t.Fatalf("fields not enriched: %+v", history[0])
 	}
-	if history[0].MessageID != "<m20@x>" {
+	if history[0].MessageID != "m20@x" {
 		t.Fatalf("message id=%q", history[0].MessageID)
 	}
 }
@@ -112,6 +113,33 @@ func TestMarkProcessedRejectsEmptyUID(t *testing.T) {
 	store := openTestStore(t)
 	if _, err := store.MarkProcessed(context.Background(), entry("", "<a@x>", "2026-12-05T19:00:00Z")); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestMessageIDsAreStoredCanonically(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	created, err := store.MarkProcessed(ctx, entry("70", "<same@example.com>", "2026-12-05T19:00:00Z"))
+	if err != nil || !created {
+		t.Fatalf("created=%v err=%v", created, err)
+	}
+	created, err = store.MarkProcessed(ctx, entry("71", " same@example.com ", "2026-12-05T19:01:00Z"))
+	if err != nil {
+		t.Fatalf("second mark: %v", err)
+	}
+	if created {
+		t.Fatal("a bracketed and a plain Message-ID must name the same letter")
+	}
+	if count, _ := store.Count(ctx); count != 1 {
+		t.Fatalf("count=%d, want one row for one letter", count)
+	}
+	ids, err := store.SeenMessageIDs(ctx)
+	if err != nil || !ids["same@example.com"] || len(ids) != 1 {
+		t.Fatalf("ids=%v err=%v", ids, err)
+	}
+	history, err := store.History(ctx, 1)
+	if err != nil || len(history) != 1 || history[0].MessageID != "same@example.com" {
+		t.Fatalf("history=%+v err=%v", history, err)
 	}
 }
 
@@ -153,7 +181,7 @@ func TestSeenMapsAndContains(t *testing.T) {
 		t.Fatalf("uids=%v err=%v", uids, err)
 	}
 	ids, err := store.SeenMessageIDs(ctx)
-	if err != nil || !ids["<m40@x>"] || len(ids) != 1 {
+	if err != nil || !ids["m40@x"] || len(ids) != 1 {
 		t.Fatalf("ids=%v err=%v", ids, err)
 	}
 	found, err := store.Contains(ctx, "40")
@@ -222,12 +250,346 @@ func TestResetAndImportState(t *testing.T) {
 	if count != 0 {
 		t.Fatalf("count after reset=%d", count)
 	}
+	uids, err := store.SeenUIDs(ctx)
+	if err != nil || len(uids) != 0 {
+		t.Fatalf("uids after reset=%v err=%v, the UID scope must be cleared", uids, err)
+	}
+	ids, err := store.SeenMessageIDs(ctx)
+	if err != nil || !ids["m60@x"] {
+		t.Fatalf("ids after reset=%v err=%v, Message-ID dedup must survive", ids, err)
+	}
+}
+
+func TestOpenDoesNotMigrateRunJournalToSeenMessageIDs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	raw, err := sql.Open("sqlite", dsn(path))
+	if err != nil {
+		t.Fatalf("open legacy: %v", err)
+	}
+	const legacySchema = `
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE mails (
+    uid          TEXT PRIMARY KEY,
+    message_id   TEXT,
+    subject      TEXT NOT NULL DEFAULT '',
+    from_addr    TEXT NOT NULL DEFAULT '',
+    mail_date    TEXT NOT NULL DEFAULT '',
+    importance   TEXT NOT NULL DEFAULT '',
+    category     TEXT NOT NULL DEFAULT '',
+    summary      TEXT NOT NULL DEFAULT '',
+    action       TEXT NOT NULL DEFAULT '',
+    link         TEXT NOT NULL DEFAULT '',
+    processed_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX mails_message_id
+    ON mails(message_id) WHERE message_id IS NOT NULL AND message_id <> '';`
+	if _, err := raw.Exec(legacySchema); err != nil {
+		_ = raw.Close()
+		t.Fatalf("create legacy schema: %v", err)
+	}
+	if _, err := raw.Exec(`
+		INSERT INTO mails(uid, message_id, subject, processed_at)
+		VALUES('10', '<legacy@x>', 'Тема', '2026-12-05T19:00:00Z')`); err != nil {
+		_ = raw.Close()
+		t.Fatalf("insert legacy row: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close legacy: %v", err)
+	}
+
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	ctx := context.Background()
+	ids, err := store.SeenMessageIDs(ctx)
+	if err != nil || !ids["legacy@x"] {
+		t.Fatalf("ids=%v err=%v, the current journal row must stay deduplicated", ids, err)
+	}
+	if count, _ := store.Count(ctx); count != 1 {
+		t.Fatalf("count=%d, the legacy row must stay visible", count)
+	}
+	if err := store.Reset(ctx); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	ids, err = store.SeenMessageIDs(ctx)
+	if err != nil || ids["legacy@x"] {
+		t.Fatalf("ids=%v err=%v, a run-journaled Message-ID must not survive Reset", ids, err)
+	}
+}
+
+func TestOldDatabaseWithoutSeenTableKeepsLegacyReadAfterReset(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-state.db")
+	raw, err := sql.Open("sqlite", dsn(path))
+	if err != nil {
+		t.Fatalf("open legacy: %v", err)
+	}
+	const legacySchema = `
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE mails (
+    uid          TEXT PRIMARY KEY,
+    message_id   TEXT,
+    subject      TEXT NOT NULL DEFAULT '',
+    from_addr    TEXT NOT NULL DEFAULT '',
+    mail_date    TEXT NOT NULL DEFAULT '',
+    importance   TEXT NOT NULL DEFAULT '',
+    category     TEXT NOT NULL DEFAULT '',
+    summary      TEXT NOT NULL DEFAULT '',
+    action       TEXT NOT NULL DEFAULT '',
+    link         TEXT NOT NULL DEFAULT '',
+    processed_at TEXT NOT NULL
+);`
+	if _, err := raw.Exec(legacySchema); err != nil {
+		_ = raw.Close()
+		t.Fatalf("create legacy schema: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close legacy: %v", err)
+	}
+
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	ctx := context.Background()
+	inserted, err := store.ImportState(ctx, domain.State{
+		Seen: []domain.HistoryEntry{entry("5", "<read@x>", "2026-12-05T19:00:00Z")},
+	})
+	if err != nil || inserted != 1 {
+		t.Fatalf("inserted=%d err=%v", inserted, err)
+	}
+	if err := store.Reset(ctx); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	ids, err := store.SeenMessageIDs(ctx)
+	if err != nil || !ids["read@x"] {
+		t.Fatalf("ids=%v err=%v, legacy state.json entries count as read", ids, err)
+	}
+}
+
+func TestOpenDeduplicatesMessageIDs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "duplicates.db")
+	raw, err := sql.Open("sqlite", dsn(path))
+	if err != nil {
+		t.Fatalf("open legacy: %v", err)
+	}
+	const legacySchema = `
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE mails (
+    uid          TEXT PRIMARY KEY,
+    message_id   TEXT,
+    subject      TEXT NOT NULL DEFAULT '',
+    from_addr    TEXT NOT NULL DEFAULT '',
+    mail_date    TEXT NOT NULL DEFAULT '',
+    importance   TEXT NOT NULL DEFAULT '',
+    category     TEXT NOT NULL DEFAULT '',
+    summary      TEXT NOT NULL DEFAULT '',
+    action       TEXT NOT NULL DEFAULT '',
+    link         TEXT NOT NULL DEFAULT '',
+    processed_at TEXT NOT NULL
+);`
+	if _, err := raw.Exec(legacySchema); err != nil {
+		_ = raw.Close()
+		t.Fatalf("create legacy schema: %v", err)
+	}
+	if _, err := raw.Exec(`
+		INSERT INTO mails(uid, message_id, subject, processed_at) VALUES
+		('10', 'dup@x', 'Старое', '2026-12-05T18:00:00Z'),
+		('11', 'dup@x', 'Новое', '2026-12-05T20:00:00Z'),
+		('12', '', 'Без идентификатора', '2026-12-05T19:00:00Z')`); err != nil {
+		_ = raw.Close()
+		t.Fatalf("insert legacy rows: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close legacy: %v", err)
+	}
+
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("open store with duplicate message ids: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	ctx := context.Background()
+	if count, _ := store.Count(ctx); count != 2 {
+		t.Fatalf("count=%d, want the newer duplicate and the row without an id", count)
+	}
+	history, err := store.History(ctx, 0)
+	if err != nil || len(history) != 2 {
+		t.Fatalf("history=%+v err=%v", history, err)
+	}
+	if history[0].UID != "11" || history[0].Subject != "Новое" {
+		t.Fatalf("kept row=%+v, want the newer duplicate", history[0])
+	}
+}
+
+func TestOpenNormalizesLegacyMessageIDs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-ids.db")
+	raw, err := sql.Open("sqlite", dsn(path))
+	if err != nil {
+		t.Fatalf("open legacy: %v", err)
+	}
+	const legacySchema = `
+CREATE TABLE meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE mails (
+    uid          TEXT PRIMARY KEY,
+    message_id   TEXT,
+    subject      TEXT NOT NULL DEFAULT '',
+    from_addr    TEXT NOT NULL DEFAULT '',
+    mail_date    TEXT NOT NULL DEFAULT '',
+    importance   TEXT NOT NULL DEFAULT '',
+    category     TEXT NOT NULL DEFAULT '',
+    summary      TEXT NOT NULL DEFAULT '',
+    action       TEXT NOT NULL DEFAULT '',
+    link         TEXT NOT NULL DEFAULT '',
+    processed_at TEXT NOT NULL
+);
+CREATE TABLE seen_message_ids (
+    message_id TEXT PRIMARY KEY
+);`
+	if _, err := raw.Exec(legacySchema); err != nil {
+		_ = raw.Close()
+		t.Fatalf("create legacy schema: %v", err)
+	}
+	if _, err := raw.Exec(`
+		INSERT INTO mails(uid, message_id, subject, processed_at) VALUES
+		('20', '<first@x>', 'Старое', '2026-12-05T18:00:00Z'),
+		('21', 'first@x', 'Новое', '2026-12-05T20:00:00Z'),
+		('22', '<other@x>', 'Другое', '2026-12-05T19:00:00Z');
+		INSERT INTO seen_message_ids(message_id) VALUES
+		('<marked@x>'), ('marked@x')`); err != nil {
+		_ = raw.Close()
+		t.Fatalf("insert legacy rows: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close legacy: %v", err)
+	}
+
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("open store with legacy ids: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	ctx := context.Background()
+	if count, _ := store.Count(ctx); count != 2 {
+		t.Fatalf("count=%d, want the bracket variants merged into one letter", count)
+	}
+	history, err := store.History(ctx, 0)
+	if err != nil || len(history) != 2 {
+		t.Fatalf("history=%+v err=%v", history, err)
+	}
+	if history[0].UID != "21" || history[0].MessageID != "first@x" {
+		t.Fatalf("kept row=%+v, want the newer canonical row", history[0])
+	}
+	ids, err := store.SeenMessageIDs(ctx)
+	if err != nil || !ids["marked@x"] || !ids["first@x"] || !ids["other@x"] {
+		t.Fatalf("ids=%v err=%v, want only canonical values", ids, err)
+	}
+	for id := range ids {
+		if strings.ContainsAny(id, "<>") {
+			t.Fatalf("ids=%v still contain angle brackets", ids)
+		}
+	}
+}
+
+func TestAddProcessedDropsMessageIDsOnReset(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	if _, err := store.AddProcessed(ctx, []domain.HistoryEntry{entry("91", "<run@x>", "2026-12-05T19:00:00Z")}); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if err := store.Reset(ctx); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	ids, err := store.SeenMessageIDs(ctx)
+	if err != nil || ids["run@x"] {
+		t.Fatalf("ids=%v err=%v, a shown card must return after the reset", ids, err)
+	}
+}
+
+func TestAddMarkedKeepsMessageIDsAcrossReset(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	inserted, err := store.AddMarked(ctx, []domain.HistoryEntry{entry("92", "<marked@x>", "2026-12-05T19:00:00Z")})
+	if err != nil || inserted != 1 {
+		t.Fatalf("inserted=%d err=%v", inserted, err)
+	}
+	if err := store.Reset(ctx); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	ids, err := store.SeenMessageIDs(ctx)
+	if err != nil || !ids["marked@x"] {
+		t.Fatalf("ids=%v err=%v, a marked letter must stay deduplicated", ids, err)
+	}
+	uids, err := store.SeenUIDs(ctx)
+	if err != nil || len(uids) != 0 {
+		t.Fatalf("uids=%v err=%v, the UID scope must be cleared", uids, err)
+	}
+}
+
+func TestImportStateSkipsAfterReset(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	if _, err := store.MarkProcessed(ctx, entry("90", "<m90@x>", "2026-12-05T19:00:00Z")); err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	if err := store.Reset(ctx); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	inserted, err := store.ImportState(ctx, domain.State{
+		UIDValidity: "1",
+		Seen:        []domain.HistoryEntry{entry("old", "<old@x>", "2026-12-05T19:00:00Z")},
+	})
+	if err != nil || inserted != 0 {
+		t.Fatalf("inserted=%d err=%v, the reset journal must not re-import legacy UIDs", inserted, err)
+	}
+	ids, err := store.SeenMessageIDs(ctx)
+	if err != nil || !ids["m90@x"] || ids["old@x"] {
+		t.Fatalf("ids=%v err=%v", ids, err)
+	}
 }
 
 func TestImportEmptyStateIsNoop(t *testing.T) {
 	store := openTestStore(t)
 	if inserted, err := store.ImportState(context.Background(), domain.State{}); err != nil || inserted != 0 {
 		t.Fatalf("inserted=%d err=%v", inserted, err)
+	}
+}
+
+func TestImportStateSkipsEntryWithoutUID(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	inserted, err := store.ImportState(ctx, domain.State{
+		Seen: []domain.HistoryEntry{
+			{MessageID: "<broken@x>", Subject: "Битая запись", Processed: "2026-12-05T19:00:00Z"},
+			entry("61", "<ok@x>", "2026-12-05T19:01:00Z"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("import must skip a broken entry, not fail: %v", err)
+	}
+	if inserted != 1 {
+		t.Fatalf("inserted=%d, want the readable entry only", inserted)
+	}
+	if count, _ := store.Count(ctx); count != 1 {
+		t.Fatalf("count=%d", count)
+	}
+	ids, err := store.SeenMessageIDs(ctx)
+	if err != nil || !ids["ok@x"] || ids["broken@x"] {
+		t.Fatalf("ids=%v err=%v", ids, err)
 	}
 }
 

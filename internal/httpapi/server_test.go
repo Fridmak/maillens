@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/digest"
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/journal/sqlite"
 	"github.com/Fridmak/maillens/internal/llm"
 	"github.com/Fridmak/maillens/internal/llmprovider"
 	"github.com/Fridmak/maillens/internal/update"
@@ -36,9 +39,11 @@ type depsFixture struct {
 	modelsErr        error
 	modelsCalls      int
 	markUID          string
+	markAccountID    string
 	runCalls         int
 	runForce         bool
 	runBusy          bool
+	runBusyAccounts  map[string]bool
 	runErr           error
 	selfcheckLLM     bool
 	digestValue      domain.Digest
@@ -50,6 +55,7 @@ type depsFixture struct {
 	markManyResult   digest.MarkResult
 	markManyUIDs     []string
 	markManyRevision int
+	markManyAccount  string
 	accountErr       error
 	accountCalls     int
 	accountPrivate   bool
@@ -66,6 +72,19 @@ type depsFixture struct {
 	usage            UsageStatus
 	updateResult     update.Result
 	updateErr        error
+}
+
+func (f *depsFixture) currentConfig() (config.Config, error) {
+	if f.loadConfigErr != nil {
+		return config.Config{}, f.loadConfigErr
+	}
+	if f.savedConfig.Email != "" {
+		return f.savedConfig.Normalized(), nil
+	}
+	cfg := config.Default()
+	cfg.Email = "user@example.com"
+	cfg.LLM.Providers[0].Model = "test-model"
+	return cfg.Normalized(), nil
 }
 
 func newServer(t *testing.T) (*Server, *depsFixture) {
@@ -87,24 +106,50 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 		UpdateCheck: func(context.Context) (update.Result, error) {
 			return fixture.updateResult, fixture.updateErr
 		},
-		LoadConfig: func() (config.Config, error) {
-			if fixture.loadConfigErr != nil {
-				return config.Config{}, fixture.loadConfigErr
-			}
-			if fixture.savedConfig.Email != "" {
-				return fixture.savedConfig, nil
-			}
-			cfg := config.Default()
-			cfg.Email = "user@example.com"
-			cfg.LLM.Providers[0].Model = "test-model"
-			return cfg, nil
-		},
-		SaveConfig: func(cfg config.Config) error {
+		LoadConfig: fixture.currentConfig,
+		MutateConfig: func(mutate func(*config.Config) error) error {
 			fixture.configSaves++
+			cfg, err := fixture.currentConfig()
+			if err != nil {
+				return err
+			}
+			if err := mutate(&cfg); err != nil {
+				return err
+			}
+			cfg = cfg.Normalized()
+			if err := cfg.Validate(); err != nil {
+				return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+			}
 			fixture.savedConfig = cfg
 			return nil
 		},
+		SaveConfig: func(cfg config.Config) error {
+			fixture.configSaves++
+			fixture.savedConfig = cfg.Normalized()
+			return nil
+		},
 		SaveSetup: func(cfg config.Config, password, apiKey string) error {
+			fixture.setupCalls++
+			if fixture.setupErr != nil {
+				return fixture.setupErr
+			}
+			fixture.savedConfig = cfg.Normalized()
+			fixture.savedPassword = password
+			fixture.savedAPIKey = apiKey
+			return nil
+		},
+		SaveSettings: func(mutate func(*config.Config) error, password, apiKey string) error {
+			cfg, err := fixture.currentConfig()
+			if err != nil {
+				return err
+			}
+			if err := mutate(&cfg); err != nil {
+				return err
+			}
+			cfg = cfg.Normalized()
+			if err := cfg.Validate(); err != nil {
+				return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+			}
 			fixture.setupCalls++
 			if fixture.setupErr != nil {
 				return fixture.setupErr
@@ -194,14 +239,16 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 			}
 			return fixture.accountErr
 		},
-		MarkRead: func(uid string) (digest.MarkResult, error) {
+		MarkRead: func(accountID, uid string) (digest.MarkResult, error) {
+			fixture.markAccountID = accountID
 			fixture.markUID = uid
 			return fixture.markResult, fixture.markErr
 		},
-		MarkManyRead: func(uids []string, revision int) (digest.MarkResult, error) {
+		MarkManyRead: func(accountID string, request digest.MarkRequest) (digest.MarkResult, error) {
 			fixture.markManyCalls++
-			fixture.markManyUIDs = uids
-			fixture.markManyRevision = revision
+			fixture.markManyAccount = accountID
+			fixture.markManyUIDs = request.UIDs
+			fixture.markManyRevision = request.Revision
 			return fixture.markManyResult, fixture.markManyErr
 		},
 		RunAsync: func(force bool) error {
@@ -210,6 +257,14 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 			return fixture.runErr
 		},
 		RunActive: func() bool { return fixture.runBusy },
+		RunActiveAccount: func(id string) bool {
+			if fixture.runBusyAccounts != nil {
+				if busy, ok := fixture.runBusyAccounts[id]; ok {
+					return busy
+				}
+			}
+			return fixture.runBusy
+		},
 		Selfcheck: func(_ context.Context, includeLLM bool) []Check {
 			fixture.selfcheckLLM = includeLLM
 			return []Check{{Name: "config", OK: true, Detail: "ok"}}
@@ -299,7 +354,8 @@ func TestHelpPasswordPageServed(t *testing.T) {
 }
 
 func TestIndexAndDigest(t *testing.T) {
-	server, _ := newServer(t)
+	server, fixture := newServer(t)
+	fixture.digestValue.AccountID = "acc-test"
 	page := do(t, server, http.MethodGet, "/", "", nil)
 	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "Дайджест") {
 		t.Fatalf("index: %d", page.Code)
@@ -314,6 +370,9 @@ func TestIndexAndDigest(t *testing.T) {
 	}
 	if digestValue.Total != 1 || digestValue.Revision != 4 {
 		t.Fatalf("digest=%+v", digestValue)
+	}
+	if digestValue.AccountID != "acc-test" || !strings.Contains(payload.Body.String(), `"account_id":"acc-test"`) {
+		t.Fatalf("digest does not name its mailbox: %s", payload.Body.String())
 	}
 }
 
@@ -659,6 +718,27 @@ func TestProviderEndpointErrors(t *testing.T) {
 	}
 }
 
+func TestProviderStorageErrorsAreServerErrors(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.providerErr = fmt.Errorf("save provider: %w", ErrStorage)
+	cases := []string{
+		`{"preset":"custom","name":"Работа","base_url":"https://api.example.com/v1","model":"m"}`,
+	}
+	for _, body := range cases {
+		if response := do(t, server, http.MethodPost, "/api/provider/add", body, nil); response.Code != http.StatusInternalServerError {
+			t.Fatalf("add storage failure: %d %s", response.Code, response.Body.String())
+		}
+	}
+	if response := do(t, server, http.MethodPost, "/api/provider/update", `{"id":"work","base_url":"https://api.example.com/v1","model":"m"}`, nil); response.Code != http.StatusInternalServerError {
+		t.Fatalf("update storage failure: %d %s", response.Code, response.Body.String())
+	}
+
+	fixture.providerErr = errors.New("неизвестный адрес")
+	if response := do(t, server, http.MethodPost, "/api/provider/update", `{"id":"work","base_url":"ftp://example.com","model":"m"}`, nil); response.Code != http.StatusBadRequest {
+		t.Fatalf("validation failure: %d %s", response.Code, response.Body.String())
+	}
+}
+
 func TestModelsUnsupportedIsNotAnError(t *testing.T) {
 	server, fixture := newServer(t)
 	fixture.modelsErr = llm.ErrModelsUnsupported
@@ -685,6 +765,47 @@ func TestAccountAddUsesPrivateDefault(t *testing.T) {
 	}
 	if fixture.accountPrivate {
 		t.Fatal("an explicit false must be honoured")
+	}
+}
+
+func TestAccountsListReportsPrivateMode(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.savedConfig = config.Default()
+	fixture.savedConfig.Email = "user@example.com"
+	fixture.savedConfig.Accounts = []config.Account{
+		{ID: "acc-private", Email: "private@example.com", IMAPHost: "imap.gmail.com", PrivateMode: true, Enabled: true},
+		{ID: "acc-public", Email: "public@example.com", IMAPHost: "imap.gmail.com", Enabled: true},
+	}
+	fixture.savedConfig.ActiveAccount = "acc-public"
+
+	response := do(t, server, http.MethodGet, "/api/accounts", "", nil)
+	if response.Code != http.StatusOK {
+		t.Fatalf("accounts: %d %s", response.Code, response.Body.String())
+	}
+	var payload struct {
+		Accounts []struct {
+			ID          string `json:"id"`
+			PrivateMode bool   `json:"private_mode"`
+			Active      bool   `json:"active"`
+		} `json:"accounts"`
+		Active string `json:"active"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("accounts json: %v", err)
+	}
+	if len(payload.Accounts) != 2 {
+		t.Fatalf("accounts=%+v", payload.Accounts)
+	}
+	if !payload.Accounts[0].PrivateMode || payload.Accounts[1].PrivateMode {
+		t.Fatalf("private flags=%+v", payload.Accounts)
+	}
+	if !payload.Accounts[1].Active || payload.Active != "acc-public" {
+		t.Fatalf("active account=%q accounts=%+v", payload.Active, payload.Accounts)
+	}
+	// A public mailbox must report false explicitly, so the redrawn sidebar
+	// never has to guess the state from a missing field.
+	if !strings.Contains(response.Body.String(), `"private_mode":false`) {
+		t.Fatalf("public mailbox omits private_mode: %s", response.Body.String())
 	}
 }
 
@@ -859,30 +980,149 @@ func TestAPIKeyNeverInResponses(t *testing.T) {
 
 func TestMarkRead(t *testing.T) {
 	server, fixture := newServer(t)
-	if response := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42"}`, nil); response.Code != http.StatusOK {
+	if response := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42","account_id":"acc-two","revision":9}`, nil); response.Code != http.StatusOK {
 		t.Fatalf("mark: %d %s", response.Code, response.Body.String())
 	}
-	if fixture.markUID != "42" {
-		t.Fatalf("uid=%q", fixture.markUID)
+	if fixture.markManyCalls != 1 || len(fixture.markManyUIDs) != 1 || fixture.markManyUIDs[0] != "42" ||
+		fixture.markManyAccount != "acc-two" || fixture.markManyRevision != 9 {
+		t.Fatalf("request = calls=%d uids=%v account=%q revision=%d",
+			fixture.markManyCalls, fixture.markManyUIDs, fixture.markManyAccount, fixture.markManyRevision)
+	}
+	if fixture.markUID != "" {
+		t.Fatalf("the single mark must use the revision-aware callback, got MarkRead(%q)", fixture.markUID)
+	}
+	if response := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42"}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("mark without account: %d %s", response.Code, response.Body.String())
+	}
+	if fixture.markManyAccount != "" || fixture.markManyRevision != 0 {
+		t.Fatalf("empty account and revision must stay empty, got account=%q revision=%d",
+			fixture.markManyAccount, fixture.markManyRevision)
 	}
 	if response := do(t, server, http.MethodPost, "/api/mark", `{}`, nil); response.Code != http.StatusBadRequest {
 		t.Fatalf("no uid: %d", response.Code)
 	}
-	fixture.markErr = os.ErrNotExist
+	fixture.markManyErr = os.ErrNotExist
 	if response := do(t, server, http.MethodPost, "/api/mark", `{"uid":"404"}`, nil); response.Code != http.StatusNotFound {
 		t.Fatalf("not found: %d", response.Code)
 	}
-	fixture.markErr = nil
+	fixture.markManyErr = fmt.Errorf("unknown: %w", ErrAccountNotFound)
+	if response := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42","account_id":"gone"}`, nil); response.Code != http.StatusNotFound {
+		t.Fatalf("unknown account: %d", response.Code)
+	}
+	fixture.markManyErr = nil
 	fixture.runBusy = true
 	if response := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42"}`, nil); response.Code != http.StatusConflict {
 		t.Fatalf("busy: %d", response.Code)
 	}
 }
 
+func TestMarkChecksRequestedAccountBusy(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.runBusyAccounts = map[string]bool{"acc-two": true}
+
+	if response := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42","account_id":"acc-two"}`, nil); response.Code != http.StatusConflict {
+		t.Fatalf("busy requested mailbox: %d %s", response.Code, response.Body.String())
+	}
+	if response := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42"}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("idle active mailbox was blocked: %d %s", response.Code, response.Body.String())
+	}
+	if response := do(t, server, http.MethodPost, "/api/mark-all", `{"uids":["1"],"account_id":"acc-two"}`, nil); response.Code != http.StatusConflict {
+		t.Fatalf("busy requested mailbox (all): %d %s", response.Code, response.Body.String())
+	}
+	if response := do(t, server, http.MethodPost, "/api/mark-all", `{"uids":["1"]}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("idle active mailbox was blocked (all): %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestMarkReadFallsBackWithoutMarkMany(t *testing.T) {
+	server, fixture := newServer(t)
+	server.deps.MarkManyRead = nil
+	if response := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42","account_id":"acc-two"}`, nil); response.Code != http.StatusOK {
+		t.Fatalf("fallback mark: %d %s", response.Code, response.Body.String())
+	}
+	if fixture.markUID != "42" || fixture.markAccountID != "acc-two" {
+		t.Fatalf("fallback request = uid=%q account=%q", fixture.markUID, fixture.markAccountID)
+	}
+}
+
+func TestMarkReadStaleRevisionDoesNotMarkCard(t *testing.T) {
+	dir := t.TempDir()
+	paths := digest.Paths{DigestJSON: filepath.Join(dir, "digest.json")}
+	current := domain.Digest{
+		Generated: "2026-12-05T20:00:00Z",
+		Revision:  4,
+		Total:     1,
+		Items: []domain.Item{{
+			Index: 1, UID: "42", MessageID: "<m42@x>", Subject: "Письмо",
+			Importance: domain.ImportanceHigh, Category: domain.CategoryQuestion,
+		}},
+	}
+	payload, err := json.Marshal(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.DigestJSON, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := sqlite.Open(filepath.Join(dir, "maillens.db"))
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	service := digest.New(digest.Deps{Journal: store})
+
+	server, _ := newServer(t)
+	server.deps.MarkManyRead = func(_ string, request digest.MarkRequest) (digest.MarkResult, error) {
+		return service.MarkManyRead(context.Background(), paths, request, 15)
+	}
+
+	stale := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42","revision":3}`, nil)
+	if stale.Code != http.StatusConflict {
+		t.Fatalf("stale revision: %d %s", stale.Code, stale.Body.String())
+	}
+	if body := stale.Body.String(); !strings.Contains(body, `"stale"`) {
+		t.Fatalf("body=%s", body)
+	}
+	if count, err := store.Count(context.Background()); err != nil || count != 0 {
+		t.Fatalf("journal rows=%d err=%v, a stale mark must not reach the journal", count, err)
+	}
+	afterPayload, err := os.ReadFile(paths.DigestJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after domain.Digest
+	if err := json.Unmarshal(afterPayload, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after.Revision != 4 || len(after.Items) != 1 || after.Items[0].UID != "42" {
+		t.Fatalf("digest changed: revision=%d items=%+v", after.Revision, after.Items)
+	}
+
+	fresh := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42","revision":4}`, nil)
+	if fresh.Code != http.StatusOK {
+		t.Fatalf("fresh revision: %d %s", fresh.Code, fresh.Body.String())
+	}
+	if count, err := store.Count(context.Background()); err != nil || count != 1 {
+		t.Fatalf("journal rows=%d err=%v, the fresh mark must be stored", count, err)
+	}
+}
+
+func TestMarkReadStaleUIDValidity(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.markManyErr = digest.ErrStaleUIDValidity
+	response := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42"}`, nil)
+	if response.Code != http.StatusConflict {
+		t.Fatalf("stale validity: %d", response.Code)
+	}
+	if body := response.Body.String(); !strings.Contains(body, `"stale-validity"`) {
+		t.Fatalf("body=%s", body)
+	}
+}
+
 func TestMarkAllRead(t *testing.T) {
 	server, fixture := newServer(t)
 	fixture.markManyResult = digest.MarkResult{Left: 0, Marked: 3}
-	body := `{"uids":["1","2","2","3"],"revision":7}`
+	body := `{"uids":["1","2","2","3"],"revision":7,"account_id":"acc-two"}`
 	response := do(t, server, http.MethodPost, "/api/mark-all", body, nil)
 	if response.Code != http.StatusOK {
 		t.Fatalf("mark all: %d %s", response.Code, response.Body.String())
@@ -893,13 +1133,17 @@ func TestMarkAllRead(t *testing.T) {
 	if len(fixture.markManyUIDs) != 3 {
 		t.Fatalf("uids=%v, want deduplicated selection", fixture.markManyUIDs)
 	}
-	if fixture.markManyRevision != 7 {
-		t.Fatalf("revision=%d", fixture.markManyRevision)
+	if fixture.markManyRevision != 7 || fixture.markManyAccount != "acc-two" {
+		t.Fatalf("revision=%d account=%q", fixture.markManyRevision, fixture.markManyAccount)
 	}
 	if body := response.Body.String(); !strings.Contains(body, `"marked":3`) {
 		t.Fatalf("body=%s", body)
 	}
 
+	fixture.markManyErr = fmt.Errorf("unknown: %w", ErrAccountNotFound)
+	if response := do(t, server, http.MethodPost, "/api/mark-all", `{"uids":["1"],"account_id":"gone"}`, nil); response.Code != http.StatusNotFound {
+		t.Fatalf("unknown account: %d", response.Code)
+	}
 	fixture.markManyErr = errors.New("boom")
 	if response := do(t, server, http.MethodPost, "/api/mark-all", `{"uids":["1"]}`, nil); response.Code != http.StatusInternalServerError {
 		t.Fatalf("failed mark all: %d", response.Code)
@@ -928,6 +1172,18 @@ func TestMarkAllStaleRevision(t *testing.T) {
 		t.Fatalf("stale: %d", response.Code)
 	}
 	if body := response.Body.String(); !strings.Contains(body, `"stale"`) {
+		t.Fatalf("body=%s", body)
+	}
+}
+
+func TestMarkAllStaleUIDValidity(t *testing.T) {
+	server, fixture := newServer(t)
+	fixture.markManyErr = digest.ErrStaleUIDValidity
+	response := do(t, server, http.MethodPost, "/api/mark-all", `{"uids":["1"],"revision":2}`, nil)
+	if response.Code != http.StatusConflict {
+		t.Fatalf("stale validity: %d", response.Code)
+	}
+	if body := response.Body.String(); !strings.Contains(body, `"stale-validity"`) {
 		t.Fatalf("body=%s", body)
 	}
 }

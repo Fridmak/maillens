@@ -3,12 +3,110 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Fridmak/maillens/internal/config"
+	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/httpapi"
 )
+
+// writeAccountDigest stores one card in the given mailbox digest file.
+func writeAccountDigest(t *testing.T, app *App, accountID, uid string) {
+	t.Helper()
+	runtime := app.runtimeFor(accountID)
+	if runtime == nil {
+		t.Fatalf("runtime %q is missing", accountID)
+	}
+	payload, err := json.Marshal(domain.Digest{
+		Generated: "2026-12-05T20:00:00Z",
+		Revision:  1,
+		Total:     1,
+		Items: []domain.Item{{
+			Index: 1, UID: uid, MessageID: "<" + uid + "@x>", Subject: "Письмо " + uid,
+			Importance: domain.ImportanceHigh, Category: domain.CategoryQuestion,
+			Date: "Fri, 05 Dec 2026 10:00:00 +0500",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(runtime.paths.DigestJSON), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(runtime.paths.DigestJSON, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// accountDigest reads one mailbox digest file.
+func accountDigest(t *testing.T, app *App, accountID string) domain.Digest {
+	t.Helper()
+	runtime := app.runtimeFor(accountID)
+	if runtime == nil {
+		t.Fatalf("runtime %q is missing", accountID)
+	}
+	payload, err := os.ReadFile(runtime.paths.DigestJSON)
+	if err != nil {
+		t.Fatalf("read digest %s: %v", accountID, err)
+	}
+	var digest domain.Digest
+	if err := json.Unmarshal(payload, &digest); err != nil {
+		t.Fatalf("decode digest %s: %v", accountID, err)
+	}
+	return digest
+}
+
+func TestMarkReadUsesRequestedAccount(t *testing.T) {
+	f := newFixture(t)
+	first := f.app.Accounts()[0]
+	second, err := f.app.AddAccount("second@example.com", "imap.example.com", "secret", true)
+	if err != nil {
+		t.Fatalf("add account: %v", err)
+	}
+	if err := f.app.SetActiveAccount(first.ID); err != nil {
+		t.Fatalf("select first: %v", err)
+	}
+	writeAccountDigest(t, f.app, first.ID, "a1")
+	writeAccountDigest(t, f.app, second.ID, "b1")
+
+	result, err := f.app.MarkRead(second.ID, "b1")
+	if err != nil {
+		t.Fatalf("mark second: %v", err)
+	}
+	if result.Item.UID != "b1" {
+		t.Fatalf("marked item=%+v", result.Item)
+	}
+	if digest := accountDigest(t, f.app, first.ID); len(digest.Items) != 1 || digest.Items[0].UID != "a1" {
+		t.Fatalf("active mailbox changed: %+v", digest.Items)
+	}
+	if digest := accountDigest(t, f.app, second.ID); len(digest.Items) != 0 {
+		t.Fatalf("requested mailbox was not marked: %+v", digest.Items)
+	}
+	if count, _ := f.app.runtimeFor(first.ID).journal.Count(context.Background()); count != 0 {
+		t.Fatalf("active journal=%d, want 0", count)
+	}
+	if count, _ := f.app.runtimeFor(second.ID).journal.Count(context.Background()); count != 1 {
+		t.Fatalf("requested journal=%d, want 1", count)
+	}
+
+	// An empty id keeps using the active mailbox.
+	if _, err := f.app.MarkRead("", "a1"); err != nil {
+		t.Fatalf("mark active: %v", err)
+	}
+	if digest := accountDigest(t, f.app, first.ID); len(digest.Items) != 0 {
+		t.Fatalf("empty account id did not use the active mailbox: %+v", digest.Items)
+	}
+
+	if _, err := f.app.MarkRead("missing", "b1"); !errors.Is(err, httpapi.ErrAccountNotFound) {
+		t.Fatalf("unknown account error = %v", err)
+	}
+}
 
 func TestAccountsAreIsolated(t *testing.T) {
 	f := newFixture(t)
@@ -126,6 +224,55 @@ func TestAccountAPIThroughServer(t *testing.T) {
 	}
 	if len(f.app.Accounts()) != 1 {
 		t.Fatalf("accounts after remove = %d", len(f.app.Accounts()))
+	}
+}
+
+func TestRemoveAccountKeepsRuntimeWhenSaveFails(t *testing.T) {
+	f := newFixture(t)
+	first := f.app.Accounts()[0]
+	second, err := f.app.AddAccount("second@example.com", "imap.example.com", "secret", true)
+	if err != nil {
+		t.Fatalf("add account: %v", err)
+	}
+	if err := f.app.SetActiveAccount(first.ID); err != nil {
+		t.Fatalf("select first: %v", err)
+	}
+
+	// A directory in place of config.json makes the atomic save fail.
+	if err := os.Remove(f.cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(f.cfgPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.app.RemoveAccount(second.ID); err == nil {
+		t.Fatal("expected the config save to fail")
+	}
+	if f.app.runtimeFor(second.ID) == nil {
+		t.Fatal("runtime was removed before config.json was saved")
+	}
+	if _, err := f.app.runtimeFor(second.ID).journal.Count(context.Background()); err != nil {
+		t.Fatalf("journal was closed after the failed save: %v", err)
+	}
+	if len(f.app.Accounts()) != 2 {
+		t.Fatalf("accounts=%d, the failed removal changed the config", len(f.app.Accounts()))
+	}
+
+	// The operation must be retryable once the config file is writable again.
+	if err := os.RemoveAll(f.cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Save(f.cfgPath, f.app.Config()); err != nil {
+		t.Fatalf("restore config: %v", err)
+	}
+	if err := f.app.RemoveAccount(second.ID); err != nil {
+		t.Fatalf("retry remove: %v", err)
+	}
+	if f.app.runtimeFor(second.ID) != nil {
+		t.Fatal("runtime survived a successful removal")
+	}
+	if len(f.app.Accounts()) != 1 {
+		t.Fatalf("accounts=%d after removal", len(f.app.Accounts()))
 	}
 }
 

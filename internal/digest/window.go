@@ -27,15 +27,26 @@ func FilterByWindow(items []domain.Item, window timewindow.Window) []domain.Item
 	return visible
 }
 
-// filterWindow applies the window only when it hides stored cards.
+// VisibleItems returns the stored cards the user should see for window.
 //
-// A rolling lookback limits fetching, not display: cards collected earlier
-// stay until the user marks them as read.
-func filterWindow(items []domain.Item, window timewindow.Window) []domain.Item {
+// The rule is the one from timewindow.Window.FiltersDisplay: a rolling
+// lookback limits fetching only, so cards collected earlier stay visible until
+// the user marks them as read. A fixed cutoff is an explicit display filter,
+// so cards dated before it are hidden. Cards with an unparseable date are kept
+// either way, because a broken Date header must not remove mail.
+//
+// Both the digest run and the page read path call this function, so they cannot
+// disagree about which stored cards are visible.
+func VisibleItems(items []domain.Item, window timewindow.Window) []domain.Item {
 	if !window.FiltersDisplay() {
 		return append([]domain.Item{}, items...)
 	}
 	return FilterByWindow(items, window)
+}
+
+// filterWindow is the package-internal name of VisibleItems.
+func filterWindow(items []domain.Item, window timewindow.Window) []domain.Item {
+	return VisibleItems(items, window)
 }
 
 // selectWindow drops fetched messages outside the window before they reach

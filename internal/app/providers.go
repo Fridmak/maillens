@@ -22,15 +22,22 @@ type llmAdapter struct {
 	onRateLimited func()
 }
 
+// Complete sends one prompt and keeps the usage of failed attempts.
+//
+// The client reports the tokens and cost of every attempt that reached the
+// provider, even when the answer is unusable. The run must count them, so the
+// daily token limit and the usage log are not understated; the format of both
+// stays unchanged.
 func (a llmAdapter) Complete(ctx context.Context, promptText string) (digest.Completion, error) {
 	result, err := a.client.Complete(ctx, promptText)
+	completion := digest.Completion{Content: result.Content, Tokens: result.Usage.TotalTokens, Cost: result.Cost}
 	if err != nil {
 		if a.onRateLimited != nil && errors.Is(err, llm.ErrRateLimited) {
 			a.onRateLimited()
 		}
-		return digest.Completion{}, err
+		return completion, err
 	}
-	return digest.Completion{Content: result.Content, Tokens: result.Usage.TotalTokens, Cost: result.Cost}, nil
+	return completion, nil
 }
 
 // modelFor builds a model client from the current configuration. Changing the
@@ -209,162 +216,172 @@ func (a *App) Providers() (string, []llmprovider.Profile) {
 
 // AddProvider stores a new profile and makes it active.
 //
-// The candidate configuration is validated before the key or config.json is
-// written, so a rejected profile leaves the old state untouched.
+// The candidate configuration is validated before config.json or the key is
+// written, so a rejected profile leaves the old state untouched. The mutation
+// holds cfgMut from the snapshot to the write, so it cannot overwrite a
+// concurrent account or settings change. A key failure restores the previous
+// config instead of leaving a profile that points at a value the keystore
+// never stored.
 func (a *App) AddProvider(profile llmprovider.Profile, apiKey string) (llmprovider.Profile, error) {
-	cfg := a.configSnapshot().Normalized()
-	if len(cfg.LLM.Providers) >= llmprovider.MaxLLMProviders {
-		return llmprovider.Profile{}, fmt.Errorf("app: не больше %d поставщиков", llmprovider.MaxLLMProviders)
-	}
 	profile = llmprovider.ApplyDefaults(profile)
-	baseID := profile.ID
-	if baseID == "" || baseID == llmprovider.CustomPresetID {
-		baseID = llmprovider.SlugID(profile.Name)
-	}
-	profile.ID = llmprovider.UniqueID(baseID, profile.Name, cfg.LLM.Providers)
-	if strings.TrimSpace(apiKey) != "" {
-		profile.APIKeyEnv = ""
-		profile.APIKeyFile = ""
-	}
-	candidate := cfg
-	candidate.LLM.Providers = append(append([]llmprovider.Profile(nil), cfg.LLM.Providers...), profile)
-	candidate.LLM.Active = profile.ID
-	if err := candidate.Validate(); err != nil {
+	err := a.applyConfig(func(cfg *config.Config) error {
+		if len(cfg.LLM.Providers) >= llmprovider.MaxLLMProviders {
+			return invalidInput(fmt.Errorf("app: не больше %d поставщиков", llmprovider.MaxLLMProviders))
+		}
+		baseID := profile.ID
+		if baseID == "" || baseID == llmprovider.CustomPresetID {
+			baseID = llmprovider.SlugID(profile.Name)
+		}
+		profile.ID = llmprovider.UniqueID(baseID, profile.Name, cfg.LLM.Providers)
+		if strings.TrimSpace(apiKey) != "" {
+			profile.APIKeyEnv = ""
+			profile.APIKeyFile = ""
+		}
+		cfg.LLM.Providers = append(append([]llmprovider.Profile(nil), cfg.LLM.Providers...), profile)
+		cfg.LLM.Active = profile.ID
+		return nil
+	}, func(cfg config.Config) error {
+		if value := strings.TrimSpace(apiKey); value != "" {
+			if err := a.saveProviderKey(profile.ID, value); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return llmprovider.Profile{}, err
 	}
-	if value := strings.TrimSpace(apiKey); value != "" {
-		if err := a.saveProviderKey(profile.ID, value); err != nil {
-			return llmprovider.Profile{}, err
-		}
-	}
-	if err := config.Save(a.cfgPath, candidate); err != nil {
-		return llmprovider.Profile{}, fmt.Errorf("app: save provider: %w", err)
-	}
-	a.cfgMu.Lock()
-	a.cfg = candidate
-	a.cfgMu.Unlock()
-	a.Wake()
 	return profile, nil
+}
+
+// restoreConfig writes a previous config snapshot back to disk and logs a
+// failed rollback.
+//
+// It must be called while cfgMut is held, so no other mutation can interleave
+// between the failed save and the restore. The in-memory snapshot is not
+// changed: callers update it only after every write succeeded.
+func (a *App) restoreConfig(previous config.Config) {
+	if err := config.Save(a.cfgPath, previous); err != nil {
+		a.Log("config rollback: " + err.Error())
+	}
 }
 
 // UpdateProvider changes one existing profile.
 //
 // The identifier cannot change; an empty apiKey keeps the stored key, and the
-// legacy key references survive unless a new key is written.
+// legacy key references survive unless a new key is written. The config is
+// persisted before the key; a key failure restores both the file and the old
+// key value. The change is applied to a fresh snapshot under cfgMut.
 func (a *App) UpdateProvider(profile llmprovider.Profile, apiKey string) error {
-	cfg := a.configSnapshot().Normalized()
-	index := -1
-	for i, existing := range cfg.LLM.Providers {
-		if existing.ID == profile.ID {
-			index = i
-			break
+	var updated llmprovider.Profile
+	err := a.applyConfig(func(cfg *config.Config) error {
+		index := -1
+		for i, existing := range cfg.LLM.Providers {
+			if existing.ID == profile.ID {
+				index = i
+				break
+			}
 		}
-	}
-	if index < 0 {
-		return fmt.Errorf("app: поставщик %q не настроен", profile.ID)
-	}
-	providers := append([]llmprovider.Profile(nil), cfg.LLM.Providers...)
-	existing := providers[index]
-	updated := profile
-	updated.ID = existing.ID
-	updated.APIKeyEnv = existing.APIKeyEnv
-	updated.APIKeyFile = existing.APIKeyFile
-	if strings.TrimSpace(updated.Name) == "" {
-		updated.Name = existing.Name
-	}
-	updated = llmprovider.ApplyDefaults(updated)
-	if strings.TrimSpace(apiKey) != "" {
-		updated.APIKeyEnv = ""
-		updated.APIKeyFile = ""
-	}
-	providers[index] = updated
-	candidate := cfg
-	candidate.LLM.Providers = providers
-	if err := candidate.Validate(); err != nil {
-		return err
-	}
-	if value := strings.TrimSpace(apiKey); value != "" {
+		if index < 0 {
+			return invalidInput(fmt.Errorf("app: поставщик %q не настроен", profile.ID))
+		}
+		existing := cfg.LLM.Providers[index]
+		updated = profile
+		updated.ID = existing.ID
+		updated.APIKeyEnv = existing.APIKeyEnv
+		updated.APIKeyFile = existing.APIKeyFile
+		if strings.TrimSpace(updated.Name) == "" {
+			updated.Name = existing.Name
+		}
+		updated = llmprovider.ApplyDefaults(updated)
+		if strings.TrimSpace(apiKey) != "" {
+			updated.APIKeyEnv = ""
+			updated.APIKeyFile = ""
+		}
+		cfg.LLM.Providers[index] = updated
+		return nil
+	}, func(cfg config.Config) error {
+		value := strings.TrimSpace(apiKey)
+		if value == "" {
+			return nil
+		}
+		var oldKey string
+		var oldErr error
+		if a.keys != nil {
+			oldKey, oldErr = a.keys.Get(updated.ID)
+		}
 		if err := a.saveProviderKey(updated.ID, value); err != nil {
+			if a.keys != nil {
+				if oldErr == nil {
+					_ = a.keys.Set(updated.ID, oldKey)
+				} else {
+					_ = a.keys.Delete(updated.ID)
+				}
+			}
 			return err
 		}
-	}
-	if err := config.Save(a.cfgPath, candidate); err != nil {
-		return fmt.Errorf("app: save provider: %w", err)
-	}
-	a.cfgMu.Lock()
-	a.cfg = candidate
-	a.cfgMu.Unlock()
-	a.Wake()
-	return nil
+		return nil
+	})
+	return err
 }
 
 // RemoveProvider deletes one profile and its stored key, keeping the last one.
+//
+// The config is written before the key is deleted, so a failed config save
+// never drops a key that is still referenced by the file. The profile list is
+// read from a fresh snapshot under cfgMut.
 func (a *App) RemoveProvider(id string) error {
-	cfg := a.configSnapshot().Normalized()
-	if len(cfg.LLM.Providers) <= 1 {
-		return errors.New("app: нельзя удалить единственного поставщика")
-	}
-	index := -1
-	for i, existing := range cfg.LLM.Providers {
-		if existing.ID == id {
-			index = i
-			break
+	return a.applyConfig(func(cfg *config.Config) error {
+		if len(cfg.LLM.Providers) <= 1 {
+			return invalidInput(errors.New("app: нельзя удалить единственного поставщика"))
 		}
-	}
-	if index < 0 {
-		return fmt.Errorf("app: поставщик %q не настроен", id)
-	}
-	providers := make([]llmprovider.Profile, 0, len(cfg.LLM.Providers)-1)
-	providers = append(providers, cfg.LLM.Providers[:index]...)
-	providers = append(providers, cfg.LLM.Providers[index+1:]...)
-	candidate := cfg
-	candidate.LLM.Providers = providers
-	if candidate.LLM.Active == id {
-		candidate.LLM.Active = providers[0].ID
-	}
-	if err := candidate.Validate(); err != nil {
-		return err
-	}
-	if err := config.Save(a.cfgPath, candidate); err != nil {
-		return fmt.Errorf("app: save provider: %w", err)
-	}
-	a.cfgMu.Lock()
-	a.cfg = candidate
-	a.cfgMu.Unlock()
-	if a.keys != nil {
-		if err := a.keys.Delete(id); err != nil {
-			a.Log("key store: " + err.Error())
+		index := -1
+		for i, existing := range cfg.LLM.Providers {
+			if existing.ID == id {
+				index = i
+				break
+			}
 		}
-	}
-	a.Wake()
-	return nil
+		if index < 0 {
+			return invalidInput(fmt.Errorf("app: поставщик %q не настроен", id))
+		}
+		providers := make([]llmprovider.Profile, 0, len(cfg.LLM.Providers)-1)
+		providers = append(providers, cfg.LLM.Providers[:index]...)
+		providers = append(providers, cfg.LLM.Providers[index+1:]...)
+		cfg.LLM.Providers = providers
+		if cfg.LLM.Active == id {
+			cfg.LLM.Active = providers[0].ID
+		}
+		return nil
+	}, func(cfg config.Config) error {
+		if a.keys != nil {
+			if err := a.keys.Delete(id); err != nil {
+				a.Log("key store: " + err.Error())
+			}
+		}
+		return nil
+	})
 }
 
 // SetActiveProvider selects the provider used for requests.
 func (a *App) SetActiveProvider(id string) error {
-	cfg := a.configSnapshot().Normalized()
-	found := false
-	for _, profile := range cfg.LLM.Providers {
-		if profile.ID == id {
-			found = true
-			break
+	return a.applyConfig(func(cfg *config.Config) error {
+		found := false
+		for _, profile := range cfg.LLM.Providers {
+			if profile.ID == id {
+				found = true
+				break
+			}
 		}
-	}
-	if !found {
-		return fmt.Errorf("app: поставщик %q не настроен", id)
-	}
-	if cfg.LLM.Active == id {
+		if !found {
+			return invalidInput(fmt.Errorf("app: поставщик %q не настроен", id))
+		}
+		if cfg.LLM.Active == id {
+			return nil
+		}
+		cfg.LLM.Active = id
 		return nil
-	}
-	cfg.LLM.Active = id
-	if err := config.Save(a.cfgPath, cfg); err != nil {
-		return fmt.Errorf("app: save active provider: %w", err)
-	}
-	a.cfgMu.Lock()
-	a.cfg = cfg
-	a.cfgMu.Unlock()
-	a.Wake()
-	return nil
+	}, nil)
 }
 
 // TestProvider sends one completion through one stored provider.
@@ -534,10 +551,10 @@ func (a *App) Models(ctx context.Context) ([]string, error) {
 // saveProviderKey writes one provider key into the local SQLite keystore.
 func (a *App) saveProviderKey(providerID, value string) error {
 	if a.keys == nil {
-		return errors.New("app: key store is not open")
+		return storageError(errors.New("app: key store is not open"))
 	}
 	if err := a.keys.Set(providerID, value); err != nil {
-		return fmt.Errorf("app: save api key: %w", err)
+		return storageError(fmt.Errorf("app: save api key: %w", err))
 	}
 	return nil
 }

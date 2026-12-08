@@ -171,3 +171,193 @@ func TestMarkManyReadRejectsStaleRevision(t *testing.T) {
 		t.Fatalf("journal changed on a stale request: %d", count)
 	}
 }
+
+func TestMarkManyReadRejectsStaleUIDValidity(t *testing.T) {
+	paths := newPaths(t)
+	writeDigest(t, paths, domain.Digest{
+		Revision:    3,
+		UIDValidity: "1",
+		Items:       []domain.Item{{Index: 1, UID: "1", MessageID: "<old@example.com>"}},
+	})
+	jr := &fakeJournal{uidValidity: "2"}
+	service := markService(jr)
+
+	_, err := service.MarkManyRead(context.Background(), paths, MarkRequest{UIDs: []string{"1"}}, 15)
+	if !errors.Is(err, ErrStaleUIDValidity) {
+		t.Fatalf("err = %v, want ErrStaleUIDValidity", err)
+	}
+	if count, _ := jr.Count(context.Background()); count != 0 {
+		t.Fatalf("an old card entered the new journal: %d", count)
+	}
+	after := readDigestFile(t, paths.DigestJSON)
+	if len(after.Items) != 1 || after.Items[0].UID != "1" {
+		t.Fatalf("items = %v, the rejected card must stay visible", uidsOf(after.Items))
+	}
+}
+
+func TestMarkManyReadRejectsDigestWithoutUIDValidity(t *testing.T) {
+	paths := newPaths(t)
+	writeDigest(t, paths, domain.Digest{Revision: 2, Items: []domain.Item{{UID: "1"}}})
+	jr := &fakeJournal{uidValidity: "2"}
+	service := markService(jr)
+
+	_, err := service.MarkManyRead(context.Background(), paths, MarkRequest{UIDs: []string{"1"}}, 15)
+	if !errors.Is(err, ErrStaleUIDValidity) {
+		t.Fatalf("err = %v, want ErrStaleUIDValidity for an unverifiable digest", err)
+	}
+	if count, _ := jr.Count(context.Background()); count != 0 {
+		t.Fatalf("an unverifiable card entered the journal: %d", count)
+	}
+}
+
+func TestMarkReadRejectsStaleUIDValidity(t *testing.T) {
+	paths := newPaths(t)
+	writeDigest(t, paths, domain.Digest{
+		Revision:    3,
+		UIDValidity: "1",
+		Items:       []domain.Item{{Index: 1, UID: "1", MessageID: "<old@example.com>"}},
+	})
+	jr := &fakeJournal{uidValidity: "2"}
+	service := markService(jr)
+
+	_, err := service.MarkRead(context.Background(), paths, MarkRequest{UIDs: []string{"1"}}, 15)
+	if !errors.Is(err, ErrStaleUIDValidity) {
+		t.Fatalf("err = %v, want ErrStaleUIDValidity", err)
+	}
+	if count, _ := jr.Count(context.Background()); count != 0 {
+		t.Fatalf("an old card entered the new journal: %d", count)
+	}
+}
+
+func TestMarkManyReadAcceptsCurrentUIDValidity(t *testing.T) {
+	paths := newPaths(t)
+	writeDigest(t, paths, domain.Digest{
+		Revision:    3,
+		UIDValidity: "2",
+		Items:       []domain.Item{{Index: 1, UID: "1", MessageID: "<new@example.com>"}},
+	})
+	jr := &fakeJournal{uidValidity: "2"}
+	service := markService(jr)
+
+	result, err := service.MarkManyRead(context.Background(), paths, MarkRequest{UIDs: []string{"1"}}, 15)
+	if err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	if result.Marked != 1 || result.Left != 0 {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestMarkReadRejectsStaleRevision(t *testing.T) {
+	paths := newPaths(t)
+	writeDigest(t, paths, domain.Digest{
+		Revision: 7,
+		Items:    []domain.Item{{Index: 1, UID: "1", MessageID: "<m1@x>"}},
+	})
+	jr := &fakeJournal{}
+	service := markService(jr)
+
+	_, err := service.MarkRead(context.Background(), paths, MarkRequest{
+		UIDs:     []string{"1"},
+		Revision: 6,
+	}, 15)
+	if !errors.Is(err, ErrStaleRevision) {
+		t.Fatalf("err = %v, want ErrStaleRevision", err)
+	}
+	if count, _ := jr.Count(context.Background()); count != 0 {
+		t.Fatalf("journal changed on a stale request: %d", count)
+	}
+	after := readDigestFile(t, paths.DigestJSON)
+	if len(after.Items) != 1 {
+		t.Fatalf("items=%v, a stale single mark must not rewrite the digest", uidsOf(after.Items))
+	}
+}
+
+func TestMarkReadSkipsCardHiddenByWindow(t *testing.T) {
+	paths := newPaths(t)
+	writeDigest(t, paths, domain.Digest{
+		Revision: 4,
+		Items: []domain.Item{{
+			Index: 1, UID: "old", MessageID: "<old@x>",
+			Date: "Tue, 01 Dec 2026 10:00:00 +0000",
+		}},
+	})
+	window, err := timewindow.Resolve(time.Now(), time.UTC, "2026-12-05", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jr := &fakeJournal{}
+	service := markService(jr)
+
+	result, err := service.MarkRead(context.Background(), paths, MarkRequest{
+		UIDs:   []string{"old"},
+		Window: window,
+	}, 15)
+	if err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	if result.Skipped != 1 || result.Marked != 0 {
+		t.Fatalf("result = %+v", result)
+	}
+	if count, _ := jr.Count(context.Background()); count != 0 {
+		t.Fatalf("a hidden card entered the journal: %d", count)
+	}
+	after := readDigestFile(t, paths.DigestJSON)
+	if len(after.Items) != 1 || after.Items[0].UID != "old" {
+		t.Fatalf("items=%v, the hidden card must stay", uidsOf(after.Items))
+	}
+}
+
+func TestMarkReadClearsRunFieldsOnEmptyDigest(t *testing.T) {
+	paths := newPaths(t)
+	writeDigest(t, paths, domain.Digest{
+		Generated: "2026-12-05T20:00:00Z",
+		Revision:  3,
+		Scanned:   12,
+		Target:    10,
+		Note:      "прошлый запуск",
+		Complete:  false,
+		Items:     []domain.Item{{Index: 1, UID: "1", MessageID: "<m1@x>"}},
+	})
+	jr := &fakeJournal{}
+	service := markService(jr)
+
+	result, err := service.MarkRead(context.Background(), paths, MarkRequest{UIDs: []string{"1"}}, 15)
+	if err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	if result.Item.UID != "1" || result.Marked != 1 {
+		t.Fatalf("result = %+v", result)
+	}
+	after := readDigestFile(t, paths.DigestJSON)
+	if len(after.Items) != 0 || after.Total != 0 {
+		t.Fatalf("items=%d total=%d", len(after.Items), after.Total)
+	}
+	if after.Scanned != 0 || after.Target != 0 || after.Note != "" || !after.Complete {
+		t.Fatalf("stale run fields: scanned=%d target=%d note=%q complete=%v",
+			after.Scanned, after.Target, after.Note, after.Complete)
+	}
+}
+
+func TestMarkManyReadAcceptsLegacyEmptyUIDValidity(t *testing.T) {
+	paths := newPaths(t)
+	writeDigest(t, paths, domain.Digest{
+		Revision: 3,
+		// A legacy database or a server without the UIDVALIDITY extension
+		// leaves both values empty. That pair is compatible, not stale.
+		Items: []domain.Item{{Index: 1, UID: "1", MessageID: "<legacy@example.com>"}},
+	})
+	jr := &fakeJournal{}
+	service := markService(jr)
+
+	result, err := service.MarkManyRead(context.Background(), paths, MarkRequest{UIDs: []string{"1"}}, 15)
+	if err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	if result.Marked != 1 || result.Left != 0 {
+		t.Fatalf("result = %+v, empty digest and journal validity must stay compatible", result)
+	}
+	if count, _ := jr.Count(context.Background()); count != 1 {
+		t.Fatalf("journal entries=%d", count)
+	}
+}

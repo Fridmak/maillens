@@ -28,7 +28,8 @@ type Mailbox interface {
 // MailboxFactory opens a new mailbox per run.
 type MailboxFactory func(ctx context.Context) (Mailbox, error)
 
-// Completion is one model answer with its cost.
+// Completion is one model answer with the usage of every attempt that reached
+// the provider.
 type Completion struct {
 	Content string
 	Tokens  int
@@ -36,6 +37,10 @@ type Completion struct {
 }
 
 // Model is the chat model used to classify messages.
+//
+// Complete may return a non-zero Completion together with an error: the
+// provider already spent those tokens, so the run counts them towards the
+// token budget and the usage record.
 type Model interface {
 	Complete(ctx context.Context, prompt string) (Completion, error)
 }
@@ -65,14 +70,18 @@ type Paths struct {
 	UsageLog   string
 }
 
-// Cache stores model classifications by Message-ID so the same message in two
-// mailboxes is classified once.
+// Cache stores model classifications by Message-ID and settings scope so the
+// same message in two mailboxes is classified once, but an answer produced
+// under another prompt, model or private mode is not reused.
 type Cache interface {
-	Get(messageID string) (domain.Item, bool)
-	Put(item domain.Item)
+	Get(scope, messageID string) (domain.Item, bool)
+	Put(scope string, item domain.Item)
 }
 
 // Deps is the set of collaborators required by Service.
+//
+// Journal and Local are required for every digest run; Mailboxes is required
+// for Run. Model is optional: without it the service classifies mail locally.
 type Deps struct {
 	Mailboxes    MailboxFactory
 	Model        Model
@@ -90,14 +99,24 @@ type Deps struct {
 
 // Service performs digest runs and mark-as-read actions.
 //
-// Run and MarkRead are serialized: both rewrite digest.json, and an interleaved
-// write could lose a mark or the result of a run.
+// The mutex serializes the actions of one Service instance. The application
+// creates a separate Service per run, so run-vs-mark protection lives one layer
+// up: the account run lock and the busy check in the HTTP handlers.
 type Service struct {
 	deps Deps
-	mu   sync.Mutex
+	// setupErr is the first required collaborator missing at construction.
+	// New cannot return an error without breaking existing callers, so Run
+	// reports it before touching any state instead of panicking on nil.
+	setupErr error
+	mu       sync.Mutex
 }
 
-// New builds a Service and fills safe defaults.
+// New builds a Service, fills safe defaults and records missing required
+// collaborators.
+//
+// Journal and Local are checked here; Mailboxes is checked by Run, because a
+// service may be built for MarkRead-only use. Model stays optional. Run returns
+// the recorded setup error before any state is touched.
 func New(deps Deps) *Service {
 	if deps.Now == nil {
 		deps.Now = time.Now
@@ -108,7 +127,24 @@ func New(deps Deps) *Service {
 	if deps.Logger == nil {
 		deps.Logger = func(string) {}
 	}
-	return &Service{deps: deps}
+	return &Service{deps: deps, setupErr: validateDeps(deps, false)}
+}
+
+// validateDeps returns the first missing required collaborator.
+//
+// checkMailboxes is false for MarkRead-only services and true for Run, which
+// cannot fetch mail without a factory.
+func validateDeps(deps Deps, checkMailboxes bool) error {
+	if deps.Journal == nil {
+		return errors.New("digest: journal is not configured")
+	}
+	if deps.Local == nil {
+		return errors.New("digest: local classifier is not configured")
+	}
+	if checkMailboxes && deps.Mailboxes == nil {
+		return errors.New("digest: mailbox factory is not configured")
+	}
+	return nil
 }
 
 // RunOptions are the per-run settings resolved from config.
@@ -141,17 +177,22 @@ type RunOptions struct {
 }
 
 // effectiveWindow prefers the resolved window and falls back to legacy fields.
-func (o RunOptions) effectiveWindow() timewindow.Window {
+//
+// now comes from Deps.Now and carries the user's time zone, so the legacy
+// Since and Cutoff paths resolve the same calendar day on every platform
+// without reading the global clock or time.Local.
+func (o RunOptions) effectiveWindow(now time.Time) timewindow.Window {
 	if o.Window.Valid() {
 		return o.Window
 	}
 	if o.Since.IsZero() && strings.TrimSpace(o.Cutoff) == "" {
 		return timewindow.Window{}
 	}
+	location := now.Location()
 	if !o.Since.IsZero() {
-		return timewindow.Window{From: o.Since, Location: time.Local, Mode: timewindow.ModeDays}
+		return timewindow.Window{From: o.Since, Location: location, Mode: timewindow.ModeDays}
 	}
-	window, err := timewindow.Resolve(time.Now(), time.Local, o.Cutoff, 7)
+	window, err := timewindow.Resolve(now, location, o.Cutoff, 7)
 	if err != nil {
 		return timewindow.Window{}
 	}
@@ -192,11 +233,17 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	if opts.Limit <= 0 {
 		opts.Limit = 10
 	}
-	if s.deps.Journal == nil {
-		return Result{}, errors.New("digest: journal is not configured")
+	if s.setupErr != nil {
+		return Result{}, s.setupErr
+	}
+	if err := validateDeps(s.deps, true); err != nil {
+		return Result{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
 	}
 	journalStore := s.deps.Journal
-	window := opts.effectiveWindow()
+	window := opts.effectiveWindow(s.deps.Now())
 	cutoff := window.DisplayCutoff()
 	if cutoff == "" {
 		cutoff = strings.TrimSpace(opts.Cutoff)
@@ -212,36 +259,26 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	}
 	revision := previous.Revision
 
-	storedValidity, err := journalStore.UIDValidity(ctx)
-	if err != nil {
-		return Result{}, fmt.Errorf("digest: read uidvalidity: %w", err)
-	}
-
-	messages, uidValidity, candidates, err := s.fetch(ctx, opts, journalStore)
+	messages, uidValidity, pending, validityChanged, err := s.fetch(ctx, opts, journalStore, window)
 	if err != nil {
 		return Result{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	if validityChanged {
+		// Cards from the previous UIDVALIDITY describe different messages;
+		// UIDs may collide, so those cards must not be merged into the new
+		// digest or offered for marking.
+		previous = domain.Digest{Revision: revision}
+	}
 	if opts.Window.Valid() {
 		messages = selectWindow(messages, window)
-	}
-	pending := candidates - len(messages)
-	if pending < 0 {
-		pending = 0
 	}
 	previousVisible := filterWindow(previous.Items, window)
 	if opts.BodyChars > 0 {
 		for i := range messages {
 			messages[i].Body = truncateRunes(messages[i].Body, opts.BodyChars)
-		}
-	}
-	if uidValidity != "" && !opts.DryRun {
-		if storedValidity != "" && storedValidity != uidValidity {
-			if err := journalStore.Reset(ctx); err != nil {
-				return Result{}, fmt.Errorf("digest: reset journal: %w", err)
-			}
-		}
-		if err := journalStore.SetUIDValidity(ctx, uidValidity); err != nil {
-			return Result{}, fmt.Errorf("digest: store uidvalidity: %w", err)
 		}
 	}
 
@@ -261,6 +298,7 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 			Complete:    true,
 			Scanned:     previous.Scanned,
 			Target:      previous.Target,
+			Pending:     pending,
 			Total:       len(previous.Items),
 			Mode:        previous.Mode,
 			Source:      previous.Source,
@@ -273,7 +311,10 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		if err := s.write(ctx, d, view, history, opts, opts.DryRun); err != nil {
 			return Result{}, err
 		}
-		return Result{Items: view, Source: previous.Source, Revision: d.Revision, Note: note}, nil
+		return Result{
+			Items: view, Source: previous.Source, Revision: d.Revision,
+			Note: note, Pending: pending,
+		}, nil
 	}
 
 	daily, err := s.dailyCount(opts.Paths.UsageJSON)
@@ -283,43 +324,52 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	localOnly := opts.DryRun || (opts.DailyLimit > 0 && daily+len(messages) > opts.DailyLimit)
 
 	instructions := ""
-	if !localOnly && s.deps.Model != nil {
+	if !localOnly && s.deps.Model != nil && s.deps.Instructions != nil {
 		instructions, err = s.deps.Instructions()
 		if err != nil {
+			// A broken prompt file must not stop the run, but it must not be
+			// silent either: the default instructions then shape every answer.
+			if s.deps.Logger != nil {
+				s.deps.Logger("digest: read instructions: " + err.Error())
+			}
 			instructions = ""
 		}
 	}
+	// One fingerprint per run: every page shares it, and a change of prompt,
+	// model label or private mode invalidates old cached answers.
+	scope := cacheScope(instructions, opts.ModelLabel, opts.Private)
 
 	generated := s.deps.Now().UTC()
 	result := Result{}
 	var all []domain.Item
 	pages := chunk(messages, opts.PageSize)
-	source := "llm"
-	if localOnly {
-		source = "local"
-	}
-	totalTokens := 0
-	totalCost := 0.0
+	// A run is local only when no card came from the model. One model answer
+	// or cache hit keeps the model mode even if some batches fell back to the
+	// local classifier because of an error or the token budget.
+	source := "local"
+	var spend runUsage
 
 	for pageIndex, page := range pages {
-		pageItems, pageSources, tokens, cost := s.classifyPage(ctx, page, instructions, opts, localOnly)
-		totalTokens += tokens
-		totalCost += cost
-		attach(pageItems, page, len(all))
-		llmEntries := make([]domain.HistoryEntry, 0, len(pageItems))
-		for i, item := range pageItems {
-			if i < len(pageSources) && pageSources[i] {
-				llmEntries = append(llmEntries, item.ToHistory(generated))
-			} else {
-				source = "local"
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
+		classified, err := s.classifyPage(ctx, page, instructions, scope, opts, localOnly, &spend)
+		if err != nil {
+			return Result{}, err
+		}
+		attach(classified.Items, page, len(all))
+		entries := make([]domain.HistoryEntry, 0, len(classified.Items))
+		for i, item := range classified.Items {
+			origin := originLocal
+			if i < len(classified.Origins) {
+				origin = classified.Origins[i]
+			}
+			if origin.classified() {
+				entries = append(entries, item.ToHistory(generated))
+				source = "llm"
 			}
 		}
-		all = append(all, pageItems...)
-		if !opts.DryRun && len(llmEntries) > 0 {
-			if _, err := journalStore.AddProcessed(ctx, llmEntries); err != nil {
-				return Result{}, fmt.Errorf("digest: save journal: %w", err)
-			}
-		}
+		all = append(all, classified.Items...)
 		result.Pages++
 		result.Scanned += len(page)
 		merged := mergeItems(all, previousVisible)
@@ -344,11 +394,25 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 			UIDValidity: uidValidity,
 			Items:       merged,
 		}
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
 		if err := s.write(ctx, d, view, history, opts, opts.DryRun); err != nil {
 			return Result{}, err
 		}
+		// Journal the cards only after digest.json is on disk. A journal
+		// failure then leaves a visible card that may be shown again, instead
+		// of removing it for good.
+		if !opts.DryRun && len(entries) > 0 {
+			if _, err := journalStore.AddProcessed(ctx, entries); err != nil {
+				return Result{}, fmt.Errorf("digest: save journal: %w", err)
+			}
+		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	fresh := all
 	all = mergeItems(all, previousVisible)
 	history, err := s.history(ctx, journalStore, all)
@@ -383,22 +447,58 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	if opts.DryRun {
 		return result, nil
 	}
-
-	if err := s.recordUsage(opts.Paths, len(messages), result.Source, opts.ModelLabel, totalTokens, totalCost); err != nil {
+	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
-	if len(fresh) > 0 {
+	if err := s.recordUsage(opts.Paths, len(messages), result.Source, opts.ModelLabel, spend.Tokens, spend.Cost); err != nil {
+		return Result{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	if incoming := newCards(fresh, previousVisible); len(incoming) > 0 {
 		message := "Открыть дайджест"
 		if len(pages) > 1 && len(messages) > opts.PageSize {
 			message = "Все письма загружены."
 		}
 		_ = s.deps.Notifier.Notify(
-			notificationTitle(opts.AccountEmail, len(fresh), countHigh(fresh)),
+			notificationTitle(opts.AccountEmail, len(incoming), countHigh(incoming)),
 			message,
 			opts.DigestURL,
 		)
 	}
 	return result, nil
+}
+
+// newCards returns the fresh cards that were not visible in the previous
+// digest.
+//
+// A card is matched by UID or by Message-ID (canonical form), so a letter that
+// only moved to another UID is not reported as new. Locally classified cards
+// are not journaled, so they return in every run; without this comparison the
+// user would receive the same notification on every pass.
+func newCards(fresh, previous []domain.Item) []domain.Item {
+	knownUIDs := make(map[string]bool, len(previous))
+	knownIDs := make(map[string]bool, len(previous))
+	for _, item := range previous {
+		if uid := strings.TrimSpace(item.UID); uid != "" {
+			knownUIDs[uid] = true
+		}
+		if id := journal.NormalizeMessageID(item.MessageID); id != "" {
+			knownIDs[id] = true
+		}
+	}
+	result := make([]domain.Item, 0, len(fresh))
+	for _, item := range fresh {
+		if uid := strings.TrimSpace(item.UID); uid != "" && knownUIDs[uid] {
+			continue
+		}
+		if id := journal.NormalizeMessageID(item.MessageID); id != "" && knownIDs[id] {
+			continue
+		}
+		result = append(result, item)
+	}
+	return result
 }
 
 const (

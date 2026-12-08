@@ -24,11 +24,11 @@ func (a *App) RunActive() bool {
 	if active == nil {
 		return false
 	}
-	return platform.Active(active.lockPath, 30*time.Minute)
+	return platform.Active(active.lockPath, runLockTTL)
 }
 
-// Digest returns the current digest of the active account, limited by the
-// configured cutoff.
+// Digest returns the current digest of the active account with the explicit
+// cutoff applied to the visible cards.
 func (a *App) Digest() (domain.Digest, error) {
 	current, _, err := a.DigestWithAccount()
 	return current, err
@@ -37,6 +37,10 @@ func (a *App) Digest() (domain.Digest, error) {
 // DigestWithAccount returns the digest together with the mailbox it was read
 // from. Both come from one activeRuntime call, so the page label cannot
 // disagree with the cards after a concurrent switch.
+//
+// The visible cards follow digest.VisibleItems: days_back limits only which
+// messages a run fetches, so already collected cards stay until the user marks
+// them as read, while an explicit cutoff_date hides older cards.
 func (a *App) DigestWithAccount() (domain.Digest, string, error) {
 	active := a.activeRuntime()
 	if active == nil {
@@ -44,7 +48,7 @@ func (a *App) DigestWithAccount() (domain.Digest, string, error) {
 	}
 	current, err := digest.LoadDigest(active.paths.DigestJSON)
 	if errors.Is(err, os.ErrNotExist) {
-		return domain.Digest{}, active.id, nil
+		return domain.Digest{AccountID: active.id}, active.id, nil
 	}
 	if err != nil {
 		return domain.Digest{}, active.id, err
@@ -54,7 +58,7 @@ func (a *App) DigestWithAccount() (domain.Digest, string, error) {
 	if err != nil {
 		return domain.Digest{}, active.id, err
 	}
-	items := digest.FilterByWindow(current.Items, window)
+	items := digest.VisibleItems(current.Items, window)
 	if cutoff != "" {
 		current.Note = cutoffNote(current.Note, cutoff, len(items))
 	} else {
@@ -65,6 +69,7 @@ func (a *App) DigestWithAccount() (domain.Digest, string, error) {
 	current.Items = items
 	current.Total = len(items)
 	current.Cutoff = cutoff
+	current.AccountID = active.id
 	return current, active.id, nil
 }
 
@@ -104,41 +109,69 @@ func cutoffNote(existing, cutoff string, visible int) string {
 	return existing + " " + marker
 }
 
-// MarkRead moves one card of the active account into the processed journal.
-func (a *App) MarkRead(uid string) (digest.MarkResult, error) {
-	active := a.activeRuntime()
-	if active == nil {
-		return digest.MarkResult{}, errors.New("app: no mail account configured")
+// runtimeForAccount returns the runtime of the requested mailbox.
+//
+// An empty accountID means the active mailbox, which keeps older callers and
+// the digest page working without knowing the id. An unknown id is reported as
+// httpapi.ErrAccountNotFound so the transport can answer 404 without importing
+// the account layout.
+func (a *App) runtimeForAccount(accountID string) (*accountRuntime, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		active := a.activeRuntime()
+		if active == nil {
+			return nil, errors.New("app: no mail account configured")
+		}
+		return active, nil
 	}
-	window, err := a.Window()
-	if err != nil {
-		return digest.MarkResult{}, err
+	runtime := a.runtimeFor(accountID)
+	if runtime == nil {
+		return nil, fmt.Errorf("%w: %s", httpapi.ErrAccountNotFound, accountID)
 	}
-	return active.service.MarkRead(context.Background(), uid, active.paths, window, a.historyLimit)
+	return runtime, nil
 }
 
-// MarkManyRead moves the selected cards into the processed journal.
+// MarkRead moves one card of the selected account into its processed journal.
 //
-// The selection comes from the page and is intersected with the visible cards
-// and the current time window, so a stale page cannot hide mail the user did
-// not see.
-func (a *App) MarkManyRead(uids []string, revision int) (digest.MarkResult, error) {
-	active := a.activeRuntime()
-	if active == nil {
-		return digest.MarkResult{}, errors.New("app: no mail account configured")
+// An empty accountID means the active mailbox. The card is marked through the
+// same path as MarkManyRead, so the revision, window and empty-digest rules
+// stay identical.
+func (a *App) MarkRead(accountID, uid string) (digest.MarkResult, error) {
+	runtime, err := a.runtimeForAccount(accountID)
+	if err != nil {
+		return digest.MarkResult{}, err
 	}
 	window, err := a.Window()
 	if err != nil {
 		return digest.MarkResult{}, err
 	}
-	return active.service.MarkManyRead(context.Background(), active.paths, digest.MarkRequest{
-		UIDs:     uids,
-		Revision: revision,
-		Window:   window,
+	return runtime.service.MarkRead(context.Background(), runtime.paths, digest.MarkRequest{
+		UIDs:   []string{uid},
+		Window: window,
 	}, a.historyLimit)
 }
 
-// MarkAllRead moves every current card into the processed journal.
+// MarkManyRead moves the selected cards of the selected account into its
+// processed journal.
+//
+// An empty accountID means the active mailbox. The selection comes from the
+// page and is intersected with the visible cards and the current time window,
+// so a stale page cannot hide mail the user did not see.
+func (a *App) MarkManyRead(accountID string, req digest.MarkRequest) (digest.MarkResult, error) {
+	runtime, err := a.runtimeForAccount(accountID)
+	if err != nil {
+		return digest.MarkResult{}, err
+	}
+	window, err := a.Window()
+	if err != nil {
+		return digest.MarkResult{}, err
+	}
+	req.Window = window
+	return runtime.service.MarkManyRead(context.Background(), runtime.paths, req, a.historyLimit)
+}
+
+// MarkAllRead moves every current card of the active account into the
+// processed journal.
 //
 // Deprecated: the page sends an explicit selection to MarkManyRead.
 func (a *App) MarkAllRead() (digest.MarkResult, error) {
@@ -165,11 +198,23 @@ func (a *App) MarkAllRead() (digest.MarkResult, error) {
 }
 
 // RunOnce performs one digest run of the active account.
+//
+// The run is registered with Close before it touches the journal, so a caller
+// that starts it in another goroutine cannot have SQLite or the keystore
+// closed underneath it.
 func (a *App) RunOnce(ctx context.Context, dryRun, force bool) (digest.Result, error) {
 	active := a.activeRuntime()
 	if active == nil {
 		return digest.Result{}, errors.New("app: no mail account configured")
 	}
+	a.runMu.Lock()
+	if a.closing {
+		a.runMu.Unlock()
+		return digest.Result{}, errors.New("app: closed")
+	}
+	a.runWG.Add(1)
+	a.runMu.Unlock()
+	defer a.runWG.Done()
 	return a.runRuntime(ctx, active, a.configSnapshot(), dryRun, force)
 }
 
@@ -188,9 +233,9 @@ func (a *App) runRuntimeWithModel(ctx context.Context, runtime *accountRuntime, 
 	if !force && interval > 0 && !schedule.Due(runtime.runState.Snapshot(), interval, a.now()) {
 		return digest.Result{}, ErrTooSoon
 	}
-	lock, err := platform.Acquire(runtime.lockPath, 30*time.Minute)
+	lock, err := platform.Acquire(runtime.lockPath, runLockTTL)
 	if err != nil {
-		if platform.Active(runtime.lockPath, 30*time.Minute) {
+		if platform.Active(runtime.lockPath, runLockTTL) {
 			return digest.Result{}, httpapi.ErrBusy
 		}
 		return digest.Result{}, fmt.Errorf("app: lock: %w", err)
@@ -351,11 +396,12 @@ func (a *App) RunAsync(force bool) error {
 	}
 	a.runBusy = true
 	a.pendingForce = false
+	a.runWG.Add(1)
 	a.runMu.Unlock()
 
-	a.runWG.Add(1)
 	go func() {
 		defer a.runWG.Done()
+		defer a.finishRun()
 		ctx, cancel := context.WithTimeout(a.runCtx, 30*time.Minute)
 		defer cancel()
 		if _, err := a.runRuntime(ctx, active, cfg, false, force); err != nil &&
@@ -369,18 +415,25 @@ func (a *App) RunAsync(force bool) error {
 			}
 			_ = a.notifier.Notify(title, truncateRunes(err.Error(), 160), a.digestURLFor(active.id))
 		}
-
-		a.runMu.Lock()
-		a.runBusy = false
-		pending := a.pendingForce && !a.closing
-		a.pendingForce = false
-		a.runMu.Unlock()
-		a.Wake()
-		if pending {
-			_ = a.RunAsync(true)
-		}
 	}()
 	return nil
+}
+
+// finishRun clears the busy flag and starts a run that was requested while
+// the previous one was active.
+//
+// It is called from the run goroutine after the journal work is complete, so
+// Close never sees a cleared flag before the run has finished.
+func (a *App) finishRun() {
+	a.runMu.Lock()
+	a.runBusy = false
+	pending := a.pendingForce && !a.closing
+	a.pendingForce = false
+	a.runMu.Unlock()
+	a.Wake()
+	if pending {
+		_ = a.RunAsync(true)
+	}
 }
 
 func truncateRunes(value string, limit int) string {
@@ -437,10 +490,15 @@ func (a *App) Due() bool {
 //
 // It returns 0 when the account is due now, a negative duration when periodic
 // runs are disabled, and 10 seconds while a run is active. An unknown or
-// disabled account also yields a negative duration.
+// disabled account also yields a negative duration. A run lock held by another
+// process raises the wait to the lock's remaining life (capped at one minute)
+// instead of reporting an immediate run.
 func (a *App) NextRunDelayFor(accountID string) time.Duration {
 	cfg := a.configSnapshot()
 	if cfg.MinIntervalMinutes <= 0 {
+		return -1
+	}
+	if account, ok := cfg.AccountByID(accountID); !ok || !account.Enabled {
 		return -1
 	}
 	a.runMu.Lock()
@@ -454,13 +512,16 @@ func (a *App) NextRunDelayFor(accountID string) time.Duration {
 		return -1
 	}
 	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
-	return schedule.Delay(runtime.runState.Snapshot(), interval, a.now())
+	return raiseDelay(schedule.Delay(runtime.runState.Snapshot(), interval, a.now()), runtime.lockPath)
 }
 
 // NextRunDelay reports the shortest wait before any account is due.
 //
 // It returns 0 when a run is due now and a negative duration when periodic
 // runs are disabled. A run that is still active reports a short retry delay.
+// A run lock held by another process raises the per-account wait to the lock's
+// remaining life, so the periodic loop does not try to start a busy run every
+// second.
 func (a *App) NextRunDelay() time.Duration {
 	cfg := a.configSnapshot()
 	if cfg.MinIntervalMinutes <= 0 {
@@ -482,7 +543,7 @@ func (a *App) NextRunDelay() time.Duration {
 		if runtime == nil {
 			continue
 		}
-		delay := schedule.Delay(runtime.runState.Snapshot(), interval, a.now())
+		delay := raiseDelay(schedule.Delay(runtime.runState.Snapshot(), interval, a.now()), runtime.lockPath)
 		if delay < 0 {
 			continue
 		}
@@ -499,7 +560,8 @@ func (a *App) NextRunDelay() time.Duration {
 // Run checks every account that is due, one after another.
 //
 // Accounts run sequentially on purpose: it keeps the model calls and the disk
-// writes predictable and never sends several prompts at once.
+// writes predictable and never sends several prompts at once. The pass is
+// registered with Close before it touches a journal.
 func (a *App) Run() error {
 	cfg := a.configSnapshot()
 	if cfg.MinIntervalMinutes <= 0 {
@@ -511,20 +573,53 @@ func (a *App) Run() error {
 		return nil
 	}
 	a.runBusy = true
+	a.runWG.Add(1)
+	a.runMu.Unlock()
+	defer a.runWG.Done()
+	defer a.finishRun()
+
+	a.runDueAccounts(cfg)
+	return nil
+}
+
+// RunStartup performs the startup pass in the background.
+//
+// It claims the same busy flag and wait group as RunAsync and Run before it
+// returns, so the periodic loop cannot start a second digest while the startup
+// pass is still running. Accounts still run one after another inside the pass.
+//
+// It returns httpapi.ErrBusy when another pass already holds the gate and an
+// error wrapping "app: closed" when the application is shutting down. A
+// non-positive interval still performs the one startup pass; it disables only
+// the periodic loop.
+func (a *App) RunStartup() error {
+	cfg := a.configSnapshot()
+	a.runMu.Lock()
+	if a.closing {
+		a.runMu.Unlock()
+		return errors.New("app: closed")
+	}
+	if a.runBusy {
+		a.runMu.Unlock()
+		return httpapi.ErrBusy
+	}
+	a.runBusy = true
+	a.runWG.Add(1)
 	a.runMu.Unlock()
 
-	defer func() {
-		a.runMu.Lock()
-		a.runBusy = false
-		pending := a.pendingForce && !a.closing
-		a.pendingForce = false
-		a.runMu.Unlock()
-		a.Wake()
-		if pending {
-			_ = a.RunAsync(true)
-		}
+	go func() {
+		defer a.runWG.Done()
+		defer a.finishRun()
+		a.runDueAccounts(cfg)
 	}()
+	return nil
+}
 
+// runDueAccounts performs one sequential pass over the enabled accounts.
+//
+// The caller must hold the busy flag; it clears the flag through finishRun
+// after this method returns.
+func (a *App) runDueAccounts(cfg config.Config) {
 	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
 	sharedModel := a.modelFor(cfg)
 	for _, account := range cfg.Accounts {
@@ -535,7 +630,7 @@ func (a *App) Run() error {
 		if runtime == nil {
 			continue
 		}
-		if !schedule.Due(runtime.runState.Snapshot(), interval, a.now()) {
+		if interval > 0 && !schedule.Due(runtime.runState.Snapshot(), interval, a.now()) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(a.runCtx, 30*time.Minute)
@@ -551,7 +646,6 @@ func (a *App) Run() error {
 			)
 		}
 	}
-	return nil
 }
 
 // usageLastRun reports the completion time stored by older versions.

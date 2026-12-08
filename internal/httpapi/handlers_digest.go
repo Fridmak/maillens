@@ -14,12 +14,35 @@ import (
 )
 
 type markPayload struct {
-	UID string `json:"uid"`
+	UID       string `json:"uid"`
+	AccountID string `json:"account_id"`
+	// Revision guards against a digest rewritten after the page rendered.
+	// Zero disables the check, which keeps older pages working.
+	Revision int `json:"revision"`
+}
+
+// accountRunActive reports a run of the requested mailbox.
+//
+// The fallback to RunActive keeps partial test wiring working; a full server
+// always injects RunActiveAccount so marking one mailbox is not blocked by a
+// run of another one.
+func (s *Server) accountRunActive(accountID string) bool {
+	if s.deps.RunActiveAccount != nil {
+		return s.deps.RunActiveAccount(accountID)
+	}
+	if s.deps.RunActive != nil {
+		return s.deps.RunActive()
+	}
+	return false
 }
 
 func (s *Server) handleMark(w http.ResponseWriter, r *http.Request) {
 	if !localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
+		return
+	}
+	if s.deps.MarkManyRead == nil && s.deps.MarkRead == nil {
+		writeJSON(w, map[string]string{"status": "mark is not configured"}, http.StatusNotImplemented)
 		return
 	}
 	payload, err := decodeJSON[markPayload](w, r)
@@ -31,14 +54,38 @@ func (s *Server) handleMark(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "no uid"}, http.StatusBadRequest)
 		return
 	}
-	if s.deps.RunActive != nil && s.deps.RunActive() {
+	if s.accountRunActive(payload.AccountID) {
 		writeJSON(w, map[string]string{"status": "busy"}, http.StatusConflict)
 		return
 	}
-	result, err := s.deps.MarkRead(payload.UID)
+	var result digest.MarkResult
+	if s.deps.MarkManyRead != nil {
+		// A single card goes through the same request shape as "Прочитать
+		// все", so the revision and window rules cannot drift apart.
+		result, err = s.deps.MarkManyRead(payload.AccountID, digest.MarkRequest{
+			UIDs:     []string{payload.UID},
+			Revision: payload.Revision,
+		})
+	} else {
+		// Older wiring has no revision-aware callback; keep it usable for
+		// pages that do not send a revision.
+		result, err = s.deps.MarkRead(payload.AccountID, payload.UID)
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, ErrAccountNotFound) || errors.Is(err, os.ErrNotExist) {
 			writeJSON(w, map[string]string{"status": "not found"}, http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, digest.ErrStaleRevision) {
+			writeJSON(w, map[string]string{"status": "stale"}, http.StatusConflict)
+			return
+		}
+		if errors.Is(err, digest.ErrStaleUIDValidity) {
+			writeJSON(w, map[string]string{"status": "stale-validity"}, http.StatusConflict)
+			return
+		}
+		if errors.Is(err, ErrBusy) {
+			writeJSON(w, map[string]string{"status": "busy"}, http.StatusConflict)
 			return
 		}
 		writeJSON(w, map[string]string{"status": "mark failed"}, http.StatusInternalServerError)
@@ -61,8 +108,9 @@ func (s *Server) handleMarkAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var payload struct {
-		UIDs     []string `json:"uids"`
-		Revision int      `json:"revision"`
+		UIDs      []string `json:"uids"`
+		Revision  int      `json:"revision"`
+		AccountID string   `json:"account_id"`
 	}
 	body := http.MaxBytesReader(w, r.Body, 256*1024)
 	if err := json.NewDecoder(body).Decode(&payload); err != nil && !errors.Is(err, io.EOF) {
@@ -78,14 +126,29 @@ func (s *Server) handleMarkAll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "too many uids"}, http.StatusBadRequest)
 		return
 	}
-	if s.deps.RunActive != nil && s.deps.RunActive() {
+	if s.accountRunActive(payload.AccountID) {
 		writeJSON(w, map[string]string{"status": "busy"}, http.StatusConflict)
 		return
 	}
-	result, err := s.deps.MarkManyRead(uids, payload.Revision)
+	result, err := s.deps.MarkManyRead(payload.AccountID, digest.MarkRequest{
+		UIDs:     uids,
+		Revision: payload.Revision,
+	})
 	if err != nil {
+		if errors.Is(err, ErrAccountNotFound) {
+			writeJSON(w, map[string]string{"status": "not found"}, http.StatusNotFound)
+			return
+		}
 		if errors.Is(err, digest.ErrStaleRevision) {
 			writeJSON(w, map[string]string{"status": "stale"}, http.StatusConflict)
+			return
+		}
+		if errors.Is(err, digest.ErrStaleUIDValidity) {
+			writeJSON(w, map[string]string{"status": "stale-validity"}, http.StatusConflict)
+			return
+		}
+		if errors.Is(err, ErrBusy) {
+			writeJSON(w, map[string]string{"status": "busy"}, http.StatusConflict)
 			return
 		}
 		writeJSON(w, map[string]string{"status": "mark failed"}, http.StatusInternalServerError)

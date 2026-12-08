@@ -180,6 +180,32 @@ func TestStartRemovesStaleLock(t *testing.T) {
 	}
 }
 
+func TestStartRemovesAccountLocks(t *testing.T) {
+	dir := t.TempDir()
+	accountDir := filepath.Join(dir, "accounts", "acc-1")
+	if err := os.MkdirAll(accountDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	accountLock := filepath.Join(accountDir, "run.lock")
+	rootLock := filepath.Join(dir, "run.lock")
+	for _, path := range []string{accountLock, rootLock} {
+		if err := os.WriteFile(path, []byte("123"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The locks are fresh: only an unconditional startup cleanup removes them.
+	instance, err := Start(dir)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer instance.Stop()
+	for _, path := range []string{accountLock, rootLock} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("lock %s still exists: %v", path, err)
+		}
+	}
+}
+
 func TestStopIsIdempotentAndClosesListener(t *testing.T) {
 	instance := startTestApp(t)
 	instance.Stop()

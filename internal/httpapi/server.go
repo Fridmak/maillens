@@ -27,6 +27,17 @@ import (
 // ErrBusy means a digest run already holds the lock.
 var ErrBusy = errors.New("httpapi: digest run is active")
 
+// ErrAccountNotFound means the requested mailbox is not configured.
+var ErrAccountNotFound = errors.New("httpapi: mail account is not found")
+
+// ErrInvalidInput marks a rejected configuration or form value. Mutations that
+// return it are answered with 400 instead of 500.
+var ErrInvalidInput = errors.New("httpapi: invalid input")
+
+// ErrStorage marks a failed config, keystore or data-file write. Mutations
+// that return it are answered with 500 even when the user input was valid.
+var ErrStorage = errors.New("httpapi: storage failure")
+
 const (
 	// sessionCookie carries the mobile session token after the first load.
 	sessionCookie = "maillens_session"
@@ -138,8 +149,10 @@ type Deps struct {
 	Version          string
 	UpdateCheck      func(ctx context.Context) (update.Result, error)
 	LoadConfig       func() (config.Config, error)
+	MutateConfig     func(mutate func(*config.Config) error) error
 	SaveConfig       func(config.Config) error
 	SaveSetup        func(config.Config, string, string) error
+	SaveSettings     func(mutate func(*config.Config) error, password, apiKey string) error
 	SecretStatus     func() (passwordSet, apiKeySet bool)
 	SecretStatusFor  func(accountID string) (passwordSet, apiKeySet bool)
 	SecretProblem    func() string
@@ -174,16 +187,23 @@ type Deps struct {
 	// DigestWithAccount returns the digest together with the mailbox it was
 	// built for, so the page label and the cards cannot drift apart.
 	DigestWithAccount func() (domain.Digest, string, error)
-	MarkRead          func(uid string) (digest.MarkResult, error)
-	MarkManyRead      func(uids []string, revision int) (digest.MarkResult, error)
-	RunAsync          func(force bool) error
-	RunActive         func() bool
-	Selfcheck         func(ctx context.Context, includeLLM bool) []Check
-	Favicon           func() []byte
-	CSS               func() string
-	Now               func() time.Time
-	Location          func() *time.Location
-	Logger            func(line string)
+	// MarkRead marks one card of the selected mailbox; an empty account id
+	// means the active one.
+	MarkRead func(accountID, uid string) (digest.MarkResult, error)
+	// MarkManyRead marks an explicit selection of the selected mailbox; an
+	// empty account id means the active one.
+	MarkManyRead func(accountID string, req digest.MarkRequest) (digest.MarkResult, error)
+	RunAsync     func(force bool) error
+	RunActive    func() bool
+	// RunActiveAccount reports a run for one mailbox; an empty id means the
+	// active one.
+	RunActiveAccount func(accountID string) bool
+	Selfcheck        func(ctx context.Context, includeLLM bool) []Check
+	Favicon          func() []byte
+	CSS              func() string
+	Now              func() time.Time
+	Location         func() *time.Location
+	Logger           func(line string)
 }
 
 // Server is the local HTTP server.

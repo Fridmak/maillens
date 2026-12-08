@@ -35,6 +35,11 @@ func Loop(ctx context.Context, controller Controller) {
 		if wait < 0 {
 			wait = time.Hour
 		}
+		// Recompute at least once a minute so a suspended machine resumes with
+		// the wall clock, not with a timer that slept through the pause.
+		if wait > time.Minute {
+			wait = time.Minute
+		}
 		if wait < time.Second {
 			wait = time.Second
 		}

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -251,12 +252,14 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	}, http.StatusOK)
 }
 
-// handleSaveSettings applies the connection form to the current config and
-// stores the optional secrets through SaveSetup.
+// handleSaveSettings applies the connection form to the latest config and
+// stores the optional secrets through SaveSettings.
 //
-// The config is validated before anything is written, so a rejected form
-// leaves the old configuration and the old credentials intact. The request
-// body is never logged.
+// The callback receives the configuration under the mutation lock, so a change
+// made by another request while this form was in flight is preserved. The
+// config is validated before anything is written, so a rejected form leaves
+// the old configuration and the old credentials intact. The request body is
+// never logged.
 func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if !localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
@@ -267,19 +270,7 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err)
 		return
 	}
-	cfg, err := s.deps.LoadConfig()
-	if err != nil {
-		writeJSON(w, map[string]string{"status": "config is not available"}, http.StatusInternalServerError)
-		return
-	}
-	previousCutoff := strings.TrimSpace(cfg.CutoffDate)
-	previousDays := cfg.DaysBack
-	applySettings(&cfg, payload)
-	if err := cfg.Validate(); err != nil {
-		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
-		return
-	}
-	if s.deps.SaveSetup == nil {
+	if s.deps.SaveSettings == nil {
 		writeJSON(w, map[string]string{"status": "error", "detail": "Сохранение не настроено."}, http.StatusInternalServerError)
 		return
 	}
@@ -290,17 +281,36 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	if payload.APIKey != nil {
 		apiKey = *payload.APIKey
 	}
-	if err := s.deps.SaveSetup(cfg, password, apiKey); err != nil {
+	force := false
+	err = s.deps.SaveSettings(func(cfg *config.Config) error {
+		previousCutoff := strings.TrimSpace(cfg.CutoffDate)
+		previousDays := cfg.DaysBack
+		applySettings(cfg, payload)
+		// A changed date window must rebuild the digest immediately;
+		// otherwise the page keeps the previous cutoff until the interval
+		// expires. A run may already be active, so a refused start must not
+		// fail the save.
+		force = strings.TrimSpace(cfg.CutoffDate) != previousCutoff || cfg.DaysBack != previousDays
+		return nil
+	}, password, apiKey)
+	if err != nil {
 		if s.deps.Logger != nil {
 			s.deps.Logger("settings save failed: " + err.Error())
 		}
-		writeJSON(w, map[string]string{"status": "error", "detail": "Не удалось сохранить настройки: " + err.Error()}, http.StatusInternalServerError)
+		status := http.StatusInternalServerError
+		detail := "Не удалось сохранить настройки: " + err.Error()
+		if errors.Is(err, ErrInvalidInput) {
+			status = http.StatusBadRequest
+			detail = err.Error()
+		}
+		writeJSON(w, map[string]string{"status": "error", "detail": detail}, status)
 		return
 	}
-	// A changed date window must rebuild the digest immediately; otherwise
-	// the page keeps the previous cutoff until the interval expires. A run
-	// may already be active, so a refused start must not fail the save.
-	force := strings.TrimSpace(cfg.CutoffDate) != previousCutoff || cfg.DaysBack != previousDays
+	cfg, err := s.deps.LoadConfig()
+	if err != nil {
+		writeJSON(w, map[string]string{"status": "config is not available"}, http.StatusInternalServerError)
+		return
+	}
 	if s.deps.RunAsync != nil {
 		_ = s.deps.RunAsync(force)
 	}

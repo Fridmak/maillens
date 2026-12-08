@@ -14,6 +14,7 @@ import (
 	"github.com/Fridmak/maillens/internal/digest"
 	"github.com/Fridmak/maillens/internal/imap"
 	"github.com/Fridmak/maillens/internal/journal/sqlite"
+	"github.com/Fridmak/maillens/internal/platform"
 	"github.com/Fridmak/maillens/internal/runstate"
 	"github.com/Fridmak/maillens/internal/secrets"
 	"github.com/Fridmak/maillens/internal/state"
@@ -51,8 +52,15 @@ func (a *App) openAccount(account config.Account, legacy bool, customDial digest
 	if err != nil {
 		return nil, fmt.Errorf("app: open journal %s: %w", account.ID, err)
 	}
+	// Every early return must close the journal; otherwise a failure while
+	// opening the second mailbox leaks the first one in the same process.
+	opened := true
+	defer func() {
+		if opened {
+			_ = journalStore.Close()
+		}
+	}()
 	if err := a.importStateInto(context.Background(), journalStore, legacy); err != nil {
-		_ = journalStore.Close()
 		return nil, err
 	}
 	stateStore, stateErr := runstate.Open(filepath.Join(base, "run-state.json"), func() time.Time { return a.now() })
@@ -76,6 +84,7 @@ func (a *App) openAccount(account config.Account, legacy bool, customDial digest
 		lockPath: filepath.Join(base, "run.lock"),
 		runState: stateStore,
 	}
+	opened = false
 	return runtime, nil
 }
 
@@ -281,168 +290,225 @@ func (a *App) importStateInto(ctx context.Context, journal *sqlite.Store, legacy
 }
 
 // Accounts returns the configured mailbox profiles.
+//
+// The result is a detached copy; editing it does not change the running
+// configuration until a mutation is saved.
 func (a *App) Accounts() []config.Account {
-	return a.configSnapshot().Accounts
+	return a.configSnapshot().Normalized().Accounts
 }
 
 // AddAccount appends a mailbox profile and opens its data files.
+//
+// The candidate config is validated and written before the password reaches
+// the keystore; a later failure rolls the file back so it never references a
+// value that was not stored. The mutation holds cfgMut from the snapshot to
+// the write, so a concurrent provider or settings change is not lost.
 func (a *App) AddAccount(email, host, password string, privateMode bool) (config.Account, error) {
-	cfg := a.configSnapshot().Normalized()
-	if len(cfg.Accounts) >= config.MaxAccounts {
-		return config.Account{}, fmt.Errorf("app: не больше %d почт", config.MaxAccounts)
-	}
-	email = strings.TrimSpace(email)
-	host = strings.TrimSpace(host)
-	if host == "" {
-		host = config.DefaultIMAPHost
-	}
-	account := config.Account{
-		ID:          config.AccountID(email),
-		Email:       email,
-		IMAPHost:    host,
-		PrivateMode: privateMode,
-		Enabled:     true,
-	}
-	for _, existing := range cfg.Accounts {
-		if existing.ID == account.ID || strings.EqualFold(existing.Email, email) {
-			return config.Account{}, fmt.Errorf("app: почта %q уже добавлена", email)
-		}
-	}
+	passwordValue := strings.TrimSpace(password)
+	var account config.Account
 	stored := false
-	if value := strings.TrimSpace(password); value != "" {
-		if a.keys == nil {
-			return config.Account{}, errors.New("app: key store is not open")
+	err := a.applyConfig(func(cfg *config.Config) error {
+		if len(cfg.Accounts) >= config.MaxAccounts {
+			return invalidInput(fmt.Errorf("app: не больше %d почт", config.MaxAccounts))
 		}
-		if err := a.keys.SetPassword(account.ID, value); err != nil {
-			return config.Account{}, fmt.Errorf("app: save password: %w", err)
+		email = strings.TrimSpace(email)
+		host = strings.TrimSpace(host)
+		if host == "" {
+			host = config.DefaultIMAPHost
 		}
-		stored = true
-	}
-	cfg.Accounts = append(cfg.Accounts, account)
-	cfg.ActiveAccount = account.ID
-	if err := cfg.Validate(); err != nil {
-		if stored {
-			_ = a.keys.DeletePassword(account.ID)
+		account = config.Account{
+			ID:          config.AccountID(email),
+			Email:       email,
+			IMAPHost:    host,
+			PrivateMode: privateMode,
+			Enabled:     true,
 		}
-		return config.Account{}, err
-	}
-	if err := config.Save(a.cfgPath, cfg); err != nil {
-		if stored {
-			_ = a.keys.DeletePassword(account.ID)
+		for _, existing := range cfg.Accounts {
+			if existing.ID == account.ID || strings.EqualFold(existing.Email, email) {
+				return invalidInput(fmt.Errorf("app: почта %q уже добавлена", email))
+			}
 		}
-		return config.Account{}, fmt.Errorf("app: save account: %w", err)
-	}
-	runtime, err := a.openAccount(account, false, a.customDial)
+		if passwordValue != "" && a.keys == nil {
+			return storageError(errors.New("app: key store is not open"))
+		}
+		cfg.Accounts = append(cfg.Accounts, account)
+		cfg.ActiveAccount = account.ID
+		return nil
+	}, func(cfg config.Config) error {
+		if passwordValue != "" {
+			if err := a.keys.SetPassword(account.ID, passwordValue); err != nil {
+				return storageError(fmt.Errorf("app: save password: %w", err))
+			}
+			stored = true
+		}
+		runtime, err := a.openAccount(account, false, a.customDial)
+		if err != nil {
+			if stored {
+				_ = a.keys.DeletePassword(account.ID)
+			}
+			return storageError(err)
+		}
+		a.setRuntime(account.ID, runtime)
+		return nil
+	})
 	if err != nil {
 		return config.Account{}, err
 	}
-	a.setRuntime(account.ID, runtime)
-	a.cfgMu.Lock()
-	a.cfg = cfg
-	a.activeID = account.ID
-	a.cfgMu.Unlock()
-	a.Wake()
 	return account, nil
 }
 
 // UpdateAccount changes the address, server or password of one mailbox.
+//
+// The config is written before the password; a password failure restores the
+// previous file so the stored layout and the keystore stay in step. The whole
+// change is applied to a fresh snapshot under cfgMut.
 func (a *App) UpdateAccount(id, email, host, password string) error {
-	cfg := a.configSnapshot().Normalized()
-	index := -1
-	for i, account := range cfg.Accounts {
-		if account.ID == id {
-			index = i
-			break
-		}
-	}
-	if index < 0 {
-		return fmt.Errorf("app: account %q is not configured", id)
-	}
-	if value := strings.TrimSpace(email); value != "" {
+	passwordValue := strings.TrimSpace(password)
+	legacyPasswordFile := ""
+	err := a.applyConfig(func(cfg *config.Config) error {
+		index := -1
 		for i, account := range cfg.Accounts {
-			if i != index && strings.EqualFold(account.Email, value) {
-				return fmt.Errorf("app: почта %q уже добавлена", value)
+			if account.ID == id {
+				index = i
+				break
 			}
 		}
-		cfg.Accounts[index].Email = value
-	}
-	if value := strings.TrimSpace(host); value != "" {
-		cfg.Accounts[index].IMAPHost = value
-	}
-	legacyPasswordFile := ""
-	if value := strings.TrimSpace(password); value != "" {
-		if a.keys == nil {
-			return errors.New("app: key store is not open")
+		if index < 0 {
+			return invalidInput(fmt.Errorf("app: account %q is not configured", id))
 		}
-		if err := a.keys.SetPassword(id, value); err != nil {
-			return fmt.Errorf("app: save password: %w", err)
+		if value := strings.TrimSpace(email); value != "" {
+			for i, account := range cfg.Accounts {
+				if i != index && strings.EqualFold(account.Email, value) {
+					return invalidInput(fmt.Errorf("app: почта %q уже добавлена", value))
+				}
+			}
+			cfg.Accounts[index].Email = value
 		}
-		legacyPasswordFile = cfg.Accounts[index].PasswordFile
-		cfg.Accounts[index].PasswordFile = ""
-	}
-	if err := cfg.Validate(); err != nil {
+		if value := strings.TrimSpace(host); value != "" {
+			cfg.Accounts[index].IMAPHost = value
+		}
+		if passwordValue != "" {
+			if a.keys == nil {
+				return storageError(errors.New("app: key store is not open"))
+			}
+			legacyPasswordFile = cfg.Accounts[index].PasswordFile
+			cfg.Accounts[index].PasswordFile = ""
+		}
+		return nil
+	}, func(cfg config.Config) error {
+		if passwordValue == "" {
+			return nil
+		}
+		if err := a.keys.SetPassword(id, passwordValue); err != nil {
+			return storageError(fmt.Errorf("app: save password: %w", err))
+		}
+		return nil
+	})
+	if err != nil {
 		return err
-	}
-	if err := config.Save(a.cfgPath, cfg); err != nil {
-		return fmt.Errorf("app: save account: %w", err)
 	}
 	if legacyPasswordFile != "" {
 		a.discardLegacyFile(legacyPasswordFile)
 	}
-	a.cfgMu.Lock()
-	a.cfg = cfg
-	a.cfgMu.Unlock()
-	a.Wake()
 	return nil
 }
 
 // RemoveAccount drops a mailbox profile from the config.
 //
 // Its files stay on disk: deleting a journal by accident would lose the
-// processed history, and the user can add the mailbox again later.
+// processed history, and the user can add the mailbox again later. The config
+// is written before the runtime and the key are released, so a failed save
+// leaves a usable instance.
+//
+// Removal closes the run gate under runMu, then waits for an already running
+// RunOnce. Run, RunAsync and RunStartup check the same gate, so no new digest
+// can start while the journal is being closed. The journal is closed only
+// after config.json no longer lists the mailbox and its runtime was removed.
 func (a *App) RemoveAccount(id string) error {
-	cfg := a.configSnapshot().Normalized()
-	if len(cfg.Accounts) <= 1 {
-		return errors.New("app: нельзя удалить единственную почту")
-	}
-	index := -1
-	for i, account := range cfg.Accounts {
-		if account.ID == id {
-			index = i
-			break
-		}
-	}
-	if index < 0 {
-		return fmt.Errorf("app: account %q is not configured", id)
-	}
 	a.runMu.Lock()
-	busy := a.runBusy
-	a.runMu.Unlock()
-	if busy {
+	if a.shutdown {
+		a.runMu.Unlock()
+		return errors.New("app: closed")
+	}
+	if a.closing || a.runBusy || a.removing {
+		a.runMu.Unlock()
 		return errors.New("app: сбор уже идёт, попробуйте позже")
 	}
-	if runtime := a.runtimeFor(id); runtime != nil {
-		_ = runtime.journal.Close()
-		a.deleteRuntime(id)
-	}
-	cfg.Accounts = append(cfg.Accounts[:index], cfg.Accounts[index+1:]...)
-	if cfg.ActiveAccount == id {
-		cfg.ActiveAccount = cfg.Accounts[0].ID
-	}
-	if err := config.Save(a.cfgPath, cfg); err != nil {
-		return fmt.Errorf("app: save account: %w", err)
-	}
-	if a.keys != nil {
-		if err := a.keys.DeletePassword(id); err != nil {
-			a.Log("key store: delete password: " + err.Error())
+	a.removing = true
+	a.closing = true
+	a.runMu.Unlock()
+	defer a.reopenRunGate()
+	a.runWG.Wait()
+
+	return a.applyConfig(func(cfg *config.Config) error {
+		if len(cfg.Accounts) <= 1 {
+			return invalidInput(errors.New("app: нельзя удалить единственную почту"))
 		}
+		index := -1
+		for i, account := range cfg.Accounts {
+			if account.ID == id {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			return invalidInput(fmt.Errorf("app: account %q is not configured", id))
+		}
+		cfg.Accounts = append(cfg.Accounts[:index], cfg.Accounts[index+1:]...)
+		if cfg.ActiveAccount == id {
+			cfg.ActiveAccount = cfg.Accounts[0].ID
+		}
+		return nil
+	}, func(cfg config.Config) error {
+		runtime := a.runtimeFor(id)
+		if runtime == nil {
+			return nil
+		}
+		a.deleteRuntime(id)
+		if runtime.journal != nil {
+			if err := runtime.journal.Close(); err != nil {
+				a.Log("journal close: " + err.Error())
+			}
+		}
+		if a.keys != nil {
+			if err := a.keys.DeletePassword(id); err != nil {
+				a.Log("key store: delete password: " + err.Error())
+			}
+		}
+		return nil
+	})
+}
+
+// reopenRunGate reopens the run gate after a removal unless Close has already
+// begun. It must be called without runMu held.
+func (a *App) reopenRunGate() {
+	a.runMu.Lock()
+	a.removing = false
+	if !a.shutdown {
+		a.closing = false
 	}
-	a.cfgMu.Lock()
-	a.cfg = cfg
-	a.activeID = cfg.ActiveAccount
-	a.cfgMu.Unlock()
+	a.runMu.Unlock()
 	a.Wake()
-	return nil
+}
+
+// RunActiveAccount reports whether a digest run is in progress for one
+// mailbox. An empty id means the active mailbox; an unknown mailbox is idle.
+//
+// An account removal also reports busy: it closes the journal of the target
+// mailbox, and a mark request must not reach that journal while it is being
+// released.
+func (a *App) RunActiveAccount(accountID string) bool {
+	a.runMu.Lock()
+	removing := a.removing
+	a.runMu.Unlock()
+	if removing {
+		return true
+	}
+	runtime, err := a.runtimeForAccount(accountID)
+	if err != nil {
+		return false
+	}
+	return platform.Active(runtime.lockPath, runLockTTL)
 }
 
 // SecretStatusFor reports whether one account has a password and the active
@@ -462,21 +528,14 @@ func (a *App) SecretStatusFor(id string) (bool, bool) {
 
 // SetActiveAccount selects the mailbox shown in the UI.
 func (a *App) SetActiveAccount(id string) error {
-	cfg := a.configSnapshot()
-	if _, ok := cfg.AccountByID(id); !ok {
-		return fmt.Errorf("app: account %q is not configured", id)
-	}
-	if cfg.ActiveAccount == id {
+	return a.applyConfig(func(cfg *config.Config) error {
+		if _, ok := cfg.AccountByID(id); !ok {
+			return invalidInput(fmt.Errorf("app: account %q is not configured", id))
+		}
+		if cfg.ActiveAccount == id {
+			return nil
+		}
+		cfg.ActiveAccount = id
 		return nil
-	}
-	cfg.ActiveAccount = id
-	if err := config.Save(a.cfgPath, cfg); err != nil {
-		return fmt.Errorf("app: save active account: %w", err)
-	}
-	a.cfgMu.Lock()
-	a.cfg = cfg
-	a.activeID = id
-	a.cfgMu.Unlock()
-	a.Wake()
-	return nil
+	}, nil)
 }

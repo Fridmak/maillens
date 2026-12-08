@@ -33,17 +33,33 @@ import (
 // ErrTooSoon means the previous run is inside the configured interval.
 var ErrTooSoon = errors.New("app: previous run is too recent")
 
+// runLockTTL is the age after which a run lock is treated as abandoned.
+//
+// It matches the stale duration passed to platform.Acquire, so a lock is never
+// considered active by the scheduler after a new run could take it over.
+const runLockTTL = 30 * time.Minute
+
+// busyLockRetry caps the scheduler wait imposed by another process holding a
+// run lock. Without the cap a fresh lock would postpone the next attempt for
+// the whole TTL; without any wait the loop would retry every second.
+const busyLockRetry = time.Minute
+
 // App owns the configured dependencies of one MailLens instance.
 type App struct {
 	cfgMu        sync.RWMutex
 	cfg          config.Config
+	cfgMut       sync.Mutex
 	runMu        sync.Mutex
 	runCtx       context.Context
 	runCancel    context.CancelFunc
 	runWG        sync.WaitGroup
 	runBusy      bool
 	pendingForce bool
+	// closing closes the run gate for both shutdown and a mailbox removal;
+	// shutdown marks the permanent Close so a removal cannot reopen the gate.
 	closing      bool
+	removing     bool
+	shutdown     bool
 	cfgPath      string
 	baseDir      string
 	dataDir      string
@@ -323,6 +339,9 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 	for index, account := range cfg.Accounts {
 		runtime, err := application.openAccount(account, index == 0, customDial)
 		if err != nil {
+			// The journals of the mailboxes opened before this failure must
+			// not stay open when Build returns an error.
+			_ = application.closeJournals()
 			_ = keyStore.Close()
 			return nil, err
 		}
@@ -341,16 +360,33 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 
 // Close cancels background runs, waits for them and releases every journal.
 //
-// Waiting prevents a database from being closed under a running digest.
+// Run, RunStartup, RunOnce and RunAsync register themselves in runWG before
+// they touch a journal, so the wait covers every production entry point and a
+// database is never closed under a running digest.
 func (a *App) Close() error {
 	a.runMu.Lock()
+	a.shutdown = true
 	a.closing = true
 	a.pendingForce = false
 	a.runMu.Unlock()
-	if a.runCancel != nil {
-		a.runCancel()
-	}
+	a.CancelRuns()
 	a.runWG.Wait()
+
+	// Config mutations write secrets into the keystore; serialise with them
+	// before the store is closed.
+	a.cfgMut.Lock()
+	defer a.cfgMut.Unlock()
+	firstErr := a.closeJournals()
+	if err := a.keys.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+// closeJournals closes every open account journal and returns the first
+// error. It is used both by Close and by a failed Build, so an aborted start
+// never leaks an SQLite handle.
+func (a *App) closeJournals() error {
 	var firstErr error
 	for _, runtime := range a.runtimeSnapshot() {
 		if runtime.journal == nil {
@@ -360,10 +396,55 @@ func (a *App) Close() error {
 			firstErr = err
 		}
 	}
-	if err := a.keys.Close(); err != nil && firstErr == nil {
-		firstErr = err
-	}
 	return firstErr
+}
+
+// CancelRuns aborts the current and every future run without closing the
+// journal.
+//
+// Mobile Stop calls it before waiting for the scheduler, so a digest that is
+// waiting for IMAP or the model does not keep the shutdown alive for the whole
+// run timeout.
+func (a *App) CancelRuns() {
+	if a.runCancel != nil {
+		a.runCancel()
+	}
+}
+
+// lockBackoff reports how long a run lock that exists now will keep another
+// run out, capped at busyLockRetry.
+//
+// A missing, unreadable or expired lock yields zero: platform.Acquire removes
+// an expired lock itself, so the next attempt can proceed immediately.
+func lockBackoff(path string) time.Duration {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	age := time.Since(info.ModTime())
+	if age < 0 {
+		age = 0
+	}
+	remaining := runLockTTL - age
+	if remaining <= 0 {
+		return 0
+	}
+	if remaining > busyLockRetry {
+		return busyLockRetry
+	}
+	return remaining
+}
+
+// raiseDelay applies the lock backoff to a schedule delay.
+//
+// A run lock held by another process (or a lock whose owner is unknown) must
+// not make the scheduler spin: the returned wait is at least the time left on
+// the lock, up to busyLockRetry.
+func raiseDelay(delay time.Duration, lockPath string) time.Duration {
+	if backoff := lockBackoff(lockPath); backoff > delay {
+		return backoff
+	}
+	return delay
 }
 
 func optsDial(opts []Option) func(ctx context.Context) (digest.Mailbox, error) {
@@ -519,9 +600,11 @@ func (a *App) Log(line string) {
 func (a *App) NewServer() *httpapi.Server {
 	return httpapi.New(httpapi.Deps{
 		Version:           a.version,
-		LoadConfig:        func() (config.Config, error) { return a.configSnapshot(), nil },
+		LoadConfig:        func() (config.Config, error) { return a.Config(), nil },
+		MutateConfig:      a.MutateConfig,
 		SaveConfig:        a.SaveConfig,
 		SaveSetup:         a.SaveSetup,
+		SaveSettings:      a.SaveSettings,
 		SecretStatus:      a.SecretStatus,
 		SecretStatusFor:   a.SecretStatusFor,
 		SecretProblem:     a.SecretProblem,
@@ -550,6 +633,7 @@ func (a *App) NewServer() *httpapi.Server {
 		MarkManyRead:      a.MarkManyRead,
 		RunAsync:          a.RunAsync,
 		RunActive:         a.RunActive,
+		RunActiveAccount:  a.RunActiveAccount,
 		Selfcheck:         a.Selfcheck,
 		Favicon:           web.FaviconSVG,
 		CSS:               func() string { return web.CSS() },

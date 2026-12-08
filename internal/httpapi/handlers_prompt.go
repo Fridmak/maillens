@@ -1,10 +1,12 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/llmprovider"
 )
 
@@ -49,8 +51,7 @@ func (s *Server) handleSavePrompt(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err)
 		return
 	}
-	cfg, err := s.deps.LoadConfig()
-	if err != nil {
+	if _, err := s.deps.LoadConfig(); err != nil {
 		writeJSON(w, map[string]string{"status": "config is not available"}, http.StatusInternalServerError)
 		return
 	}
@@ -64,31 +65,21 @@ func (s *Server) handleSavePrompt(w http.ResponseWriter, r *http.Request) {
 		}
 		hasPrompt = true
 	}
-	if payload.Model != nil && strings.TrimSpace(*payload.Model) != "" {
-		model := strings.TrimSpace(*payload.Model)
-		for i := range cfg.LLM.Providers {
-			if cfg.LLM.Providers[i].ID == cfg.LLM.Active {
-				cfg.LLM.Providers[i].Model = model
-				break
-			}
-		}
-	}
+	cutoff := ""
 	if payload.Cutoff != nil {
-		cutoff := strings.TrimSpace(*payload.Cutoff)
+		cutoff = strings.TrimSpace(*payload.Cutoff)
 		if cutoff != "" {
 			if _, err := time.Parse("2006-01-02", cutoff); err != nil {
 				writeJSON(w, map[string]string{"status": "bad cutoff"}, http.StatusBadRequest)
 				return
 			}
 		}
-		cfg.CutoffDate = cutoff
 	}
 	if payload.MaxEmails != nil {
 		if *payload.MaxEmails < 1 || *payload.MaxEmails > 100 {
 			writeJSON(w, map[string]string{"status": "bad max_emails"}, http.StatusBadRequest)
 			return
 		}
-		cfg.MaxEmails = *payload.MaxEmails
 	}
 	if hasPrompt {
 		if err := s.deps.SaveInstructions(instructions); err != nil {
@@ -96,14 +87,46 @@ func (s *Server) handleSavePrompt(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// The prompt form sends only the textarea. Skipping SaveConfig keeps it
-	// usable before the account is filled in, when Validate would reject the
-	// config. Legacy clients that send model or cutoff still go through it.
+	// The prompt form sends only the textarea. Skipping the config mutation
+	// keeps it usable before the account is filled in, when Validate would
+	// reject the config. Legacy clients that send model, cutoff or max_emails
+	// still update the latest snapshot under the mutation lock.
 	if payload.Model != nil || payload.Cutoff != nil || payload.MaxEmails != nil {
-		if err := s.deps.SaveConfig(cfg); err != nil {
-			writeJSON(w, map[string]string{"status": "save failed", "detail": err.Error()}, http.StatusInternalServerError)
+		if s.deps.MutateConfig == nil {
+			writeJSON(w, map[string]string{"status": "save failed", "detail": "Сохранение не настроено."}, http.StatusInternalServerError)
 			return
 		}
+		err := s.deps.MutateConfig(func(cfg *config.Config) error {
+			if payload.Model != nil && strings.TrimSpace(*payload.Model) != "" {
+				model := strings.TrimSpace(*payload.Model)
+				for i := range cfg.LLM.Providers {
+					if cfg.LLM.Providers[i].ID == cfg.LLM.Active {
+						cfg.LLM.Providers[i].Model = model
+						break
+					}
+				}
+			}
+			if payload.Cutoff != nil {
+				cfg.CutoffDate = cutoff
+			}
+			if payload.MaxEmails != nil {
+				cfg.MaxEmails = *payload.MaxEmails
+			}
+			return nil
+		})
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, ErrInvalidInput) {
+				status = http.StatusBadRequest
+			}
+			writeJSON(w, map[string]string{"status": "save failed", "detail": err.Error()}, status)
+			return
+		}
+	}
+	cfg, err := s.deps.LoadConfig()
+	if err != nil {
+		writeJSON(w, map[string]string{"status": "config is not available"}, http.StatusInternalServerError)
+		return
 	}
 	writeJSON(w, map[string]any{"status": "saved", "cutoff": cfg.CutoffDate, "max_emails": cfg.MaxEmails}, http.StatusOK)
 }

@@ -78,12 +78,18 @@ func run() error {
 		fmt.Fprintln(os.Stderr, "maillens: register protocol:", err)
 	}
 
-	if !*install && !*remove && !*once {
+	if !*install && !*remove {
 		lock, acquired, lockErr := instance.Acquire(`Local\MailLens.Server`)
 		if lockErr != nil {
 			return lockErr
 		}
 		if !acquired {
+			if *once {
+				// The server owns config.json and the account journals; a
+				// second process would overwrite both.
+				fmt.Println("MailLens уже запущен: одновременный сбор пропущен.")
+				return nil
+			}
 			return handleExistingInstance(*port, target)
 		}
 		defer lock.Release()
@@ -217,12 +223,12 @@ func run() error {
 	loopCtx, stopLoop := context.WithCancel(context.Background())
 	defer stopLoop()
 
-	go func() {
-		if _, runErr := application.RunOnce(context.Background(), false, false); runErr != nil &&
-			!errors.Is(runErr, app.ErrTooSoon) && !errors.Is(runErr, httpapi.ErrBusy) {
-			application.Log("startup run: " + runErr.Error())
-		}
-	}()
+	// The startup pass claims the run gate before this call returns, so the
+	// scheduler started below cannot run a second digest in parallel. The pass
+	// itself logs per-account failures and sends their notifications.
+	if runErr := application.RunStartup(); runErr != nil && !errors.Is(runErr, httpapi.ErrBusy) {
+		application.Log("startup run: " + runErr.Error())
+	}
 
 	// One scheduler for the desktop: it asks the app how long is left until
 	// the next run, so the configured interval is honoured exactly.
@@ -233,18 +239,25 @@ func run() error {
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	var runErr error
 	select {
 	case err := <-errCh:
 		if err != nil {
 			application.Log("server: " + err.Error())
-			return err
+			runErr = err
 		}
 	case <-trayQuit:
 		application.Log("stopped from tray")
 	case <-stop:
 		application.Log("stopped")
 	}
-	return listener.Close()
+	// Stop the HTTP server and wait for active handlers before the deferred
+	// application.Close releases journals and the keystore.
+	if err := server.Close(); err != nil && runErr == nil {
+		runErr = err
+	}
+	_ = listener.Close()
+	return runErr
 }
 
 // serverRunning reports whether a MailLens server already owns base.

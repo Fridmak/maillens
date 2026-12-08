@@ -1,9 +1,21 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 )
+
+// writeAccountError maps a mailbox mutation failure to a client or server
+// status: rejected input stays 400, while a failed config, keystore or journal
+// write is a server-side problem and must not look like a bad form value.
+func writeAccountError(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, ErrStorage) {
+		status = http.StatusInternalServerError
+	}
+	writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, status)
+}
 
 // handleAccounts lists the mailboxes for the header switcher.
 func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
@@ -16,9 +28,10 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 	accounts := make([]map[string]any, 0, len(cfg.Accounts))
 	for _, account := range cfg.Accounts {
 		accounts = append(accounts, map[string]any{
-			"id":     account.ID,
-			"email":  account.Email,
-			"active": account.ID == cfg.ActiveAccount,
+			"id":           account.ID,
+			"email":        account.Email,
+			"active":       account.ID == cfg.ActiveAccount,
+			"private_mode": account.PrivateMode,
 		})
 	}
 	writeJSON(w, map[string]any{"accounts": accounts, "active": cfg.ActiveAccount}, http.StatusOK)
@@ -42,7 +55,7 @@ func (s *Server) handleAccountSelect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.SetActiveAccount(strings.TrimSpace(payload.ID)); err != nil {
-		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
+		writeAccountError(w, err)
 		return
 	}
 	writeJSON(w, map[string]string{"status": "ok"}, http.StatusOK)
@@ -77,7 +90,7 @@ func (s *Server) handleAccountAdd(w http.ResponseWriter, r *http.Request) {
 	}
 	account, err := s.deps.AddAccount(payload.Email, payload.IMAPHost, payload.Password, privateMode)
 	if err != nil {
-		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
+		writeAccountError(w, err)
 		return
 	}
 	writeJSON(w, map[string]any{"status": "ok", "id": account.ID}, http.StatusOK)
@@ -101,7 +114,7 @@ func (s *Server) handleAccountRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.RemoveAccount(strings.TrimSpace(payload.ID)); err != nil {
-		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
+		writeAccountError(w, err)
 		return
 	}
 	writeJSON(w, map[string]string{"status": "ok"}, http.StatusOK)

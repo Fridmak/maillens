@@ -24,6 +24,18 @@ type providerPayload struct {
 	APIKey             string `json:"api_key"`
 }
 
+// writeProviderMutationError maps a provider mutation failure to a status.
+//
+// Invalid input stays 400; a failed config, keystore or data-file write is a
+// server failure and must not be reported as a bad form value.
+func writeProviderMutationError(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, ErrStorage) {
+		status = http.StatusInternalServerError
+	}
+	writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, status)
+}
+
 // profile converts the payload into a profile, filling missing fields from a
 // chosen template.
 func (p providerPayload) profile() (llmprovider.Profile, error) {
@@ -87,7 +99,7 @@ func (s *Server) handleProviderSelect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.SetActiveProvider(strings.TrimSpace(payload.ID)); err != nil {
-		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
+		writeProviderMutationError(w, err)
 		return
 	}
 	writeJSON(w, map[string]string{"status": "ok"}, http.StatusOK)
@@ -115,7 +127,7 @@ func (s *Server) handleProviderAdd(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := s.deps.AddProvider(profile, payload.APIKey)
 	if err != nil {
-		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
+		writeProviderMutationError(w, err)
 		return
 	}
 	writeJSON(w, map[string]any{"status": "ok", "id": created.ID, "name": created.Name}, http.StatusOK)
@@ -146,7 +158,7 @@ func (s *Server) handleProviderUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.UpdateProvider(profile, payload.APIKey); err != nil {
-		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
+		writeProviderMutationError(w, err)
 		return
 	}
 	keySet, masked := false, ""
@@ -174,7 +186,7 @@ func (s *Server) handleProviderRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.deps.RemoveProvider(strings.TrimSpace(payload.ID)); err != nil {
-		writeJSON(w, map[string]string{"status": "error", "detail": err.Error()}, http.StatusBadRequest)
+		writeProviderMutationError(w, err)
 		return
 	}
 	writeJSON(w, map[string]string{"status": "ok"}, http.StatusOK)

@@ -57,6 +57,61 @@ type SecretCipher interface {
 // errExternalCipher is returned when Android starts without a Java cipher.
 var errExternalCipher = errors.New("mobile: external cipher required")
 
+// stopWaitTimeout bounds how long a new instance waits for the previous
+// App.Stop before it reports a startup error instead of hanging.
+const stopWaitTimeout = 15 * time.Second
+
+// liveInstances reserves the single mobile server slot in this process.
+//
+// Android restarts the service in the same Go runtime. Starting a second
+// server while the previous one is still winding down would open two SQLite
+// journals and let the new instance delete the run lock of the old digest, so
+// StartVersioned waits for Stop to finish before it touches the data dir.
+var liveInstances struct {
+	mu   sync.Mutex
+	busy bool
+	done chan struct{}
+}
+
+// claimInstance reserves the single mobile server slot, waiting for an
+// in-flight Stop to complete.
+//
+// It returns an error only when the previous instance does not stop within
+// stopWaitTimeout; a caller that leaks an App without Stop therefore cannot
+// block startup forever.
+func claimInstance() error {
+	timer := time.NewTimer(stopWaitTimeout)
+	defer timer.Stop()
+	for {
+		liveInstances.mu.Lock()
+		if !liveInstances.busy {
+			liveInstances.busy = true
+			liveInstances.done = make(chan struct{})
+			liveInstances.mu.Unlock()
+			return nil
+		}
+		done := liveInstances.done
+		liveInstances.mu.Unlock()
+		select {
+		case <-done:
+		case <-timer.C:
+			return errors.New("mobile: previous instance did not stop")
+		}
+	}
+}
+
+// releaseInstance frees the slot after Stop has closed the server.
+func releaseInstance() {
+	liveInstances.mu.Lock()
+	defer liveInstances.mu.Unlock()
+	if !liveInstances.busy {
+		return
+	}
+	liveInstances.busy = false
+	close(liveInstances.done)
+	liveInstances.done = nil
+}
+
 // cipherBox adapts the bound Java cipher to secretbox.Box.
 type cipherBox struct {
 	cipher SecretCipher
@@ -114,6 +169,7 @@ type App struct {
 	serveDone    chan struct{}
 	mu           sync.Mutex
 	closed       bool
+	registered   bool
 }
 
 // Start boots MailLens from dataDir and serves it on an ephemeral loopback
@@ -167,7 +223,25 @@ func StartWithNotifier(dataDir, timeZone string, offsetMinutes int, notifier Not
 // cipher is the Android Keystore implementation. A nil cipher is accepted only
 // by non-Android hosts (the Go tests); on Android app.Build fails with
 // "external cipher required" instead of falling back to plaintext.
+//
+// Only one instance may run per process. A second call waits for the previous
+// Stop and then opens a fresh server, so a quick stop-to-start cycle cannot run
+// two servers or delete the lock of the digest that is still winding down.
 func StartVersioned(dataDir, timeZone string, offsetMinutes int, notifier Notifier, cipher SecretCipher, version string) (*App, error) {
+	if err := claimInstance(); err != nil {
+		return nil, err
+	}
+	instance, err := startVersioned(dataDir, timeZone, offsetMinutes, notifier, cipher, version)
+	if err != nil {
+		releaseInstance()
+		return nil, err
+	}
+	instance.registered = true
+	return instance, nil
+}
+
+// startVersioned builds the server after the single-instance slot is claimed.
+func startVersioned(dataDir, timeZone string, offsetMinutes int, notifier Notifier, cipher SecretCipher, version string) (*App, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("mobile: data dir is empty")
 	}
@@ -189,7 +263,9 @@ func StartVersioned(dataDir, timeZone string, offsetMinutes int, notifier Notifi
 
 	// Android kills the process without a graceful shutdown. The app owns its
 	// private data dir, so a leftover lock is always from a dead process.
-	_ = os.Remove(filepath.Join(absolute, "run.lock"))
+	if err := removeRunLocks(absolute); err != nil {
+		return nil, err
+	}
 
 	location := loadLocation(timeZone, offsetMinutes)
 	clock := func() time.Time { return time.Now().In(location) }
@@ -239,14 +315,43 @@ func StartVersioned(dataDir, timeZone string, offsetMinutes int, notifier Notifi
 		}
 	}()
 
-	// Run once when at least one mailbox is already configured. An incomplete
-	// active setup must not block another ready mailbox; the all-account pass
-	// handles every due account.
+	// Run once when at least one mailbox is already configured. The startup
+	// pass claims the busy flag synchronously, so the periodic loop that starts
+	// below cannot begin a second digest in parallel. An incomplete active
+	// setup must not block another ready mailbox; the all-account pass handles
+	// every due account.
 	if instance.configured() && application.Config().MinIntervalMinutes > 0 {
-		go func() { _ = application.Run() }()
+		if err := application.RunStartup(); err != nil && !errors.Is(err, httpapi.ErrBusy) {
+			application.Log("mobile startup run: " + err.Error())
+		}
 	}
 	go instance.schedule()
 	return instance, nil
+}
+
+// removeRunLocks deletes run locks left by a killed Android process.
+//
+// A run lock lives next to its account journal (accounts/<id>/run.lock); the
+// root run.lock is kept for older layouts. The caller holds the single-instance
+// slot and StartVersioned runs only after the previous App.Stop has returned,
+// so no digest can still own these files: every lock found here is from a dead
+// process and must not block the fresh instance. A lock that cannot be removed
+// fails startup instead of leaving the app permanently busy.
+func removeRunLocks(dataDir string) error {
+	root := filepath.Join(dataDir, "run.lock")
+	if err := os.Remove(root); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("mobile: remove run lock %s: %w", root, err)
+	}
+	accountLocks, err := filepath.Glob(filepath.Join(dataDir, "accounts", "*", "run.lock"))
+	if err != nil {
+		return fmt.Errorf("mobile: find account run locks: %w", err)
+	}
+	for _, path := range accountLocks {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("mobile: remove run lock %s: %w", path, err)
+		}
+	}
+	return nil
 }
 
 // configured reports whether at least one enabled mailbox can run.
@@ -357,7 +462,13 @@ func (a *App) Port() int {
 	return 0
 }
 
-// Stop closes the listener and the journal. Calling it twice is safe.
+// Stop cancels the current digest, closes the listener and the journal.
+// Calling it twice is safe.
+//
+// Cancelling the run context happens before the scheduler is awaited: a digest
+// blocked on IMAP or the model would otherwise keep the service stopping until
+// its thirty-minute timeout. Close still waits for the cancelled run to finish
+// before SQLite and the Keystore are released.
 func (a *App) Stop() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -365,11 +476,18 @@ func (a *App) Stop() {
 		return
 	}
 	a.closed = true
+	if a.registered {
+		a.registered = false
+		defer releaseInstance()
+	}
 	a.stopOnce.Do(func() {
 		if a.stop != nil {
 			close(a.stop)
 		}
 	})
+	if a.application != nil {
+		a.application.CancelRuns()
+	}
 	if a.scheduleDone != nil {
 		<-a.scheduleDone
 	}

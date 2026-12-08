@@ -352,6 +352,126 @@ func TestDigestAppliesCutoff(t *testing.T) {
 	}
 }
 
+func TestDigestDaysBackKeepsCollectedCards(t *testing.T) {
+	f := newFixture(t)
+	saveDigestFile(t, f, domain.Digest{
+		Generated: "2026-12-05T18:00:00Z", Revision: 1, Total: 3,
+		Items: []domain.Item{
+			{Index: 1, Subject: "old", Date: "Wed, 02 Dec 2026 10:00:00 +0500"},
+			{Index: 2, Subject: "new", Date: "Fri, 05 Dec 2026 10:00:00 +0500"},
+			{Index: 3, Subject: "broken", Date: "not a date"},
+		},
+	})
+	cfg := f.app.Config()
+	cfg.CutoffDate = ""
+	cfg.DaysBack = 1
+	if err := f.app.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := f.app.Digest()
+	if err != nil {
+		t.Fatalf("digest: %v", err)
+	}
+	if len(loaded.Items) != 3 || loaded.Total != 3 {
+		t.Fatalf("days_back hid stored cards: total=%d items=%d", loaded.Total, len(loaded.Items))
+	}
+	for index, want := range []string{"old", "new", "broken"} {
+		if loaded.Items[index].Subject != want {
+			t.Fatalf("item %d = %q, want %q", index, loaded.Items[index].Subject, want)
+		}
+	}
+	if loaded.Cutoff != "" {
+		t.Fatalf("digest cutoff=%q, want empty for days_back", loaded.Cutoff)
+	}
+	if strings.Contains(loaded.Note, "Показаны только письма") ||
+		strings.Contains(loaded.Note, "точкой отсчёта") {
+		t.Fatalf("days_back produced a cutoff note: %q", loaded.Note)
+	}
+}
+
+func TestDigestCutoffHidesOldCardsAndKeepsUnknownDate(t *testing.T) {
+	f := newFixture(t)
+	saveDigestFile(t, f, domain.Digest{
+		Generated: "2026-12-05T18:00:00Z", Revision: 1, Total: 3,
+		Items: []domain.Item{
+			{Index: 1, Subject: "old", Date: "Wed, 02 Dec 2026 10:00:00 +0500"},
+			{Index: 2, Subject: "new", Date: "Fri, 05 Dec 2026 10:00:00 +0500"},
+			{Index: 3, Subject: "broken", Date: "not a date"},
+		},
+	})
+	cfg := f.app.Config()
+	cfg.DaysBack = 30
+	cfg.CutoffDate = "2026-12-05"
+	if err := f.app.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := f.app.Digest()
+	if err != nil {
+		t.Fatalf("digest: %v", err)
+	}
+	if len(loaded.Items) != 2 || loaded.Total != 2 {
+		t.Fatalf("cutoff visible: total=%d items=%d", loaded.Total, len(loaded.Items))
+	}
+	if loaded.Items[0].Subject != "new" || loaded.Items[1].Subject != "broken" {
+		t.Fatalf("visible=%+v, want the new and the broken card", loaded.Items)
+	}
+	if loaded.Cutoff != "2026-12-05" {
+		t.Fatalf("digest cutoff=%q, want the saved value", loaded.Cutoff)
+	}
+	if !strings.Contains(loaded.Note, "Показаны только письма с 2026-12-05.") {
+		t.Fatalf("cutoff note=%q", loaded.Note)
+	}
+}
+
+func TestDigestWithAccountLabelsTheMailbox(t *testing.T) {
+	f := newFixture(t)
+	saveDigestFile(t, f, domain.Digest{
+		Generated: "2026-12-05T18:00:00Z", Revision: 1, Total: 0,
+	})
+
+	loaded, accountID, err := f.app.DigestWithAccount()
+	if err != nil {
+		t.Fatalf("digest with account: %v", err)
+	}
+	if accountID == "" {
+		t.Fatal("active mailbox has no id")
+	}
+	if loaded.AccountID != accountID {
+		t.Fatalf("digest account_id=%q, mailbox=%q", loaded.AccountID, accountID)
+	}
+
+	// The page needs the id even before the first digest exists: an empty
+	// digest of another mailbox is still a reason to reload the page.
+	if err := os.Remove(f.app.Paths().DigestJSON); err != nil {
+		t.Fatal(err)
+	}
+	empty, emptyID, err := f.app.DigestWithAccount()
+	if err != nil {
+		t.Fatalf("empty digest: %v", err)
+	}
+	if emptyID != accountID || empty.AccountID != accountID {
+		t.Fatalf("empty digest account_id=%q, mailbox=%q", empty.AccountID, emptyID)
+	}
+}
+
+// saveDigestFile writes a digest.json for the active account.
+func saveDigestFile(t *testing.T, f *fixture, d domain.Digest) {
+	t.Helper()
+	payload, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := f.app.Paths().DigestJSON
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMarkReadThroughApp(t *testing.T) {
 	f := newFixture(t)
 	d := domain.Digest{
@@ -369,14 +489,14 @@ func TestMarkReadThroughApp(t *testing.T) {
 	if err := os.WriteFile(f.app.Paths().DigestJSON, payload, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.app.MarkRead("42"); err != nil {
+	if _, err := f.app.MarkRead("", "42"); err != nil {
 		t.Fatalf("mark: %v", err)
 	}
-	second, err := f.app.MarkRead("42")
+	second, err := f.app.MarkRead("", "42")
 	if err != nil || second.Already == 0 {
 		t.Fatalf("second mark: %+v err=%v", second, err)
 	}
-	if _, err := f.app.MarkRead("404"); !errors.Is(err, os.ErrNotExist) {
+	if _, err := f.app.MarkRead("", "404"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected not found, got %v", err)
 	}
 }
