@@ -117,6 +117,17 @@ type settingsPayload struct {
 	NotifyImportance   *string             `json:"notify_importance"`
 }
 
+// touchesDigest reports whether the payload changes something a digest run
+// reads. A notification threshold alone does not need an IMAP pass, so saving
+// that section must not start a run.
+func (p settingsPayload) touchesDigest() bool {
+	return p.Email != nil || p.IMAPHost != nil || p.Password != nil ||
+		p.DaysBack != nil || p.CutoffDate != nil || p.MaxEmails != nil ||
+		p.BodyChars != nil || p.MinIntervalMinutes != nil ||
+		p.DailyEmailLimit != nil || p.DailyTokenLimit != nil ||
+		p.PrivateMode != nil || p.LLM != nil || p.APIKey != nil
+}
+
 // secretStatus returns the configured secret flags, treating a missing
 // callback as "not set" so a partial test server still renders.
 func (s *Server) secretStatus() (passwordSet, apiKeySet bool) {
@@ -323,7 +334,7 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "config is not available"}, http.StatusInternalServerError)
 		return
 	}
-	if s.deps.RunAsync != nil {
+	if s.deps.RunAsync != nil && payload.touchesDigest() {
 		_ = s.deps.RunAsync(force)
 	}
 	passwordSet, apiKeySet := s.secretStatus()

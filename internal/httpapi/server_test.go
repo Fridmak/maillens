@@ -422,6 +422,9 @@ func TestSaveSettingsNotifyImportance(t *testing.T) {
 			t.Fatalf("stored %q, want %q", got, level)
 		}
 	}
+	if fixture.runCalls != 0 {
+		t.Fatalf("saving only the notification level started %d digest runs", fixture.runCalls)
+	}
 	saved := do(t, server, http.MethodGet, "/api/settings", "", nil)
 	if !strings.Contains(saved.Body.String(), `"notify_importance":"low"`) {
 		t.Fatalf("response after save: %s", saved.Body.String())
