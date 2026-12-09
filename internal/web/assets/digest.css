@@ -49,10 +49,17 @@
   --accent-soft: rgba(255, 255, 255, 0.06);
   --accent-ink: #171717;
   --accent-hover: #e5e5e5;
-  --ring: #737373;
   --ok: #5f9e6a;
   --err: #d16a5f;
   --hover: rgba(255, 255, 255, 0.05);
+
+  /* Selection and focus are blue, never neutral: a gray highlight would read
+     as medium importance, which the mail cards already use. Solid values keep
+     the mark gutter matching the row behind it. */
+  --focus: #60a5fa;
+  --pick: #141c28;
+  --pick-strong: #232d3c;
+  --pick-line: #3b82f6;
 
   /* Controls 8, cards 10, panels 14. */
   --r: 8px;
@@ -95,10 +102,13 @@
   --accent-soft: rgba(9, 9, 11, 0.04);
   --accent-ink: #fafafa;
   --accent-hover: #27272a;
-  --ring: #a1a1aa;
   --ok: #3f7d47;
   --err: #b23c33;
   --hover: rgba(9, 9, 11, 0.04);
+  --focus: #2563eb;
+  --pick: #eef3fd;
+  --pick-strong: #e8eefc;
+  --pick-line: #2563eb;
   color-scheme: light;
 }
 
@@ -168,12 +178,16 @@ svg {
 }
 
 ::selection {
-  background: var(--accent-soft);
+  background: rgba(59, 130, 246, 0.35);
   color: var(--text);
 }
 
+[data-theme="light"] ::selection {
+  background: rgba(37, 99, 235, 0.22);
+}
+
 :focus-visible {
-  outline: 2px solid var(--ring);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
   border-radius: var(--r);
 }
@@ -832,8 +846,8 @@ h1 {
   border-color: var(--line-2);
 }
 .search:focus-within {
-  border-color: var(--ring);
-  outline: 1px solid var(--ring);
+  border-color: var(--focus);
+  outline: 1px solid var(--focus);
   outline-offset: -1px;
 }
 .search input {
@@ -871,6 +885,12 @@ h1 {
 }
 .entry:last-of-type {
   border-bottom: 0;
+}
+/* Only mail rows take the blue hover. Chrome and navigation keep the neutral
+   hover, so blue always means "this mail item". */
+.entry:hover,
+.entry:focus-within {
+  background: var(--pick);
 }
 
 /* Left margin: time over category, right aligned against the day line. */
@@ -931,6 +951,7 @@ h1 {
 }
 .entry:hover .mark {
   background: var(--text-3);
+  box-shadow: 0 0 0 4px var(--pick);
 }
 .entry[data-priority="medium"] .mark {
   background: var(--text-2);
@@ -1215,16 +1236,18 @@ h1 {
   background: var(--surface);
   cursor: pointer;
 }
+[data-view="grid"] .entry:hover,
+[data-view="grid"] .entry:focus-within {
+  border-color: var(--pick-line);
+  background: var(--pick-strong);
+}
+/* The importance stripe is re-declared after the hover rule so that a hovered
+   card keeps its importance instead of turning into a medium one. */
 [data-view="grid"] .entry[data-priority="medium"] {
   border-left-color: var(--text-3);
 }
 [data-view="grid"] .entry[data-priority="high"] {
   border-left-color: var(--text);
-}
-[data-view="grid"] .entry:hover,
-[data-view="grid"] .entry:focus-within {
-  border-color: var(--line-2);
-  background: var(--surface-2);
 }
 [data-view="grid"] .entry-when,
 [data-view="grid"] .entry-mark {
@@ -1895,7 +1918,7 @@ h1 {
   background: var(--accent-ink);
 }
 .switch input:focus-visible + .switch-track {
-  outline: 2px solid var(--ring);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 .switch-note {
