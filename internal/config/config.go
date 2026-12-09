@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Fridmak/maillens/internal/llmprovider"
+	"github.com/Fridmak/maillens/internal/notify"
 	"github.com/Fridmak/maillens/internal/timewindow"
 )
 
@@ -198,6 +199,12 @@ type Config struct {
 	LLM LLMConfig `json:"llm"`
 	// Telegram configures optional push notifications.
 	Telegram TelegramConfig `json:"telegram"`
+	// NotifyImportance is the least important mail that still shows a
+	// desktop or Android notification: off, high, medium or low.
+	//
+	// An empty value means low, so a config written before this setting
+	// existed keeps notifying about every new message.
+	NotifyImportance notify.Level `json:"notify_importance,omitempty"`
 }
 
 // MaxAccounts bounds the number of mailboxes.
@@ -234,6 +241,8 @@ func Default() Config {
 			BotTokenEnv: "TELEGRAM_BOT_TOKEN",
 			ChatID:      "",
 		},
+		// Every new card notified in older versions; keep that default.
+		NotifyImportance: notify.LevelLow,
 	}
 }
 
@@ -283,6 +292,7 @@ func (c Config) Normalized() Config {
 	if c.DailyTokenLimit <= 0 {
 		c.DailyTokenLimit = DefaultDailyTokenLimit
 	}
+	c.NotifyImportance = c.NotifyImportance.Normalize()
 	c.LLM = c.LLM.normalized()
 	return c
 }
@@ -386,6 +396,10 @@ func Save(path string, cfg Config) error {
 // show them as is. Validate checks required values and hard limits only; it
 // does not contact the IMAP server or the model API.
 func (c Config) Validate() error {
+	// Check the raw value before Normalized turns an unknown level into low.
+	if level := c.NotifyImportance; level != "" && !level.Valid() {
+		return fmt.Errorf("notify_importance: допустимо off, high, medium или low, получено %q", level)
+	}
 	c = c.Normalized()
 	if len(c.Accounts) == 0 {
 		return errors.New("email: укажите хотя бы одну почту")

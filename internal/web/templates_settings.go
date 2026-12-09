@@ -51,9 +51,6 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
                 <div class="panel-head">
                   <span class="panel-title">{{if .Email}}{{.Email}}{{else}}Новый ящик{{end}}</span>
                   <span class="chip is-ok"><i class="chip-dot" aria-hidden="true"></i>Активный</span>
-                  <div class="panel-actions">
-                    <button class="btn btn-sm btn-danger" id="account-remove" type="button"{{if le (len .Accounts) 1}} disabled{{end}}>Удалить</button>
-                  </div>
                 </div>
                 <form id="mail-form" class="panel-body" autocomplete="off">
                   <div class="field">
@@ -92,10 +89,14 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
                     <button class="btn btn-primary" id="save-mail" type="submit">Сохранить почту</button>
                     <span class="saved" id="mail-status" role="status"></span>
                   </div>
+                  <div class="danger-row">
+                    <button class="btn btn-quiet btn-danger" id="account-remove" type="button"{{if le (len .Accounts) 1}} disabled{{end}}>Удалить ящик</button>
+                    <span class="field-hint">Удаляет журнал, историю и дайджест этого ящика. Пароль в secrets.db стирается. Отменить нельзя.</span>
+                  </div>
                 </form>
               </div>
 
-              <div class="panel">
+              <div class="panel" id="switch-panel">
                 <div class="panel-head">
                   <span class="panel-title">Другая почта</span>
                   <span class="panel-sub">переключение активного ящика</span>
@@ -384,7 +385,7 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
 
         <section class="section" id="schedule" aria-labelledby="schedule-title">
           <div class="section-head">
-            <h2 id="schedule-title">Расписание и лимиты</h2>
+            <h2 id="schedule-title">Расписание</h2>
             <p>Границы одного прогона и суток. Если лимит исчерпан, дайджест ждёт следующего дня и пишет об этом в журнал.</p>
           </div>
           <div class="section-body">
@@ -463,6 +464,33 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
                 <button class="btn btn-quiet" id="today" type="button">Неактуально всё до сегодня</button>
                 <button class="btn btn-quiet" id="clear" type="button">Убрать ограничение</button>
                 <span class="saved" id="limits-status" role="status">{{.LimitsStatus}}</span>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <section class="section" id="notify" aria-labelledby="notify-title">
+          <div class="section-head">
+            <h2 id="notify-title">Уведомления</h2>
+            <p>Системное уведомление приходит один раз за прогон и заменяет предыдущее. Здесь выбирается, какие письма его заслуживают.</p>
+          </div>
+          <div class="section-body">
+            <form id="notify-form" autocomplete="off">
+              <div class="field loose">
+                <label for="notify-importance">Когда уведомлять</label>
+                <div class="field-control">
+                  <select class="select" id="notify-importance">
+                    <option value="off"{{if eq .NotifyImportance "off"}} selected{{end}}>Не уведомлять</option>
+                    <option value="high"{{if eq .NotifyImportance "high"}} selected{{end}}>Только важные письма</option>
+                    <option value="medium"{{if eq .NotifyImportance "medium"}} selected{{end}}>Важные и средние</option>
+                    <option value="low"{{if eq .NotifyImportance "low"}} selected{{end}}>Любые новые письма</option>
+                  </select>
+                  <p class="field-hint">Если за прогон нашлись только письма ниже порога, уведомления не будет. Дайджест при этом обновится.</p>
+                </div>
+              </div>
+              <div class="section-save">
+                <button class="btn btn-primary" id="save-notify" type="submit">Сохранить уведомления</button>
+                <span class="saved" id="notify-status" role="status"></span>
               </div>
             </form>
           </div>

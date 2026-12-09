@@ -115,7 +115,7 @@ func RenderDigestAt(d domain.Digest, history []domain.HistoryEntry, p Presenter)
 		CountHigh:    high,
 		CountMed:     medium,
 		CountLow:     len(cards) - high - medium,
-		ReadingMin:   readingMinutes(len(cards)),
+		ReadingMin:   readingMinutes(cards),
 		Cutoff:       cutoff,
 		Note:         note,
 		HasNote:      note != "",
@@ -377,6 +377,7 @@ func RenderSettingsWithProblem(cfg config.Config, instructions, contract string,
 		{ID: "mail", Href: "#mail", Label: "Почта"},
 		{ID: "model", Href: "#model", Label: "Модель"},
 		{ID: "schedule", Href: "#schedule", Label: "Расписание"},
+		{ID: "notify", Href: "#notify", Label: "Уведомления"},
 		{ID: "prompt", Href: "#prompt", Label: "Промпт"},
 		{ID: "system", Href: "#system", Label: "Система"},
 	}
@@ -406,6 +407,7 @@ func RenderSettingsWithProblem(cfg config.Config, instructions, contract string,
 		MinIntervalMinutes: minInterval,
 		DailyEmailLimit:    dailyLimit,
 		DailyTokenLimit:    dailyTokens,
+		NotifyImportance:   string(normalized.NotifyImportance.Normalize()),
 		PrivateMode:        privateMode,
 		Cutoff:             cutoff,
 		PasswordSet:        passwordSet,
@@ -622,12 +624,25 @@ func longDateLabel(now time.Time) string {
 	return fmt.Sprintf("%s, %d %s", weekdaysFull[int(now.Weekday())], now.Day(), monthsFull[now.Month()-1])
 }
 
-// readingMinutes is a rough reading estimate: one minute per two letters.
-func readingMinutes(count int) int {
-	if count <= 0 {
-		return 0
+// readingMinutes estimates how long the summaries take to read.
+//
+// The estimate counts the text the page actually shows, not the number of
+// cards: two short notifications take less time than one long letter. A
+// non-empty digest always shows at least one minute.
+func readingMinutes(cards []cardView) int {
+	runes := 0
+	for _, card := range cards {
+		runes += len([]rune(card.Summary)) + len([]rune(card.Action))
 	}
-	return (count + 1) / 2
+	if runes == 0 {
+		if len(cards) == 0 {
+			return 0
+		}
+		return 1
+	}
+	const runesPerMinute = 1200
+	minutes := (runes + runesPerMinute - 1) / runesPerMinute
+	return max(minutes, 1)
 }
 
 // timeLabelAt is the clock time for today and a short date otherwise.

@@ -539,11 +539,20 @@
     setVerdict(line, text, attention === 0 ? 'empty' : 'ok');
   }
 
+  function readingMinutes(items) {
+    let chars = 0;
+    for (let i = 0; i < items.length; i += 1) {
+      chars += String(items[i].summary || '').length + String(items[i].action || '').length;
+    }
+    if (chars === 0) return items.length > 0 ? 1 : 0;
+    return Math.max(1, Math.ceil(chars / 1200));
+  }
+
   function renderStats() {
     var total = data.items.length;
     if (statCount) statCount.textContent = String(total);
     if (statCountLabel) statCountLabel.textContent = plural(total, 'письмо', 'письма', 'писем');
-    var minutes = total > 0 ? Math.ceil(total / 2) : 0;
+    var minutes = readingMinutes(data.items);
     if (statMinutesWrap) statMinutesWrap.hidden = minutes === 0;
     if (statMinutes) statMinutes.textContent = '~' + minutes + ' мин';
     var mode = document.getElementById('digestMode');

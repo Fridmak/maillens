@@ -407,6 +407,27 @@ func TestDigestRunningFlag(t *testing.T) {
 	}
 }
 
+func TestSaveSettingsNotifyImportance(t *testing.T) {
+	server, fixture := newServer(t)
+	initial := do(t, server, http.MethodGet, "/api/settings", "", nil)
+	if !strings.Contains(initial.Body.String(), `"notify_importance":"low"`) {
+		t.Fatalf("default level: %s", initial.Body.String())
+	}
+	for _, level := range []string{"off", "high", "medium", "low"} {
+		body := `{"notify_importance":"` + level + `"}`
+		if response := do(t, server, http.MethodPost, "/api/settings", body, nil); response.Code != http.StatusOK {
+			t.Fatalf("save %s: %d %s", level, response.Code, response.Body.String())
+		}
+		if got := string(fixture.savedConfig.NotifyImportance); got != level {
+			t.Fatalf("stored %q, want %q", got, level)
+		}
+	}
+	saved := do(t, server, http.MethodGet, "/api/settings", "", nil)
+	if !strings.Contains(saved.Body.String(), `"notify_importance":"low"`) {
+		t.Fatalf("response after save: %s", saved.Body.String())
+	}
+}
+
 func TestSettingsAndPrompt(t *testing.T) {
 	server, fixture := newServer(t)
 	page := do(t, server, http.MethodGet, "/settings", "", nil)
@@ -603,6 +624,7 @@ func TestSaveSettingsRejectsInvalidPayload(t *testing.T) {
 		{`{"cutoff_date":"05.12.2026"}`, "cutoff_date"},
 		{`{"imap_host":"imap.gmail.com:993"}`, "imap_host"},
 		{`{"llm":{"base_url":"ftp://example.com"}}`, "https"},
+		{`{"notify_importance":"sometimes"}`, "notify_importance"},
 	}
 	for _, testCase := range cases {
 		response := do(t, server, http.MethodPost, "/api/settings", testCase.body, nil)

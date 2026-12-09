@@ -210,6 +210,7 @@ type settingsPage struct {
 	MinIntervalMinutes int
 	DailyEmailLimit    int
 	DailyTokenLimit    int
+	NotifyImportance   string
 	PrivateMode        bool
 	Cutoff             string
 	PasswordSet        bool

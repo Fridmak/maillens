@@ -428,6 +428,21 @@ func TestValidate(t *testing.T) {
 			wantErr: "",
 		},
 		{
+			name:    "notification level unknown",
+			mutate:  func(c *Config) { c.NotifyImportance = "sometimes" },
+			wantErr: "notify_importance",
+		},
+		{
+			name:    "notification level off",
+			mutate:  func(c *Config) { c.NotifyImportance = "off" },
+			wantErr: "",
+		},
+		{
+			name:    "notification level empty",
+			mutate:  func(c *Config) { c.NotifyImportance = "" },
+			wantErr: "",
+		},
+		{
 			name:    "cutoff wrong format",
 			mutate:  func(c *Config) { c.CutoffDate = "05.12.2026" },
 			wantErr: "cutoff_date",

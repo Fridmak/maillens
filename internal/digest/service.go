@@ -14,6 +14,7 @@ import (
 
 	"github.com/Fridmak/maillens/internal/domain"
 	"github.com/Fridmak/maillens/internal/journal"
+	"github.com/Fridmak/maillens/internal/notify"
 	"github.com/Fridmak/maillens/internal/timewindow"
 )
 
@@ -174,6 +175,11 @@ type RunOptions struct {
 	DigestURL  string
 	// AccountEmail labels notifications with the mailbox they belong to.
 	AccountEmail string
+	// Notify is the least important mail that still produces a notification.
+	//
+	// An empty value notifies about every new card, which matches the
+	// behaviour before the setting existed.
+	Notify notify.Level
 }
 
 // effectiveWindow prefers the resolved window and falls back to legacy fields.
@@ -457,15 +463,14 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 		return Result{}, err
 	}
 	if incoming := newCards(fresh, previousVisible); len(incoming) > 0 {
-		message := "Открыть дайджест"
-		if len(pages) > 1 && len(messages) > opts.PageSize {
-			message = "Все письма загружены."
+		notify := notifyCards(incoming, opts.Notify)
+		if len(notify) > 0 {
+			_ = s.deps.Notifier.Notify(
+				notificationTitle(opts.AccountEmail, len(notify), countHigh(notify), opts.Notify),
+				"Открыть дайджест",
+				opts.DigestURL,
+			)
 		}
-		_ = s.deps.Notifier.Notify(
-			notificationTitle(opts.AccountEmail, len(incoming), countHigh(incoming)),
-			message,
-			opts.DigestURL,
-		)
 	}
 	return result, nil
 }
@@ -497,6 +502,23 @@ func newCards(fresh, previous []domain.Item) []domain.Item {
 			continue
 		}
 		result = append(result, item)
+	}
+	return result
+}
+
+// notifyCards keeps the new cards that meet the configured importance level.
+//
+// The result preserves the input order, so the first cards in the digest are
+// also the first cards in the count.
+func notifyCards(items []domain.Item, level notify.Level) []domain.Item {
+	if len(items) == 0 || level.Normalize() == notify.LevelOff {
+		return nil
+	}
+	result := make([]domain.Item, 0, len(items))
+	for _, item := range items {
+		if level.Allows(item.Importance) {
+			result = append(result, item)
+		}
 	}
 	return result
 }

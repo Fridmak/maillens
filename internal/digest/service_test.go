@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/notify"
 	"github.com/Fridmak/maillens/internal/timewindow"
 )
 
@@ -235,15 +236,51 @@ func (r *recordingNotifier) Notify(title, message, url string) error {
 }
 
 func TestNotificationTitleNamesMailbox(t *testing.T) {
-	if got := notificationTitle("user@example.com", 3, 2); got != "user@example.com: 3 новых, важных 2" {
+	if got := notificationTitle("user@example.com", 3, 2, notify.LevelLow); got != "user@example.com: 3 новых письма, важных 2" {
 		t.Fatalf("title = %q", got)
 	}
-	if got := notificationTitle("", 1, 0); got != "Почта: 1 новых, важных 0" {
+	if got := notificationTitle("", 1, 0, notify.LevelMedium); got != "Почта: 1 новое письмо, важных 0" {
 		t.Fatalf("fallback title = %q", got)
 	}
-	long := notificationTitle("very.long.mailbox.name@some-company.example", 3, 2)
+	if got := notificationTitle("user@example.com", 5, 5, notify.LevelHigh); got != "user@example.com: 5 важных писем" {
+		t.Fatalf("high-only title = %q", got)
+	}
+	if got := notificationTitle("user@example.com", 2, 2, notify.LevelHigh); got != "user@example.com: 2 важных письма" {
+		t.Fatalf("high-only plural title = %q", got)
+	}
+	long := notificationTitle("very.long.mailbox.name@some-company.example", 3, 2, notify.LevelLow)
 	if !strings.Contains(long, "…") || strings.Contains(long, "some-company.example") {
 		t.Fatalf("long title was not shortened: %q", long)
+	}
+}
+
+func TestNotifyCardsFiltersByLevel(t *testing.T) {
+	items := []domain.Item{
+		{UID: "1", Importance: domain.ImportanceHigh},
+		{UID: "2", Importance: domain.ImportanceMedium},
+		{UID: "3", Importance: domain.ImportanceLow},
+	}
+	uids := func(list []domain.Item) string {
+		parts := make([]string, 0, len(list))
+		for _, item := range list {
+			parts = append(parts, item.UID)
+		}
+		return strings.Join(parts, ",")
+	}
+	if got := uids(notifyCards(items, notify.LevelHigh)); got != "1" {
+		t.Errorf("high = %q", got)
+	}
+	if got := uids(notifyCards(items, notify.LevelMedium)); got != "1,2" {
+		t.Errorf("medium = %q", got)
+	}
+	if got := uids(notifyCards(items, notify.LevelLow)); got != "1,2,3" {
+		t.Errorf("low = %q", got)
+	}
+	if got := notifyCards(items, notify.LevelOff); len(got) != 0 {
+		t.Errorf("off returned %d cards", len(got))
+	}
+	if got := notifyCards(nil, notify.LevelLow); got != nil {
+		t.Errorf("empty input returned %#v", got)
 	}
 }
 
@@ -899,8 +936,59 @@ func TestRunNotifiesOnlyAboutNewCards(t *testing.T) {
 	if len(notifier.titles) != 2 {
 		t.Fatalf("notifications=%d, a genuinely new local card must notify", len(notifier.titles))
 	}
-	if !strings.Contains(notifier.titles[1], "1 новых") {
+	if !strings.Contains(notifier.titles[1], "1 новое письмо") {
 		t.Fatalf("title=%q, want only the new card counted", notifier.titles[1])
+	}
+}
+
+func TestRunRespectsNotificationLevel(t *testing.T) {
+	medium := func(messages []domain.Message) []domain.Item {
+		items := localClassifier(messages)
+		for i := range items {
+			items[i].Importance = domain.ImportanceMedium
+		}
+		return items
+	}
+	run := func(level notify.Level) *recordingNotifier {
+		t.Helper()
+		paths := newPaths(t)
+		first := testMessage(0, time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC))
+		mailbox := &fakeMailbox{
+			uidv: "1", uids: []string{first.UID},
+			messages: map[string]domain.Message{first.UID: first},
+		}
+		notifier := &recordingNotifier{}
+		service := New(Deps{
+			Mailboxes: func(context.Context) (Mailbox, error) { return mailbox, nil },
+			Local:     medium,
+			Renderer:  func(domain.Digest, []domain.HistoryEntry) string { return "page" },
+			Notifier:  notifier,
+			Journal:   &fakeJournal{},
+			Now:       func() time.Time { return time.Date(2026, 12, 5, 20, 0, 0, 0, time.UTC) },
+		})
+		if _, err := service.Run(context.Background(), RunOptions{
+			Paths:  paths,
+			Since:  time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			Limit:  5,
+			Notify: level,
+		}); err != nil {
+			t.Fatalf("run at %q: %v", level, err)
+		}
+		return notifier
+	}
+
+	if got := run(notify.LevelHigh); len(got.titles) != 0 {
+		t.Fatalf("high level notified about a medium card: %v", got.titles)
+	}
+	if got := run(notify.LevelOff); len(got.titles) != 0 {
+		t.Fatalf("off level notified: %v", got.titles)
+	}
+	got := run(notify.LevelMedium)
+	if len(got.titles) != 1 {
+		t.Fatalf("medium level notifications = %v", got.titles)
+	}
+	if !strings.Contains(got.titles[0], "1 новое письмо") {
+		t.Fatalf("title = %q", got.titles[0])
 	}
 }
 

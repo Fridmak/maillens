@@ -7,6 +7,7 @@ import (
 
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/llmprovider"
+	"github.com/Fridmak/maillens/internal/notify"
 )
 
 // settingsLLM is the nested model section of the settings API.
@@ -85,6 +86,7 @@ type settingsResponse struct {
 	Keyless            bool               `json:"keyless"`
 	APIKeyMasked       string             `json:"api_key_masked"`
 	SecretProblem      string             `json:"secret_problem,omitempty"`
+	NotifyImportance   string             `json:"notify_importance"`
 }
 
 // settingsLLMPayload is the partial model section of a save request.
@@ -112,6 +114,7 @@ type settingsPayload struct {
 	LLM                *settingsLLMPayload `json:"llm"`
 	Password           *string             `json:"password"`
 	APIKey             *string             `json:"api_key"`
+	NotifyImportance   *string             `json:"notify_importance"`
 }
 
 // secretStatus returns the configured secret flags, treating a missing
@@ -249,6 +252,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		Keyless:            keyless,
 		APIKeyMasked:       s.maskedAPIKey(),
 		SecretProblem:      s.secretProblem(),
+		NotifyImportance:   string(cfg.NotifyImportance.Normalize()),
 	}, http.StatusOK)
 }
 
@@ -280,6 +284,14 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if payload.APIKey != nil {
 		apiKey = *payload.APIKey
+	}
+	if payload.NotifyImportance != nil {
+		level := notify.Level(strings.ToLower(strings.TrimSpace(*payload.NotifyImportance)))
+		if !level.Valid() {
+			writeJSON(w, map[string]string{"status": "error",
+				"detail": "notify_importance: допустимо off, high, medium или low."}, http.StatusBadRequest)
+			return
+		}
 	}
 	force := false
 	err = s.deps.SaveSettings(func(cfg *config.Config) error {
@@ -411,6 +423,9 @@ func applySettings(cfg *config.Config, payload settingsPayload) {
 	}
 	if payload.DailyTokenLimit != nil {
 		normalized.DailyTokenLimit = *payload.DailyTokenLimit
+	}
+	if payload.NotifyImportance != nil {
+		normalized.NotifyImportance = notify.ParseLevel(*payload.NotifyImportance)
 	}
 	if payload.PrivateMode != nil && hasActive {
 		active.PrivateMode = *payload.PrivateMode

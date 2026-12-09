@@ -485,6 +485,15 @@ const settingsScript = `
     limitsStatus.textContent = 'Лимиты сохранены.';
   }
 
+  async function saveNotify() {
+    const select = document.getElementById('notify-importance');
+    const status = document.getElementById('notify-status');
+    if (!select || !status) return;
+    const data = await savePayload({ notify_importance: select.value }, status);
+    if (!data) return;
+    status.textContent = 'Уведомления сохранены.';
+  }
+
   async function checkUpdate() {
     if (!updateStatus) return;
     checkUpdateButton.disabled = true;
@@ -946,6 +955,13 @@ const settingsScript = `
     limitsForm.addEventListener('submit', function (event) {
       event.preventDefault();
       saveLimits();
+    });
+  }
+  const notifyForm = document.getElementById('notify-form');
+  if (notifyForm) {
+    notifyForm.addEventListener('submit', function (event) {
+      event.preventDefault();
+      saveNotify();
     });
   }
   const savePromptButton = document.getElementById('save');

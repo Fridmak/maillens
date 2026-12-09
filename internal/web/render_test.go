@@ -790,8 +790,15 @@ func TestTimeLabelAndDomain(t *testing.T) {
 	if got := longDateLabel(now); got != "Суббота, 5 декабря" {
 		t.Errorf("longDateLabel = %q", got)
 	}
-	if got := readingMinutes(6); got != 3 {
-		t.Errorf("readingMinutes(6) = %d", got)
+	if got := readingMinutes(nil); got != 0 {
+		t.Errorf("readingMinutes(nil) = %d", got)
+	}
+	if got := readingMinutes([]cardView{{Summary: "Коротко"}}); got != 1 {
+		t.Errorf("short summary = %d, want 1", got)
+	}
+	long := strings.Repeat("я", 2400)
+	if got := readingMinutes([]cardView{{Summary: long}}); got != 2 {
+		t.Errorf("long summary = %d, want 2", got)
 	}
 }
 

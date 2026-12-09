@@ -135,7 +135,7 @@ if ('serviceWorker' in navigator && !/Android/i.test(navigator.userAgent)) {
 </div>{{end}}
 
 {{define "run_compact"}}<div class="run run-inline" data-run>
-  <button class="btn btn-quiet" id="run-start" type="button" data-run-start aria-label="Обновить дайджест">{{icon "refresh"}}<span class="btn-label" data-run-label>{{if .RunFirst}}Собрать дайджест{{else}}Обновить{{end}}</span></button>
+  <button class="btn btn-primary" id="run-start" type="button" data-run-start aria-label="Обновить дайджест">{{icon "refresh"}}<span class="btn-label" data-run-label>{{if .RunFirst}}Собрать дайджест{{else}}Обновить{{end}}</span></button>
   <a class="btn btn-quiet" id="run-open" href="/" data-run-open hidden>Открыть дайджест</a>
 </div>{{end}}
 `

@@ -309,6 +309,7 @@ func (a *App) runRuntimeWithModel(ctx context.Context, runtime *accountRuntime, 
 		Private:      private,
 		AccountEmail: email,
 		BatchSize:    provider.BatchSize,
+		Notify:       cfg.NotifyImportance,
 	})
 	if err != nil {
 		_ = runtime.runState.Failure(err)

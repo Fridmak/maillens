@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/notify"
 )
 
 func truncateRunes(value string, limit int) string {
@@ -21,12 +22,40 @@ func truncateRunes(value string, limit int) string {
 
 // notificationTitle names the mailbox first, so a toast or a system
 // notification tells the user which account found the mail.
-func notificationTitle(email string, count, high int) string {
+//
+// The wording depends on the configured level: a "high only" setting counts
+// important mail, every other level counts all new cards and mentions how many
+// of them are important.
+func notificationTitle(email string, count, high int, level notify.Level) string {
 	prefix := "Почта"
 	if label := mailboxLabel(email); label != "" {
 		prefix = label
 	}
-	return fmt.Sprintf("%s: %d новых, важных %d", prefix, count, high)
+	if level.Normalize() == notify.LevelHigh {
+		return fmt.Sprintf("%s: %d %s", prefix, high,
+			pluralRU(high, "важное письмо", "важных письма", "важных писем"))
+	}
+	return fmt.Sprintf("%s: %d %s, важных %d", prefix, count,
+		pluralRU(count, "новое письмо", "новых письма", "новых писем"), high)
+}
+
+// pluralRU returns the Russian plural form for count.
+//
+// The count is treated as non-negative, so a negative value selects many.
+func pluralRU(count int, one, few, many string) string {
+	if count < 0 {
+		count = -count
+	}
+	last := count % 10
+	lastTwo := count % 100
+	switch {
+	case last == 1 && lastTwo != 11:
+		return one
+	case last >= 2 && last <= 4 && (lastTwo < 10 || lastTwo >= 20):
+		return few
+	default:
+		return many
+	}
 }
 
 // mailboxLabel keeps a long address from pushing the counters out of the

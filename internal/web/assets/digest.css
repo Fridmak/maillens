@@ -1009,6 +1009,7 @@ h1 {
 }
 .entry[data-priority="high"] .entry-flag {
   color: var(--text);
+  font-weight: 700;
 }
 
 .entry-title {
@@ -1221,6 +1222,7 @@ h1 {
 [data-view="grid"] .stream {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(248px, 1fr));
+  align-items: start;
   gap: 8px;
   padding-top: 12px;
 }
@@ -1248,6 +1250,7 @@ h1 {
 }
 [data-view="grid"] .entry[data-priority="high"] {
   border-left-color: var(--text);
+  border-left-width: 3px;
 }
 [data-view="grid"] .entry-when,
 [data-view="grid"] .entry-mark {
@@ -1334,11 +1337,15 @@ h1 {
   background: var(--text-3);
 }
 [data-view="grid"] .entry[data-priority="high"] .entry-flag {
-  background: transparent;
-  color: var(--text);
+  padding: 1px 7px 2px;
+  border-radius: 999px;
+  background: var(--text);
+  color: var(--bg);
+  font-weight: 700;
+  letter-spacing: 0.01em;
 }
 [data-view="grid"] .entry[data-priority="high"] .entry-flag::before {
-  background: var(--text);
+  display: none;
 }
 [data-view="grid"] .entry-title {
   grid-area: title;
@@ -1685,9 +1692,10 @@ h1 {
   padding-top: 12px;
 }
 .section-head h2 {
-  font-size: var(--fs-h2);
-  font-weight: 500;
+  font-size: 21px;
+  font-weight: 600;
   line-height: 1.2;
+  letter-spacing: -0.01em;
 }
 .section-head p {
   margin-top: 6px;
@@ -1714,6 +1722,32 @@ h1 {
   font-size: var(--fs-micro);
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
+}
+
+/* A destructive action sits away from the fields and is separated by a line,
+   so it is not the second thing the eye finds in the mailbox panel. */
+.danger-row {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.danger-row .btn-danger {
+  flex: none;
+}
+.danger-row .field-hint {
+  color: var(--text-3);
+  font-size: var(--fs-micro);
+  line-height: 1.5;
+  margin: 0;
+  max-width: 60ch;
+}
+.danger-row .btn-danger:hover {
+  color: var(--err);
+  border-color: var(--line);
 }
 
 .field {
@@ -1945,6 +1979,13 @@ h1 {
 }
 .panel.is-active {
   border-color: var(--line-2);
+}
+/* On a wide screen the sidebar already switches accounts; the duplicate
+   selector only exists for the phone layout, where the sidebar is hidden. */
+@media (min-width: 901px) {
+  #switch-panel {
+    display: none;
+  }
 }
 .panel-head {
   display: flex;
@@ -2761,8 +2802,7 @@ body.model-open {
   }
   [data-view="grid"] .stream {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .tabbar {
+  }  .tabbar {
     display: flex;
     position: fixed;
     left: 0;
@@ -3137,6 +3177,14 @@ body.model-open {
   }
   .foot-note {
     margin-top: 26px;
+  }
+}
+
+@media (max-width: 560px) {
+  /* Two cards on a phone leave a title of four words. One column reads
+     better and shows the summary. */
+  [data-view="grid"] .stream {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

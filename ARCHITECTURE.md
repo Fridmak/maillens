@@ -447,6 +447,12 @@ Keystore blob на Android). Значение шифруется до `INSERT`, 
 AppUserModelID Windows PowerShell: у программы без установщика нет собственной
 toast-identity.
 
+Порог задаёт `notify_importance` в config.json: `off`, `high`, `medium` или `low`.
+`low` — значение по умолчанию и поведение версий до настройки: уведомление о любом
+новом письме. Прогон фильтрует новые карточки по порогу в `internal/digest`; если
+после фильтра список пуст, notifier не вызывается вообще. Заголовок при `high`
+считает важные письма, при остальных уровнях — все новые и отдельно важные.
+
 ## Иконки
 
 `scripts/windows/make-icon.py` — источник `cmd/maillens/maillens.ico` (exe и
