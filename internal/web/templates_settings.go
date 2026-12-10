@@ -485,7 +485,7 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
                     <option value="medium"{{if eq .NotifyImportance "medium"}} selected{{end}}>Важные и средние</option>
                     <option value="low"{{if eq .NotifyImportance "low"}} selected{{end}}>Любые новые письма</option>
                   </select>
-                  <p class="field-hint">Если за прогон нашлись только письма ниже порога, уведомления не будет. Дайджест при этом обновится.</p>
+                  <p class="field-hint">Если за прогон нашлись только письма ниже порога, уведомления не будет. Дайджест при этом обновится. Выбор сохраняется сразу после изменения.</p>
                 </div>
               </div>
               <div class="section-save">

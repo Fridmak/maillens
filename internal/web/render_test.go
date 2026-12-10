@@ -9,6 +9,7 @@ import (
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/domain"
 	"github.com/Fridmak/maillens/internal/llmprovider"
+	"github.com/Fridmak/maillens/internal/notify"
 )
 
 // sampleDigest builds a digest with two entries and one history row.
@@ -365,6 +366,10 @@ func TestRenderSettings(t *testing.T) {
 		`data-usage="tokens"`,
 		`data-usage="token-percent"`,
 		`data-quota-requests`,
+		`id="notify-importance"`,
+		`id="notify-form"`,
+		`id="notify-status"`,
+		`notifySelect.addEventListener('change', saveNotify)`,
 		"/api/settings",
 		"/api/prompt",
 		"/api/refresh",
@@ -383,6 +388,20 @@ func TestRenderSettings(t *testing.T) {
 	}
 	if !strings.Contains(page, "&lt;json&gt;") || strings.Contains(page, "<json>") {
 		t.Error("contract block is not escaped")
+	}
+}
+
+func TestRenderSettingsNotifyLevel(t *testing.T) {
+	cfg := config.Default()
+	cfg.NotifyImportance = notify.LevelHigh
+	page := RenderSettings(cfg, "", "", false, false, "")
+	if !strings.Contains(page, `<option value="high" selected>`) {
+		t.Error("settings page does not preselect the stored notification level")
+	}
+	for _, other := range []string{`value="off" selected`, `value="medium" selected`, `value="low" selected`} {
+		if strings.Contains(page, other) {
+			t.Errorf("settings page selects %q as well", other)
+		}
 	}
 }
 

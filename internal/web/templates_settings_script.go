@@ -958,12 +958,17 @@ const settingsScript = `
     });
   }
   const notifyForm = document.getElementById('notify-form');
+  const notifySelect = document.getElementById('notify-importance');
   if (notifyForm) {
     notifyForm.addEventListener('submit', function (event) {
       event.preventDefault();
       saveNotify();
     });
   }
+  // A selection is a complete change, so it is stored without a second
+  // confirmation. The button stays for keyboard and screen-reader users who
+  // expect an explicit action.
+  if (notifySelect) notifySelect.addEventListener('change', saveNotify);
   const savePromptButton = document.getElementById('save');
   if (savePromptButton) savePromptButton.addEventListener('click', savePrompt);
   const todayButton = document.getElementById('today');
