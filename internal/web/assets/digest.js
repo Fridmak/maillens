@@ -28,6 +28,15 @@
     return pad2(date.getDate()) + '.' + pad2(date.getMonth() + 1) + '.' + date.getFullYear();
   }
 
+  // dateLabel names the day as well as the time, so a card never shows only
+  // the clock time. The ledger keeps timeLabel, which is shorter.
+  function dateLabel(date) {
+    var diff = dayDiff(date);
+    if (diff === 0) return 'сегодня ' + clock(date);
+    if (diff === 1) return 'вчера ' + clock(date);
+    return timeLabel(date);
+  }
+
   function fullDate(date) {
     return date.getDate() + ' ' + MONTHS_FULL[date.getMonth()] + ' ' + date.getFullYear() + ', ' + clock(date);
   }
@@ -269,13 +278,13 @@
     return '<article class="entry" data-priority="' + item.level + '" data-time="' + esc(iso) +
       '" data-from="' + esc(sender.name) + '" data-uid="' + esc(item.uid) + '">' +
       '<div class="entry-when" aria-hidden="true">' +
-        '<time class="entry-time" datetime="' + esc(iso) + '" title="' + esc(fullDate(item.date)) + '">' + timeLabel(item.date) + '</time>' +
+        '<time class="entry-time" datetime="' + esc(iso) + '" title="' + esc(fullDate(item.date)) + '">' + dateLabel(item.date) + '</time>' +
         '<span class="entry-cat">' + esc(item.category) + '</span>' +
       '</div>' +
       '<div class="entry-mark" aria-hidden="true"><span class="mark"></span></div>' +
       '<div class="entry-body">' +
         '<div class="entry-meta">' +
-          '<time class="entry-time-inline" datetime="' + esc(iso) + '" title="' + esc(fullDate(item.date)) + '">' + timeLabel(item.date) + '</time>' +
+          '<time class="entry-time-inline" datetime="' + esc(iso) + '" title="' + esc(fullDate(item.date)) + '">' + dateLabel(item.date) + '</time>' +
           '<span class="entry-sender">' +
             '<span class="entry-from">' + esc(sender.name) + '</span>' + domainHtml +
           '</span>' +

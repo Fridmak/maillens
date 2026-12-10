@@ -1230,9 +1230,12 @@ h1 {
 }
 [data-view="grid"] .entry {
   /* The card fills the row height, so the action row of a short card lines up
-     with the action row of the tallest card next to it. */
+     with the action row of the tallest card next to it. The body stretches to
+     the full card width so the badge and the Gmail button stay at the right
+     edge even when the subject is short. */
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   padding: 12px;
   border: 1px solid var(--line);
   border-left: 2px solid var(--line-2);
@@ -1260,13 +1263,13 @@ h1 {
 }
 [data-view="grid"] .entry-body {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto auto;
   grid-template-rows: auto auto minmax(0, 1fr) auto;
   grid-template-areas:
-    "cat flag"
-    "from from"
-    "title title"
-    "foot foot";
+    "cat . date flag"
+    "from from from from"
+    "title title title title"
+    "foot foot foot foot";
   gap: 1px 8px;
   flex: 1;
   padding-left: 0;
@@ -1275,7 +1278,19 @@ h1 {
   display: contents;
 }
 [data-view="grid"] .entry-time-inline {
-  display: none;
+  grid-area: date;
+  position: static;
+  width: auto;
+  height: auto;
+  padding: 0;
+  margin: 0;
+  clip: auto;
+  overflow: visible;
+  white-space: nowrap;
+  font-size: var(--fs-micro);
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
 }
 [data-view="grid"] .entry-cat-inline {
   grid-area: cat;
@@ -1284,8 +1299,11 @@ h1 {
   height: auto;
   margin: 0;
   clip: auto;
-  overflow: visible;
   display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--fs-micro);
   line-height: 1.3;
   color: var(--text-3);

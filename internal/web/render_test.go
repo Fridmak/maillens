@@ -92,6 +92,8 @@ func TestRenderDigestContainsPageParts(t *testing.T) {
 		`class="entry" data-priority="medium"`,
 		`class="entry-when"`,
 		`class="entry-cat"`,
+		`>сегодня 09:30</time>`,
+		`>вчера 09:30</time>`,
 		`class="entry-domain" title="ivan@example.com">example.com`,
 		`Собеседование завтра`,
 		`Иван Петров`,

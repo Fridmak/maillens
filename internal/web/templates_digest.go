@@ -5,13 +5,13 @@ package web
 // ledger and the toast.
 const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="{{.Level}}" data-time="{{.SortTime}}" data-from="{{.SenderName}}" data-uid="{{.UID}}">
   <div class="entry-when" aria-hidden="true">
-    <time class="entry-time" datetime="{{.DateTimeISO}}" title="{{.DateFull}}">{{.TimeLabel}}</time>
+    <time class="entry-time" datetime="{{.DateTimeISO}}" title="{{.DateFull}}">{{.DateHuman}}</time>
     <span class="entry-cat">{{.Category}}</span>
   </div>
   <div class="entry-mark" aria-hidden="true"><span class="mark"></span></div>
   <div class="entry-body">
     <div class="entry-meta">
-      <time class="entry-time-inline" datetime="{{.DateTimeISO}}" title="{{.DateFull}}">{{.TimeLabel}}</time>
+      <time class="entry-time-inline" datetime="{{.DateTimeISO}}" title="{{.DateFull}}">{{.DateHuman}}</time>
       <span class="entry-sender">
         <span class="entry-from">{{.SenderName}}</span>
         {{if .ShowDomain}}<span class="entry-domain" title="{{.SenderEmail}}">{{.Domain}}</span>{{end}}
