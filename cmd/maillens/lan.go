@@ -15,7 +15,7 @@ import (
 
 const (
 	// lanTokenFile stores the LAN session token next to config.json.
-	lanTokenFile = "lan-token.txt"
+	lanTokenFile = "lan-token.txt" // #nosec G101 -- a file name, not a credential
 	// lanURLFile stores the ready-to-open phone link, including the token.
 	lanURLFile = "lan-url.txt"
 )
