@@ -8,11 +8,11 @@ import (
 
 func TestPresets(t *testing.T) {
 	presets := Presets()
-	if len(presets) != 2 {
-		t.Fatalf("presets = %d, want 2", len(presets))
+	if len(presets) < 3 {
+		t.Fatalf("presets = %d, want at least 3", len(presets))
 	}
-	if presets[0].ID != FreePresetID || presets[1].ID != CustomPresetID {
-		t.Fatalf("preset order = %q, %q", presets[0].ID, presets[1].ID)
+	if presets[0].ID != FreePresetID || presets[len(presets)-1].ID != CustomPresetID {
+		t.Fatalf("preset order = first %q last %q", presets[0].ID, presets[len(presets)-1].ID)
 	}
 	free := presets[0]
 	if !free.Keyless || !free.Public || free.ModelList {
@@ -29,6 +29,34 @@ func TestPresets(t *testing.T) {
 	}
 	if len(free.Models) != 1 || free.Models[0] != "openai-fast" {
 		t.Fatalf("free preset models = %v, want only the anonymous openai-fast", free.Models)
+	}
+
+	ids := make(map[string]bool, len(presets))
+	for _, preset := range presets {
+		if strings.TrimSpace(preset.ID) == "" || strings.TrimSpace(preset.Name) == "" {
+			t.Fatalf("preset missing id/name: %+v", preset)
+		}
+		if ids[preset.ID] {
+			t.Fatalf("duplicate preset id %q", preset.ID)
+		}
+		ids[preset.ID] = true
+		if preset.ID == CustomPresetID {
+			continue
+		}
+		if strings.TrimSpace(preset.BaseURL) == "" || strings.TrimSpace(preset.Model) == "" {
+			t.Fatalf("preset %q missing base_url/model: %+v", preset.ID, preset)
+		}
+		if strings.TrimSpace(preset.Note) == "" {
+			t.Fatalf("preset %q missing note", preset.ID)
+		}
+	}
+
+	opencode, ok := PresetByID("opencode-go")
+	if !ok {
+		t.Fatal("opencode-go preset missing")
+	}
+	if opencode.BaseURL != "https://opencode.ai/zen/go/v1" || !opencode.ModelList || opencode.Keyless {
+		t.Fatalf("opencode-go preset = %+v", opencode)
 	}
 }
 

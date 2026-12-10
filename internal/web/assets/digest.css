@@ -1740,10 +1740,21 @@ h1 {
   flex-wrap: wrap;
   margin-top: 6px;
 }
+.saved {
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
 .section-save .saved {
   font-size: var(--fs-micro);
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
+}
+.saved[data-state="ok"] {
+  color: #3f9f6f;
+}
+.saved[data-state="error"] {
+  color: #d06a5a;
 }
 
 /* A destructive action sits away from the fields and is separated by a line,
@@ -1829,6 +1840,15 @@ h1 {
 }
 .input {
   height: 32px;
+}
+.input[type="number"] {
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+.input[type="number"]::-webkit-inner-spin-button,
+.input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
 }
 .input:hover,
 .select:hover,

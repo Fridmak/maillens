@@ -184,6 +184,7 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
                   </div>
                 </form>
                 <p class="field-hint">Активный профиль развёрнут ниже. Ключ хранится отдельно и показывается только маской.</p>
+                <p class="saved" id="provider-test-status" role="status" aria-live="polite"></p>
               </div>
             </div>
 
@@ -351,7 +352,12 @@ const settingsTemplate = `{{define "settings"}}<!doctype html>
                   <div class="field loose">
                     <label for="new-model">Модель</label>
                     <div class="field-control">
-                      <input class="input mono" id="new-model" autocapitalize="off" autocorrect="off" spellcheck="false">
+                      <input class="input mono" id="new-model" list="new-model-list" autocapitalize="off" autocorrect="off" spellcheck="false">
+                      <div style="margin-top:8px">
+                        <button class="btn" id="new-model-refresh" type="button">Загрузить модели</button>
+                      </div>
+                      <datalist id="new-model-list"></datalist>
+                      <p class="field-hint" id="new-model-status"></p>
                     </div>
                   </div>
                 </div>

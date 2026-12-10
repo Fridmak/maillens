@@ -363,6 +363,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/provider/update", s.handleProviderUpdate)
 	mux.HandleFunc("POST /api/provider/remove", s.handleProviderRemove)
 	mux.HandleFunc("POST /api/provider/test", s.handleProviderTest)
+	mux.HandleFunc("POST /api/provider/models", s.handleProviderModels)
 	mux.HandleFunc("GET /api/models", s.handleModels)
 	mux.HandleFunc("GET /api/update", s.handleUpdate)
 	mux.HandleFunc("GET /api/prompt", s.handleGetPrompt)

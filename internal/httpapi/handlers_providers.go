@@ -255,3 +255,54 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, map[string]any{"models": models, "supported": true}, http.StatusOK)
 }
+
+// handleProviderModels lists models for a provider draft without saving it.
+//
+// It lets the add-provider form load models before the profile exists. The
+// request is local-only and the key is used only for this call.
+func (s *Server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
+	if !localRequest(r) {
+		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
+		return
+	}
+	payload, err := decodeJSON[struct {
+		BaseURL string `json:"base_url"`
+		APIKey  string `json:"api_key"`
+		Keyless bool   `json:"keyless"`
+	}](w, r)
+	if err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	baseURL := strings.TrimSpace(payload.BaseURL)
+	if baseURL == "" {
+		writeJSON(w, map[string]string{"detail": "Укажите адрес API."}, http.StatusBadRequest)
+		return
+	}
+	client := llm.New(llm.Options{
+		BaseURL: baseURL,
+		APIKey:  strings.TrimSpace(payload.APIKey),
+		Keyless: payload.Keyless,
+	})
+	models, err := client.Models(r.Context())
+	if err != nil {
+		if errors.Is(err, llm.ErrModelsUnsupported) {
+			writeJSON(w, map[string]any{
+				"models":    []string{},
+				"supported": false,
+				"detail":    "Провайдер не отдаёт список моделей. Впишите идентификатор вручную.",
+			}, http.StatusOK)
+			return
+		}
+		if errors.Is(err, llm.ErrMissingAPIKey) {
+			writeJSON(w, map[string]string{"detail": "Ключ API не задан. Впишите его или включите режим без ключа."}, http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, map[string]string{"detail": err.Error()}, http.StatusBadGateway)
+		return
+	}
+	if models == nil {
+		models = []string{}
+	}
+	writeJSON(w, map[string]any{"models": models, "supported": true}, http.StatusOK)
+}

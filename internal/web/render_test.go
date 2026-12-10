@@ -639,7 +639,7 @@ func TestRenderSettingsModelPicker(t *testing.T) {
 			t.Errorf("settings page is missing marker %q", marker)
 		}
 	}
-	if strings.Contains(page, "datalist") || strings.Contains(page, `id="model" type="text"`) {
+	if strings.Contains(page, `list="model-options"`) || strings.Contains(page, `id="model" type="text"`) {
 		t.Error("settings page still uses the datalist model input")
 	}
 	if strings.Contains(page, `id="rebuild"`) {

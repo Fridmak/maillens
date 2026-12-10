@@ -180,6 +180,10 @@ const settingsScript = `
     field('new-max-tokens').value = option.dataset.maxTokens || '';
     field('new-keyless').checked = option.dataset.keyless === 'true';
     if (presetHint) presetHint.textContent = option.dataset.note || '';
+    const newModelStatus = document.getElementById('new-model-status');
+    const newModelList = document.getElementById('new-model-list');
+    if (newModelStatus) newModelStatus.textContent = '';
+    if (newModelList) newModelList.innerHTML = '';
   }
 
   if (providerPreset) {
@@ -197,6 +201,67 @@ const settingsScript = `
       providerAddForm.hidden = true;
     });
   }
+  const newModelRefresh = document.getElementById('new-model-refresh');
+  const newModelStatus = document.getElementById('new-model-status');
+  const newModelList = document.getElementById('new-model-list');
+
+  async function refreshNewProviderModels() {
+    if (!newModelRefresh) return;
+    const baseURL = field('new-base-url').value.trim();
+    if (!baseURL) {
+      if (newModelStatus) newModelStatus.textContent = 'Сначала укажите адрес API.';
+      return;
+    }
+    newModelRefresh.disabled = true;
+    if (newModelStatus) newModelStatus.textContent = 'Загружаю список моделей...';
+    try {
+      const response = await fetch('/api/provider/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          base_url: baseURL,
+          api_key: field('new-api-key').value,
+          keyless: field('new-keyless').checked
+        })
+      });
+      const data = await response.json().catch(function () { return {}; });
+      if (!response.ok) {
+        if (newModelStatus) newModelStatus.textContent = data.detail || 'Не удалось загрузить список моделей.';
+        return;
+      }
+      const models = Array.isArray(data.models) ? data.models : [];
+      if (newModelList) {
+        newModelList.innerHTML = '';
+        models.forEach(function (id) {
+          const option = document.createElement('option');
+          option.value = id;
+          newModelList.appendChild(option);
+        });
+      }
+      if (data.supported === false) {
+        if (newModelStatus) newModelStatus.textContent = data.detail || 'Провайдер не отдаёт список моделей. Впишите идентификатор вручную.';
+        return;
+      }
+      const modelInput = field('new-model');
+      if (modelInput && !modelInput.value.trim() && models.length > 0) {
+        modelInput.value = models[0];
+      }
+      if (newModelStatus) {
+        newModelStatus.textContent = models.length
+          ? ('Моделей найдено: ' + models.length + '. Можно выбрать из списка или вписать вручную.')
+          : 'Список пуст. Впишите идентификатор модели вручную.';
+      }
+    } catch (error) {
+      if (newModelStatus) newModelStatus.textContent = 'Сервер не ответил на запрос списка моделей.';
+    } finally {
+      newModelRefresh.disabled = false;
+    }
+  }
+
+  if (newModelRefresh) {
+    newModelRefresh.addEventListener('click', refreshNewProviderModels);
+  }
+
   if (providerAdd) {
     providerAdd.addEventListener('click', async function () {
       const baseURL = field('new-base-url').value.trim();
@@ -221,10 +286,18 @@ const settingsScript = `
       }
     });
   }
+  const providerTestStatus = document.getElementById('provider-test-status');
   if (providerTest) {
     providerTest.addEventListener('click', async function () {
       providerTest.disabled = true;
-      modelStatus.textContent = 'Проверяю подключение...';
+      const msg = function (text, ok) {
+        if (providerTestStatus) {
+          providerTestStatus.textContent = text;
+          providerTestStatus.dataset.state = ok === true ? 'ok' : (ok === false ? 'error' : '');
+        }
+        if (modelStatus) modelStatus.textContent = text;
+      };
+      msg('Проверяю подключение...', null);
       try {
         const response = await fetch('/api/provider/test', {
           method: 'POST',
@@ -233,13 +306,15 @@ const settingsScript = `
         });
         const data = await response.json().catch(function () { return {}; });
         if (!response.ok) {
-          modelStatus.textContent = data.detail || 'Проверка не прошла.';
+          msg('Проверка не прошла: ' + (data.detail || 'неизвестная ошибка'), false);
           return;
         }
-        modelStatus.textContent = (data.model || 'модель') + ': ' + (data.reply || 'пустой ответ') + ' (' + (data.elapsed_ms || 0) + ' мс)';
+        const model = data.model || 'модель';
+        const reply = (data.reply || '').trim() || 'пустой ответ';
+        msg('Проверка успешна: ' + model + ' ответил «' + reply + '» (' + (data.elapsed_ms || 0) + ' мс)', true);
         refreshQuota();
       } catch (error) {
-        modelStatus.textContent = 'Сервер не ответил на проверку.';
+        msg('Проверка не прошла: сервер не ответил.', false);
       } finally {
         providerTest.disabled = false;
       }
