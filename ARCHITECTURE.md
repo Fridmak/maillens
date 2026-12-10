@@ -188,9 +188,12 @@ func (s *Service) MarkManyRead(ctx context.Context, paths Paths, req MarkRequest
 
 // httpapi
 func New(deps Deps) *Server
-func (s *Server) SetToken(token string) // мобильная сессия: header -> HttpOnly cookie
+func (s *Server) SetToken(token string) // header или ?token= -> HttpOnly cookie
+func (s *Server) SetLoopbackTrust(trusted bool) // desktop: 127.0.0.1 без токена
+func (s *Server) AllowHost(host string) error // один не-loopback authority для LAN
 func (s *Server) Handler() http.Handler // все маршруты под Host/Origin guard, token и security headers
-func (s *Server) Listen(port int) (net.Listener, error)
+func (s *Server) Listen(port int) (net.Listener, error) // 127.0.0.1
+func (s *Server) ListenOn(addr string) (net.Listener, error) // явный адрес для LAN
 func (s *Server) Serve(listener net.Listener) error
 
 // app
@@ -408,6 +411,7 @@ Keystore blob на Android). Значение шифруется до `INSERT`, 
 - `AndroidSecretCipher` реализует `mobile.SecretCipher` через Android Keystore: AES-256-GCM, alias `maillens-secrets-v1`, без user-authentication, формат `version(1) || nonce(12) || ciphertext+tag`. Ключ не экспортируется; копия `secrets.db` на другом устройстве не расшифровывается.
 - `app.SaveSetup` пишет `config.json`, затем шифрует пароль и ключ в `secrets.db`; сбой секрета откатывает конфиг. `SecretStatus` отдаёт только булевы флаги, `SecretProblem` — текст ошибки расшифровки без значения.
 - `MailLensService` — foreground-служба с постоянным уведомлением: владеет единственным Go-приложением, переживает закрытие Activity и запускает фоновый сбор. Activity только привязывается к службе. Действие «Остановить» останавливает сервер и службу.
+- `BootReceiver` принимает `BOOT_COMPLETED` и снова запускает `MailLensService`: система считает этот broadcast исключением для фонового старта foreground-службы. Принудительная остановка приложения подавляет доставку до следующего открытия — это ограничение Android, а не MailLens.
 - `StartVersioned` до `app.Build` удаляет корневой `run.lock` и все `accounts/*/run.lock`: после убитого процесса эти блокировки заведомо мертвы. Сбой удаления останавливает старт, чтобы приложение не осталось навсегда «занятым».
 - `RunStartup` занимает тот же busy-флаг и `runWG`, что и периодический цикл, до возврата управления; поэтому стартовый прогон не пересекается с `schedule.Loop`. `Stop` сначала отменяет прогон, затем ждёт завершения планировщика и `App.Close`.
 - Планировщик общий с ПК (`internal/schedule`): интервал и durable-состояние одинаковы, различаются только источник пробуждения и питание. Wake lock берётся на время прогона, а не на всю жизнь службы.
@@ -417,7 +421,7 @@ Keystore blob на Android). Значение шифруется до `INSERT`, 
 | Платформа | Когда запускается |
 |---|---|
 | ПК | старт процесса, задача Планировщика Windows при входе и разблокировке, периодический цикл по `min_interval_minutes`, кнопка в интерфейсе |
-| Android | старт foreground-службы, периодический цикл по `min_interval_minutes`, кнопка в интерфейсе |
+| Android | старт foreground-службы, в том числе после перезагрузки по `BOOT_COMPLETED`, периодический цикл по `min_interval_minutes`, кнопка в интерфейсе |
 
 Периодический цикл один и тот же: `schedule.Loop` спрашивает `App.Due` и
 `App.NextRunDelay`. Время попытки хранится в `run-state.json` (`internal/runstate`),
@@ -463,6 +467,29 @@ toast-identity.
 ## Окно приложения
 
 Страницы ставят заголовок `uimark.Title`, то есть текст с суффиксом ` — MailLens`. Launcher (`cmd/maillens`) перечисляет окна через `winwindow`, принимает только видимые окна Chromium (`Chrome_WidgetWin_1`, `msedge.exe`/`chrome.exe`) с этим суффиксом и активирует лучшее: `LockOSThread`, attach своего потока к foreground, `SetForegroundWindow`, опрос до 600 мс, при отказе — `FlashWindowEx`. Найденное окно никогда не дублируется: отказ фокуса не считается отсутствием окна. `ui.json` (`internal/uistate`) публикует адрес и PID сервера, а два именованных мьютекса (`internal/instance`) сериализуют запуск сервера и запросы фокуса.
+
+## Локальная сеть
+
+По умолчанию сервер слушает `127.0.0.1` и не виден другим устройствам. Флаг
+`--lan-address 192.168.0.47` добавляет второй listener на этом адресе. Специально
+принимается только юникастовый IP: `0.0.0.0` и loopback отклоняются, поэтому VPN
+или второй адаптер не публикуют интерфейс случайно. LAN-режим всегда включает
+токен — без него любой в той же сети прочитал бы почту, настройки и промпт.
+
+- `AllowHost` добавляет ровно один не-loopback authority в проверку `Host`/`Origin`;
+  остальные имена по-прежнему отклоняются, DNS rebinding остаётся закрытым.
+- Токен — 32 случайных байта в `lan-token.txt` рядом с `config.json` (0600).
+  Битый файл останавливает старт, а не заменяется молча: короткий токен ослабил бы
+  единственную аутентификацию, а тихая ротация сломала бы ссылки на телефоне.
+- `SetLoopbackTrust` пропускает `127.0.0.1` без токена. ПК открывает свою страницу
+  как раньше, телефон получает cookie по ссылке.
+- `http://<ip>:<port>/?token=...` пишется в `lan-url.txt`. Первый переход ставит
+  HttpOnly-cookie `maillens_session`, убирает `token` из URL и редиректит на тот же
+  путь. Cookie идёт без `Secure`, потому что LAN работает по HTTP; `HttpOnly` и
+  `SameSite=Strict` остаются.
+- Правило Windows Firewall приложение не создаёт: его добавляют вручную для
+  подсети (`192.168.0.0/24`) и профиля текущей сети. Гостевая Wi-Fi-сеть с
+  изоляцией клиентов блокирует доступ независимо от правила.
 
 ## Секреты
 

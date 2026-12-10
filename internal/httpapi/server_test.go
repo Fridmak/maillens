@@ -1437,6 +1437,87 @@ func TestDecodeJSONRejectsTooLargeBody(t *testing.T) {
 	}
 }
 
+func TestTokenQueryBootstrap(t *testing.T) {
+	server, _ := newServer(t)
+	server.SetToken("secret-token")
+	if err := server.AllowHost("192.168.0.47"); err != nil {
+		t.Fatalf("allow host: %v", err)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/?token=secret-token&account=acc-test", nil)
+	request.Host = "192.168.0.47:47821"
+	recorder := httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusSeeOther {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if location := recorder.Header().Get("Location"); location != "/?account=acc-test" {
+		t.Fatalf("location=%q", location)
+	}
+	cookie := recorder.Header().Get("Set-Cookie")
+	if !strings.Contains(cookie, sessionCookie+"=secret-token") || !strings.Contains(cookie, "HttpOnly") {
+		t.Fatalf("cookie=%q", cookie)
+	}
+
+	wrong := httptest.NewRequest(http.MethodGet, "/?token=wrong", nil)
+	wrong.Host = "192.168.0.47:47821"
+	recorder = httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, wrong)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("wrong query token: %d", recorder.Code)
+	}
+}
+
+func TestTokenLoopbackTrust(t *testing.T) {
+	server, _ := newServer(t)
+	server.SetToken("secret-token")
+	request := httptest.NewRequest(http.MethodGet, "/health", nil)
+	request.Host = "127.0.0.1:47821"
+	request.RemoteAddr = "127.0.0.1:5555"
+	recorder := httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("untrusted loopback: %d", recorder.Code)
+	}
+
+	server.SetLoopbackTrust(true)
+	recorder = httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("trusted loopback: %d", recorder.Code)
+	}
+}
+
+func TestLANHostAllowlist(t *testing.T) {
+	server, _ := newServer(t)
+	if err := server.AllowHost("192.168.0.47"); err != nil {
+		t.Fatalf("allow host: %v", err)
+	}
+	cases := []struct {
+		host   string
+		origin string
+		want   bool
+	}{
+		{"192.168.0.47:47821", "", true},
+		{"192.168.0.47:47821", "http://192.168.0.47:47821", true},
+		{"192.168.0.47:47821", "http://evil.example", false},
+		{"192.168.1.10:47821", "", false},
+		{"127.0.0.1:47821", "", true},
+	}
+	for _, testCase := range cases {
+		request := httptest.NewRequest(http.MethodGet, "/", nil)
+		request.Host = testCase.host
+		if testCase.origin != "" {
+			request.Header.Set("Origin", testCase.origin)
+		}
+		if got := server.localRequest(request); got != testCase.want {
+			t.Fatalf("host=%q origin=%q: got %v, want %v", testCase.host, testCase.origin, got, testCase.want)
+		}
+	}
+	if err := server.AllowHost("192.168.0.47:not-a-port"); err == nil {
+		t.Fatal("invalid host accepted")
+	}
+}
+
 func TestTokenGuard(t *testing.T) {
 	server, _ := newServer(t)
 	server.SetToken("secret-token")

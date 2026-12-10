@@ -208,13 +208,16 @@ type Deps struct {
 
 // Server is the local HTTP server.
 type Server struct {
-	deps        Deps
-	lastRefresh time.Time
-	mu          sync.Mutex
-	port        int
-	token       string
-	httpMu      sync.Mutex
-	httpServer  *http.Server
+	deps          Deps
+	lastRefresh   time.Time
+	mu            sync.Mutex
+	port          int
+	token         string
+	trustLoopback bool
+	hostsMu       sync.RWMutex
+	lanHosts      map[string]struct{}
+	httpMu        sync.Mutex
+	httpServer    *http.Server
 }
 
 // New builds a server with the given dependencies.
@@ -236,26 +239,37 @@ func (s *Server) Port() int { return s.port }
 
 // Listen starts the server on 127.0.0.1:port and returns the listener.
 func (s *Server) Listen(port int) (net.Listener, error) {
-	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	return s.ListenOn(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+}
+
+// ListenOn starts the server on addr and returns the listener.
+//
+// The desktop passes 127.0.0.1 by default. LAN mode passes one explicit
+// interface address, never 0.0.0.0, so a VPN or a second adapter does not
+// expose the UI by accident. The port in addr may be zero; Port reports the
+// actual one afterwards.
+func (s *Server) ListenOn(addr string) (net.Listener, error) {
+	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("httpapi: listen %d: %w", port, err)
+		return nil, fmt.Errorf("httpapi: listen %s: %w", addr, err)
 	}
 	s.port = portFromAddr(listener.Addr().String())
 	return listener, nil
 }
 
 // Serve serves requests until the listener is closed.
+//
+// LAN mode calls Serve for the loopback listener and the LAN listener. Both
+// share one http.Server, so Close stops them together and active handlers are
+// drained once.
 func (s *Server) Serve(listener net.Listener) error {
-	server := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	s.httpMu.Lock()
-	s.httpServer = server
+	if s.httpServer == nil {
+		s.httpServer = &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	}
+	server := s.httpServer
 	s.httpMu.Unlock()
 	err := server.Serve(listener)
-	s.httpMu.Lock()
-	if s.httpServer == server {
-		s.httpServer = nil
-	}
-	s.httpMu.Unlock()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -285,13 +299,46 @@ func (s *Server) Close() error {
 // SetToken enables a session token check for every route.
 //
 // The mobile app runs the server on loopback, where any other app on the
-// device could otherwise read the digest. The WebView sends the token in the
-// X-Maillens-Token header on the first load; the server answers with an
-// HttpOnly session cookie so later asset and API requests pass without the
-// token in a URL or a log. An empty token disables the check, which keeps the
-// desktop server unchanged.
+// device could otherwise read the digest. LAN mode uses the same check because
+// every device on the network could otherwise read the mailbox. The token is
+// accepted from the X-Maillens-Token header, from the ?token= query once, or
+// from the HttpOnly session cookie; the query bootstrap sets the cookie and
+// redirects to the same path without the token. An empty token disables the
+// check, which keeps the loopback-only desktop server unchanged.
 func (s *Server) SetToken(token string) {
 	s.token = token
+}
+
+// SetLoopbackTrust lets requests from 127.0.0.1 skip the token check.
+//
+// Only the desktop enables it, and only together with a token for LAN clients:
+// the local browser must open the page without a token, while a multi-app
+// Android device must keep the token even on loopback. The default is false.
+func (s *Server) SetLoopbackTrust(trusted bool) {
+	s.trustLoopback = trusted
+}
+
+// AllowHost permits one extra Host header value for LAN mode.
+//
+// The value must be a bare host or host:port. Loopback names are always
+// allowed and need no registration. The configured LAN address is the only
+// non-loopback authority accepted, which keeps DNS rebinding blocked even when
+// the server listens beyond loopback.
+func (s *Server) AllowHost(host string) error {
+	name, ok := parseHostname(host)
+	if !ok {
+		return fmt.Errorf("httpapi: invalid host %q", host)
+	}
+	if isLoopbackHostname(name) {
+		return nil
+	}
+	s.hostsMu.Lock()
+	defer s.hostsMu.Unlock()
+	if s.lanHosts == nil {
+		s.lanHosts = make(map[string]struct{})
+	}
+	s.lanHosts[name] = struct{}{}
+	return nil
 }
 
 // Handler returns the router, which is also convenient for httptest.
@@ -338,9 +385,11 @@ func (s *Server) Handler() http.Handler {
 	return s.withSecurity(s.withToken(s.withLocalGuard(s.withLogging(mux))))
 }
 
-// withToken requires the session cookie or the bootstrap header when a token
+// withToken requires the session cookie or the bootstrap token when a token
 // is configured. The first accepted request stores the token in an HttpOnly
-// cookie; the comparison is constant time.
+// cookie; the comparison is constant time. Loopback requests skip the check
+// only when SetLoopbackTrust was called, which the desktop does for its own
+// browser.
 func (s *Server) withToken(next http.Handler) http.Handler {
 	if s.token == "" {
 		return next
@@ -350,19 +399,49 @@ func (s *Server) withToken(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if tokenEqual(r.Header.Get(tokenHeader), s.token) {
-			http.SetCookie(w, &http.Cookie{ // #nosec G124 -- loopback HTTP; HttpOnly and SameSite are set
-				Name:     sessionCookie,
-				Value:    s.token,
-				Path:     "/",
-				HttpOnly: true,
-				SameSite: http.SameSiteStrictMode,
-			})
+		if s.trustLoopback && remoteIsLoopback(r.RemoteAddr) {
 			next.ServeHTTP(w, r)
+			return
+		}
+		if tokenEqual(r.Header.Get(tokenHeader), s.token) {
+			setSessionCookie(w, s.token)
+			next.ServeHTTP(w, r)
+			return
+		}
+		if tokenEqual(r.URL.Query().Get("token"), s.token) {
+			setSessionCookie(w, s.token)
+			target := *r.URL
+			query := target.Query()
+			query.Del("token")
+			target.RawQuery = query.Encode()
+			http.Redirect(w, r, target.RequestURI(), http.StatusSeeOther)
 			return
 		}
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 	})
+}
+
+// setSessionCookie stores the session token for later requests. Secure is not
+// set because LAN mode uses plain HTTP; HttpOnly and SameSite still keep the
+// cookie away from page scripts and cross-site requests.
+func setSessionCookie(w http.ResponseWriter, token string) {
+	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- loopback or trusted-LAN HTTP; HttpOnly and SameSite are set
+		Name:     sessionCookie,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// remoteIsLoopback reports whether the TCP peer is this machine.
+func remoteIsLoopback(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 // tokenEqual compares two secrets without leaking the matching prefix length.
@@ -389,7 +468,7 @@ func (s *Server) withSecurity(next http.Handler) http.Handler {
 // prompt even though POST requests are already protected.
 func (s *Server) withLocalGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !localRequest(r) {
+		if !s.localRequest(r) {
 			writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 			return
 		}
@@ -431,9 +510,27 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 // renderers send it for a real same-origin navigation, while a form submitted
 // from a foreign page reports cross-site.
 func localRequest(r *http.Request) bool {
-	hostname, ok := localHostname(r.Host)
+	return requestAllowed(r, nil)
+}
+
+// localRequest accepts the loopback authorities plus every host registered
+// with AllowHost. The extra hosts exist only for LAN mode; without them the
+// check is identical to the loopback-only guard.
+func (s *Server) localRequest(r *http.Request) bool {
+	s.hostsMu.RLock()
+	defer s.hostsMu.RUnlock()
+	return requestAllowed(r, s.lanHosts)
+}
+
+func requestAllowed(r *http.Request, extra map[string]struct{}) bool {
+	hostname, ok := parseHostname(r.Host)
 	if !ok {
 		return false
+	}
+	if !isLoopbackHostname(hostname) {
+		if _, allowed := extra[hostname]; !allowed {
+			return false
+		}
 	}
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -450,20 +547,26 @@ func localRequest(r *http.Request) bool {
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return false
 	}
-	originHost, ok := localHostname(parsed.Host)
+	originHost, ok := parseHostname(parsed.Host)
 	if !ok || originHost != hostname {
 		return false
 	}
 	return true
 }
 
-// localHostname returns the lowercase hostname when it points at this machine.
-func localHostname(host string) (string, bool) {
+// parseHostname returns the lowercase hostname of a Host or Origin authority.
+func parseHostname(host string) (string, bool) {
 	if host == "" {
 		return "", false
 	}
 	hostname := host
-	if parsed, _, err := net.SplitHostPort(host); err == nil {
+	if parsed, port, err := net.SplitHostPort(host); err == nil {
+		if parsed == "" {
+			return "", false
+		}
+		if _, portErr := strconv.ParseUint(port, 10, 16); portErr != nil {
+			return "", false
+		}
 		hostname = parsed
 	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		hostname = strings.Trim(host, "[]")
@@ -474,12 +577,16 @@ func localHostname(host string) (string, bool) {
 		// "host:port" with a non-numeric port is not a valid authority.
 		return "", false
 	}
-	hostname = strings.ToLower(strings.TrimSuffix(hostname, "."))
+	return strings.ToLower(strings.TrimSuffix(hostname, ".")), true
+}
+
+// isLoopbackHostname reports whether the name addresses this machine.
+func isLoopbackHostname(hostname string) bool {
 	switch hostname {
 	case "127.0.0.1", "localhost", "::1":
-		return hostname, true
+		return true
 	default:
-		return "", false
+		return false
 	}
 }
 

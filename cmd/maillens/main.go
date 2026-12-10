@@ -8,12 +8,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	neturl "net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -42,6 +44,7 @@ func run() error {
 		force      = flag.Bool("force", false, "ignore the minimum interval")
 		noBrowser  = flag.Bool("no-browser", false, "do not open the digest page")
 		port       = flag.Int("port", 47821, "local HTTP port")
+		lanAddress = flag.String("lan-address", "", "listen on this LAN IP for phones and require a token; empty keeps loopback only")
 		install    = flag.Bool("install-autostart", false, "create the Startup shortcut")
 		remove     = flag.Bool("remove-autostart", false, "remove the Startup shortcut")
 		showVer    = flag.Bool("version", false, "print the build version and exit")
@@ -156,6 +159,24 @@ func run() error {
 	}
 
 	server := application.NewServer()
+	lanAddr := strings.TrimSpace(*lanAddress)
+	var lanToken string
+	if lanAddr != "" {
+		ip := net.ParseIP(lanAddr)
+		if ip == nil || ip.IsLoopback() {
+			return fmt.Errorf("--lan-address must be a non-loopback IP address, got %q", lanAddr)
+		}
+		token, tokenErr := loadLANToken(*configPath)
+		if tokenErr != nil {
+			return tokenErr
+		}
+		if hostErr := server.AllowHost(lanAddr); hostErr != nil {
+			return hostErr
+		}
+		server.SetToken(token)
+		server.SetLoopbackTrust(true)
+		lanToken = token
+	}
 	listener, err := server.Listen(*port)
 	if err != nil {
 		application.Log(err.Error())
@@ -167,9 +188,26 @@ func run() error {
 		return err
 	}
 	actualPort := server.Port()
+	var lanListener net.Listener
+	if lanAddr != "" {
+		lanListener, err = server.ListenOn(net.JoinHostPort(lanAddr, strconv.Itoa(actualPort)))
+		if err != nil {
+			_ = listener.Close()
+			return err
+		}
+	}
 	application.SetPort(actualPort)
 	url := fmt.Sprintf("http://127.0.0.1:%d/", actualPort)
 	application.Log("serving " + url)
+	if lanToken != "" {
+		link := lanLink(lanAddr, actualPort, lanToken)
+		if path, writeErr := writeLANURL(*configPath, link); writeErr != nil {
+			application.Log("lan url: " + writeErr.Error())
+		} else {
+			application.Log(fmt.Sprintf("lan: http://%s/ (token in %s)", net.JoinHostPort(lanAddr, strconv.Itoa(actualPort)), path))
+		}
+		fmt.Println("В локальной сети:", link)
+	}
 	fmt.Println("Открыто:", url)
 
 	statePath := uistate.Path()
@@ -234,8 +272,11 @@ func run() error {
 	// the next run, so the configured interval is honoured exactly.
 	go schedule.Loop(loopCtx, application)
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() { errCh <- server.Serve(listener) }()
+	if lanListener != nil {
+		go func() { errCh <- server.Serve(lanListener) }()
+	}
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
@@ -257,6 +298,9 @@ func run() error {
 		runErr = err
 	}
 	_ = listener.Close()
+	if lanListener != nil {
+		_ = lanListener.Close()
+	}
 	return runErr
 }
 
