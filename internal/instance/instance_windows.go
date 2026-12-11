@@ -16,10 +16,10 @@ var (
 	procWaitForSingle                = kernel32.NewProc("WaitForSingleObject")
 	errorAlreadyExists syscall.Errno = 183
 
-	waitObject0    uintptr = 0
-	waitAbandoned  uintptr = 0x80
-	waitTimeout    uintptr = 0x102
-	waitFailed     uintptr = 0xFFFFFFFF
+	waitObject0   uintptr = 0
+	waitAbandoned uintptr = 0x80
+	waitTimeout   uintptr = 0x102
+	waitFailed    uintptr = 0xFFFFFFFF
 )
 
 // lockState holds the Windows mutex handle.

@@ -652,13 +652,13 @@ func (a *App) NewServer() *httpapi.Server {
 				Revision: result.Revision,
 			}, err
 		},
-		RunAsync:          a.RunAsync,
-		RunActiveAccount:  a.RunActiveAccount,
-		Selfcheck:         a.Selfcheck,
-		Favicon:           web.FaviconSVG,
-		CSS:               func() string { return web.CSS() },
-		Now:               a.now,
-		Location:          a.Location,
-		Logger:            a.Log,
+		RunAsync:         a.RunAsync,
+		RunActiveAccount: a.RunActiveAccount,
+		Selfcheck:        a.Selfcheck,
+		Favicon:          web.FaviconSVG,
+		CSS:              func() string { return web.CSS() },
+		Now:              a.now,
+		Location:         a.Location,
+		Logger:           a.Log,
 	})
 }

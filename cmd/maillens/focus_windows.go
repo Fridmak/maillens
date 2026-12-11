@@ -127,7 +127,7 @@ func installScheduledTask(configPath string) error {
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	for _, task := range []struct {
-		name  string
+		name   string
 		unlock bool
 	}{
 		{autostart.TaskName, false},
