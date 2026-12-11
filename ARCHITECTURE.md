@@ -1,7 +1,7 @@
 ﻿# MailLens Go — архитектура
 
 Порт Python-версии MailLens на Go. Стандартная библиотека и `modernc.org/sqlite` (чистый Go, без cgo).
-Модуль: `github.com/Fridmak/maillens`. Go 1.27.4.
+Модуль: `github.com/Fridmak/maillens`. Go 1.27.5.
 
 ## Правила
 

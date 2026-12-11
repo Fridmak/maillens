@@ -4,7 +4,10 @@
 // launcher relies on it to serialize two quick clicks before a window exists.
 package instance
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 // Lock represents a held single-instance lock.
 type Lock struct {
@@ -27,7 +30,14 @@ func Acquire(name string) (*Lock, bool, error) {
 // needs between two quick clicks. A timeout reports acquired=false without
 // an error, so callers can fall back to their unlocked path.
 func AcquireWait(name string, timeout time.Duration) (*Lock, bool, error) {
-	return acquireWait(name, uint32(timeout.Milliseconds()))
+	ms := timeout.Milliseconds()
+	if ms < 0 {
+		ms = 0
+	}
+	if ms > math.MaxUint32 {
+		ms = math.MaxUint32
+	}
+	return acquireWait(name, uint32(ms))
 }
 
 // Release frees the lock. A nil lock is a no-op.

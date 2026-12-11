@@ -39,7 +39,6 @@ type depsFixture struct {
 	modelsErr        error
 	modelsCalls      int
 	markUID          string
-	markAccountID    string
 	runCalls         int
 	runForce         bool
 	runBusy          bool
@@ -48,7 +47,6 @@ type depsFixture struct {
 	selfcheckLLM     bool
 	digestValue      domain.Digest
 	digestErr        error
-	markErr          error
 	markResult       digest.MarkResult
 	markManyCalls    int
 	markManyErr      error
