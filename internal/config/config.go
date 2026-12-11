@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -325,6 +327,32 @@ func AccountID(email string) string {
 
 // MaxDailyTokens bounds the configurable token cap.
 const MaxDailyTokens = 10000000
+
+// DefaultPath returns the standard per-user config location:
+//
+//   - Windows: %LOCALAPPDATA%\MailLens\config.json
+//   - other platforms: $XDG_CONFIG_HOME/MailLens/config.json (os.UserConfigDir)
+//
+// A flag-less launch uses it, so a downloaded executable keeps its config and
+// data in the per-user app folder instead of depending on the folder it was
+// copied into.
+func DefaultPath() string {
+	return filepath.Join(userConfigBase(), "MailLens", "config.json")
+}
+
+// userConfigBase returns the per-user config root for the current platform.
+func userConfigBase() string {
+	if runtime.GOOS == "windows" {
+		if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+			return local
+		}
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(dir) == "" {
+		return "."
+	}
+	return dir
+}
 
 // Load reads config.json and fills absent fields with defaults.
 //

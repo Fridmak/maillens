@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Fridmak/maillens/internal/app"
+	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/httpapi"
 	"github.com/Fridmak/maillens/internal/instance"
 	"github.com/Fridmak/maillens/internal/platform"
@@ -38,7 +39,7 @@ func main() {
 
 func run() error {
 	var (
-		configPath = flag.String("config", "config.json", "path to config.json")
+		configPath = flag.String("config", "", "path to config.json (empty: standard per-user location, created on first run)")
 		once       = flag.Bool("once", false, "run one digest pass and exit")
 		dryRun     = flag.Bool("dry-run", false, "classify locally and write digest.dryrun.*")
 		force      = flag.Bool("force", false, "ignore the minimum interval")
@@ -77,7 +78,11 @@ func run() error {
 			return nil
 		}
 	}
-	if err := registerProtocol(*configPath); err != nil {
+	cfgPath, fresh, err := resolveConfigPath(*configPath)
+	if err != nil {
+		return err
+	}
+	if err := registerProtocol(cfgPath); err != nil {
 		fmt.Fprintln(os.Stderr, "maillens: register protocol:", err)
 	}
 
@@ -104,7 +109,11 @@ func run() error {
 	}
 	defer lock.Release()
 
-	application, err := app.Build(*configPath, app.WithVersion(version))
+	buildOpts := []app.Option{app.WithVersion(version)}
+	if fresh || configNeedsSetup(cfgPath) {
+		buildOpts = append(buildOpts, app.WithLenientConfig())
+	}
+	application, err := app.Build(cfgPath, buildOpts...)
 	if err != nil {
 		return err
 	}
@@ -115,7 +124,7 @@ func run() error {
 		if err := installAutostart(application); err != nil {
 			return err
 		}
-		if err := installScheduledTask(*configPath); err != nil {
+		if err := installScheduledTask(cfgPath); err != nil {
 			fmt.Fprintln(os.Stderr, "maillens: scheduled task:", err)
 			fmt.Println("Автозапуск установлен, задача Планировщика не создана.")
 			return nil
@@ -172,7 +181,7 @@ func run() error {
 		if ip == nil || ip.IsLoopback() {
 			return fmt.Errorf("--lan-address must be a non-loopback IP address, got %q", lanAddr)
 		}
-		token, tokenErr := loadLANToken(*configPath)
+		token, tokenErr := loadLANToken(cfgPath)
 		if tokenErr != nil {
 			return tokenErr
 		}
@@ -207,7 +216,7 @@ func run() error {
 	application.Log("serving " + url)
 	if lanToken != "" {
 		link := lanLink(lanAddr, actualPort, lanToken)
-		if path, writeErr := writeLANURL(*configPath, link); writeErr != nil {
+		if path, writeErr := writeLANURL(cfgPath, link); writeErr != nil {
 			application.Log("lan url: " + writeErr.Error())
 		} else {
 			application.Log(fmt.Sprintf("lan: http://%s/ (token in %s)", net.JoinHostPort(lanAddr, strconv.Itoa(actualPort)), path))
@@ -221,7 +230,7 @@ func run() error {
 	if writeErr := uistate.Write(statePath, uistate.State{
 		BaseURL: url,
 		PID:     os.Getpid(),
-		Config:  *configPath,
+		Config:  cfgPath,
 		Exe:     executable,
 		Version: version,
 	}); writeErr != nil {
@@ -372,6 +381,48 @@ func focusTarget(args []string) string {
 		}
 	}
 	return ""
+}
+
+// resolveConfigPath returns the effective config location and whether the
+// file was just created from defaults.
+//
+// An explicit --config keeps the historical behavior: the file must exist,
+// so a typoed path fails loudly instead of silently starting fresh. Without
+// the flag the standard per-user location is used and a missing file is
+// created from defaults, so a downloaded executable starts as a fresh
+// install instead of exiting with a read error.
+func resolveConfigPath(flagValue string) (string, bool, error) {
+	if strings.TrimSpace(flagValue) != "" {
+		return flagValue, false, nil
+	}
+	path := config.DefaultPath()
+	if _, err := os.Stat(path); err == nil {
+		return path, false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", false, fmt.Errorf("maillens: stat config %s: %w", path, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return "", false, fmt.Errorf("maillens: create config dir: %w", err)
+	}
+	if err := config.Save(path, config.Default()); err != nil {
+		return "", false, fmt.Errorf("maillens: create default config: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "maillens: created default config at %s\n", path)
+	return path, true, nil
+}
+
+// configNeedsSetup reports whether the loaded config has no mailbox yet.
+//
+// A fresh install (or an existing default file the user has not filled in)
+// must open the settings page instead of failing strict validation on the
+// empty address, mirroring the mobile app's lenient startup.
+func configNeedsSetup(path string) bool {
+	cfg, err := config.Load(path)
+	if err != nil {
+		return false
+	}
+	_, hasActive := cfg.Active()
+	return !hasActive
 }
 
 // resolveBaseURL prefers the address published by the running server.

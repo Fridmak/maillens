@@ -5,11 +5,26 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/Fridmak/maillens/internal/llmprovider"
 )
+
+func TestDefaultPath(t *testing.T) {
+	base := t.TempDir()
+	local := filepath.Join(base, "LocalAppData")
+	t.Setenv("LOCALAPPDATA", local)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg"))
+	got := DefaultPath()
+	if !strings.HasSuffix(got, filepath.Join("MailLens", "config.json")) {
+		t.Fatalf("DefaultPath() = %q, want .../MailLens/config.json", got)
+	}
+	if runtime.GOOS == "windows" && got != filepath.Join(local, "MailLens", "config.json") {
+		t.Fatalf("windows DefaultPath() = %q, want %q", got, filepath.Join(local, "MailLens", "config.json"))
+	}
+}
 
 func TestDefault(t *testing.T) {
 	cfg := Default()
