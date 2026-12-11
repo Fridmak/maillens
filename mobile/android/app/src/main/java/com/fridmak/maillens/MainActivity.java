@@ -96,8 +96,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        applySystemBars(isNightMode());
+        // showMessage installs the content view first: the decor view (and
+        // its insets controller) does not exist before setContentView.
         showMessage("Запуск MailLens…");
+        applySystemBars(isNightMode());
         requestNotificationPermission();
         rememberIntent(getIntent());
     }
@@ -264,18 +266,23 @@ public final class MainActivity extends Activity {
         window.setNavigationBarColor(bar);
         int lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                 | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            WindowInsetsController controller = window.getInsetsController();
-            if (controller != null) {
-                controller.setSystemBarsAppearance(dark ? 0 : lightBars, lightBars);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowInsetsController controller = window.getInsetsController();
+                if (controller != null) {
+                    controller.setSystemBarsAppearance(dark ? 0 : lightBars, lightBars);
+                }
+            } else {
+                View decor = window.getDecorView();
+                int flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                        | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                decor.setSystemUiVisibility(dark
+                        ? decor.getSystemUiVisibility() & ~flags
+                        : decor.getSystemUiVisibility() | flags);
             }
-        } else {
-            View decor = window.getDecorView();
-            int flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                    | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            decor.setSystemUiVisibility(dark
-                    ? decor.getSystemUiVisibility() & ~flags
-                    : decor.getSystemUiVisibility() | flags);
+        } catch (RuntimeException ignored) {
+            // Bar coloring is cosmetic; never let it take the activity down
+            // (getInsetsController can NPE before the decor view exists).
         }
     }
 
