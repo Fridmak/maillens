@@ -43,8 +43,9 @@ type rawItem struct {
 // domain.ParseImportance. The summary is collapsed to one line of at most 220
 // characters, ends on a sentence boundary when one occurs after position 120,
 // and falls back to the message subject when empty. The action is collapsed to
-// one line of at most 120 characters. The UID, MessageID, From, Subject, Date
-// and Link fields are copied from the message with the matching index.
+// one line of at most 120 characters. The UID, MessageID, GmailID, From,
+// Subject, Date and Link fields are copied from the message with the matching
+// index.
 //
 // ParseItems returns an error when the answer is not a JSON array or its index
 // set does not match the messages.
@@ -95,6 +96,7 @@ func ParseItems(content string, messages []domain.Message) ([]domain.Item, error
 			Index:      position + 1,
 			UID:        message.UID,
 			MessageID:  message.MessageID,
+			GmailID:    message.GmailID,
 			Category:   domain.ParseCategory(parsed.Category),
 			Importance: domain.ParseImportance(parsed.Importance),
 			Summary:    clampSummary(summary),

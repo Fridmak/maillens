@@ -12,9 +12,14 @@ import (
 	"time"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/gmail"
 	"github.com/Fridmak/maillens/internal/journal"
 	"github.com/Fridmak/maillens/internal/timewindow"
 )
+
+// gmailBackfillLimit bounds one backfill batch of stored UIDs. A digest run
+// upgrades at most this many old records, and the next run continues.
+const gmailBackfillLimit = 500
 
 // fetch opens the mailbox, synchronizes UIDVALIDITY and returns unprocessed
 // messages together with the number of letters still waiting for the next run.
@@ -35,54 +40,55 @@ import (
 // beyond the per-run limit stay pending because they were not handled.
 func (s *Service) fetch(
 	ctx context.Context, opts RunOptions, journalStore journal.Journal, window timewindow.Window,
-) (messages []domain.Message, uidValidity string, pending int, validityChanged bool, err error) {
+	known []domain.Item,
+) (messages []domain.Message, refs map[string]gmail.Ref, uidValidity string, pending int, validityChanged bool, err error) {
 	if err := ctx.Err(); err != nil {
-		return nil, "", 0, false, err
+		return nil, nil, "", 0, false, err
 	}
 	if s.deps.Mailboxes == nil {
-		return nil, "", 0, false, errors.New("digest: mailbox factory is not configured")
+		return nil, nil, "", 0, false, errors.New("digest: mailbox factory is not configured")
 	}
 	storedValidity, err := journalStore.UIDValidity(ctx)
 	if err != nil {
-		return nil, "", 0, false, fmt.Errorf("digest: read uidvalidity: %w", err)
+		return nil, nil, "", 0, false, fmt.Errorf("digest: read uidvalidity: %w", err)
 	}
 
 	mailbox, err := s.deps.Mailboxes(ctx)
 	if err != nil {
-		return nil, "", 0, false, fmt.Errorf("digest: open mailbox: %w", err)
+		return nil, nil, "", 0, false, fmt.Errorf("digest: open mailbox: %w", err)
 	}
 	defer mailbox.Close()
 
 	uidValidity, err = mailbox.SelectINBOX(ctx)
 	if err != nil {
-		return nil, "", 0, false, fmt.Errorf("digest: select inbox: %w", err)
+		return nil, nil, "", 0, false, fmt.Errorf("digest: select inbox: %w", err)
 	}
 	validityChanged = storedValidity != "" && uidValidity != "" && storedValidity != uidValidity
 	if uidValidity != "" && !opts.DryRun {
 		if validityChanged {
 			if err := journalStore.Reset(ctx); err != nil {
-				return nil, "", 0, false, fmt.Errorf("digest: reset journal: %w", err)
+				return nil, nil, "", 0, false, fmt.Errorf("digest: reset journal: %w", err)
 			}
 			// The cards on disk belong to the old UID space. Drop them before
 			// any search so a failed run cannot leave them for the next run,
 			// which would no longer see the validity change and would merge
 			// stale cards into the new digest.
 			if err := s.invalidateDigest(opts.Paths.DigestJSON); err != nil {
-				return nil, "", 0, false, err
+				return nil, nil, "", 0, false, err
 			}
 		}
 		if err := journalStore.SetUIDValidity(ctx, uidValidity); err != nil {
-			return nil, "", 0, false, fmt.Errorf("digest: store uidvalidity: %w", err)
+			return nil, nil, "", 0, false, fmt.Errorf("digest: store uidvalidity: %w", err)
 		}
 	}
 
 	seenUIDs, err := journalStore.SeenUIDs(ctx)
 	if err != nil {
-		return nil, "", 0, false, fmt.Errorf("digest: seen uids: %w", err)
+		return nil, nil, "", 0, false, fmt.Errorf("digest: seen uids: %w", err)
 	}
 	seenIDs, err := journalStore.SeenMessageIDs(ctx)
 	if err != nil {
-		return nil, "", 0, false, fmt.Errorf("digest: seen message ids: %w", err)
+		return nil, nil, "", 0, false, fmt.Errorf("digest: seen message ids: %w", err)
 	}
 	seenIDs = canonicalMessageIDs(seenIDs)
 
@@ -92,7 +98,7 @@ func (s *Service) fetch(
 	}
 	uids, err := mailbox.SearchUnseenSince(ctx, since)
 	if err != nil {
-		return nil, "", 0, false, fmt.Errorf("digest: search: %w", err)
+		return nil, nil, "", 0, false, fmt.Errorf("digest: search: %w", err)
 	}
 	// Newest first: UIDs grow with arrival order, and the per-run limit must
 	// cover fresh mail before older backlog.
@@ -133,7 +139,86 @@ func (s *Service) fetch(
 		local[uid] = true
 		messages = append(messages, message)
 	}
-	return messages, uidValidity, pending, validityChanged, nil
+	refs = s.backfillGmailIDs(ctx, mailbox, journalStore, known)
+	return messages, refs, uidValidity, pending, validityChanged, nil
+}
+
+// backfillGmailIDs resolves the Gmail identifier of stored messages that were
+// journaled before MailLens kept one.
+//
+// Only mailboxes with the GmailResolver capability can answer; a plain IMAP
+// server simply keeps its search links. A network failure is logged and
+// ignored: the digest must still be produced, the old links stay, and the next
+// run retries.
+func (s *Service) backfillGmailIDs(
+	ctx context.Context, mailbox Mailbox, journalStore journal.Journal, known []domain.Item,
+) map[string]gmail.Ref {
+	resolver, ok := mailbox.(GmailResolver)
+	if !ok {
+		return nil
+	}
+	missing, err := journalStore.MissingGmailIDs(ctx, gmailBackfillLimit)
+	if err != nil {
+		s.deps.Logger(fmt.Sprintf("digest: read missing gmail ids: %v", err))
+		return nil
+	}
+	seen := make(map[string]bool, len(missing)+len(known))
+	uids := make([]string, 0, len(missing)+len(known))
+	add := func(uid string) {
+		uid = strings.TrimSpace(uid)
+		if uid == "" || seen[uid] {
+			return
+		}
+		seen[uid] = true
+		uids = append(uids, uid)
+	}
+	for _, uid := range missing {
+		add(uid)
+	}
+	for _, item := range known {
+		if strings.TrimSpace(item.GmailID) == "" {
+			add(item.UID)
+		}
+	}
+	if len(uids) == 0 {
+		return nil
+	}
+	refs, err := resolver.GmailRefs(ctx, uids)
+	if err != nil {
+		// Some batches may have resolved before the failure; keep their
+		// links and let the next run retry the rest.
+		s.deps.Logger(fmt.Sprintf("digest: resolve gmail ids: %v", err))
+	}
+	if len(refs) > 0 {
+		if err := journalStore.SetGmailIDs(ctx, refs); err != nil {
+			// The resolved links are still useful for this run; the next run
+			// retries the write because the stored rows stay empty.
+			s.deps.Logger(fmt.Sprintf("digest: store gmail ids: %v", err))
+		}
+	}
+	return refs
+}
+
+// applyGmailRefs replaces the search links of stored cards with direct ones.
+//
+// Cards already carrying a Gmail identifier are left alone: the digest keeps
+// the identifier it was built with, even when the mailbox later returns a
+// different value.
+func applyGmailRefs(items []domain.Item, refs map[string]gmail.Ref) {
+	if len(refs) == 0 {
+		return
+	}
+	for i := range items {
+		if strings.TrimSpace(items[i].GmailID) != "" {
+			continue
+		}
+		ref, ok := refs[items[i].UID]
+		if !ok {
+			continue
+		}
+		items[i].GmailID = ref.ID
+		items[i].Link = ref.Link
+	}
 }
 
 // canonicalMessageIDs maps a journal Message-ID set into its canonical form.
@@ -179,15 +264,16 @@ func (s *Service) history(
 		if item.UID != "" {
 			uids[item.UID] = true
 		}
-		if item.MessageID != "" {
-			ids[item.MessageID] = true
+		if canonical := journal.NormalizeMessageID(item.MessageID); canonical != "" {
+			ids[canonical] = true
 		}
 	}
 	filtered := make([]domain.HistoryEntry, 0, len(entries))
 	for _, entry := range entries {
-		if uids[entry.UID] || (entry.MessageID != "" && ids[entry.MessageID]) {
+		if uids[entry.UID] || ids[journal.NormalizeMessageID(entry.MessageID)] {
 			continue
 		}
+		entry.Search = gmail.SearchQuery(entry.MessageID, entry.Subject, entry.From)
 		filtered = append(filtered, entry)
 	}
 	sort.SliceStable(filtered, func(i, j int) bool {
@@ -290,7 +376,7 @@ func (s *Service) recordUsage(paths Paths, count int, source, model string, toke
 		return fmt.Errorf("digest: write usage: %w", err)
 	}
 	if paths.UsageLog != "" {
-		line, _ := json.Marshal(map[string]any{
+		line, err := json.Marshal(map[string]any{
 			"time":     now.Format(time.RFC3339),
 			"model":    model,
 			"messages": count,
@@ -298,10 +384,19 @@ func (s *Service) recordUsage(paths Paths, count int, source, model string, toke
 			"tokens":   tokens,
 			"cost":     cost,
 		})
+		if err != nil {
+			return fmt.Errorf("digest: encode usage log line: %w", err)
+		}
 		file, err := os.OpenFile(paths.UsageLog, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-		if err == nil {
-			_, _ = file.Write(append(line, '\n'))
+		if err != nil {
+			return fmt.Errorf("digest: append usage log: %w", err)
+		}
+		if _, err := file.Write(append(line, '\n')); err != nil {
 			_ = file.Close()
+			return fmt.Errorf("digest: append usage log: %w", err)
+		}
+		if err := file.Close(); err != nil {
+			return fmt.Errorf("digest: close usage log: %w", err)
 		}
 	}
 	return nil

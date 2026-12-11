@@ -16,7 +16,6 @@ import (
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/digest"
 	"github.com/Fridmak/maillens/internal/domain"
-	"github.com/Fridmak/maillens/internal/httpapi"
 	"github.com/Fridmak/maillens/internal/llm"
 	"github.com/Fridmak/maillens/internal/llmprovider"
 	"github.com/Fridmak/maillens/internal/secrets"
@@ -267,7 +266,7 @@ func TestRunOnceBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Remove(lock)
-	if _, err := f.app.RunOnce(context.Background(), false, true); !errors.Is(err, httpapi.ErrBusy) {
+	if _, err := f.app.RunOnce(context.Background(), false, true); !errors.Is(err, domain.ErrBusy) {
 		t.Fatalf("expected ErrBusy, got %v", err)
 	}
 }
@@ -489,14 +488,14 @@ func TestMarkReadThroughApp(t *testing.T) {
 	if err := os.WriteFile(f.app.Paths().DigestJSON, payload, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.app.MarkRead("", "42"); err != nil {
+	if _, err := f.app.MarkRead(context.Background(), "", "42"); err != nil {
 		t.Fatalf("mark: %v", err)
 	}
-	second, err := f.app.MarkRead("", "42")
+	second, err := f.app.MarkRead(context.Background(), "", "42")
 	if err != nil || second.Already == 0 {
 		t.Fatalf("second mark: %+v err=%v", second, err)
 	}
-	if _, err := f.app.MarkRead("", "404"); !errors.Is(err, os.ErrNotExist) {
+	if _, err := f.app.MarkRead(context.Background(), "", "404"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected not found, got %v", err)
 	}
 }
@@ -890,7 +889,7 @@ func TestRunAsyncWhileActive(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.Remove(f.app.activeRuntime().lockPath)
-	if err := f.app.RunAsync(false); !errors.Is(err, httpapi.ErrBusy) {
+	if err := f.app.RunAsync(false); !errors.Is(err, domain.ErrBusy) {
 		t.Fatalf("expected busy, got %v", err)
 	}
 }

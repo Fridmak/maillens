@@ -54,7 +54,7 @@ func writeJSON(writer http.ResponseWriter, body string) {
 }
 
 func TestNewDefaults(t *testing.T) {
-	client := New(Options{})
+	client := New(Options{APIKey: "test"})
 	if client.model != defaultModel {
 		t.Fatalf("model = %q, want %q", client.model, defaultModel)
 	}
@@ -228,7 +228,7 @@ func TestCompleteRetriesEmptyAnswer(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := New(Options{BaseURL: server.URL, Model: "m", MaxTokens: 100, Timeout: 5 * time.Second})
+	client := New(Options{APIKey: "test", BaseURL: server.URL, Model: "m", MaxTokens: 100, Timeout: 5 * time.Second})
 	result, err := client.Complete(context.Background(), "prompt")
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
@@ -274,7 +274,7 @@ func TestCompleteRetriesTruncatedAnswer(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := New(Options{BaseURL: server.URL, Model: "m", MaxTokens: 50, Timeout: 5 * time.Second})
+	client := New(Options{APIKey: "test", BaseURL: server.URL, Model: "m", MaxTokens: 50, Timeout: 5 * time.Second})
 	result, err := client.Complete(context.Background(), "prompt")
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
@@ -308,7 +308,7 @@ func TestCompleteRetryStaysInsideCap(t *testing.T) {
 	defer server.Close()
 
 	client := New(Options{
-		BaseURL: server.URL, Model: "free", MaxTokens: 1500, MaxTokensCap: 1500,
+		BaseURL: server.URL, Model: "free", APIKey: "test", MaxTokens: 1500, MaxTokensCap: 1500,
 		Timeout: 5 * time.Second,
 	})
 	if _, err := client.Complete(context.Background(), "prompt"); err == nil {
@@ -337,7 +337,7 @@ func TestCompleteRetryUsesTheCapNotDouble(t *testing.T) {
 	defer server.Close()
 
 	client := New(Options{
-		BaseURL: server.URL, Model: "m", MaxTokens: 1500, MaxTokensCap: 2000,
+		BaseURL: server.URL, Model: "m", APIKey: "test", MaxTokens: 1500, MaxTokensCap: 2000,
 		Timeout: 5 * time.Second,
 	})
 	_, _ = client.Complete(context.Background(), "prompt")
@@ -360,7 +360,7 @@ func TestCompletePacesEveryAttempt(t *testing.T) {
 	defer server.Close()
 
 	client := New(Options{
-		BaseURL: server.URL, Model: "m", Timeout: 5 * time.Second,
+		BaseURL: server.URL, Model: "m", APIKey: "test", Timeout: 5 * time.Second,
 		MinInterval: 100 * time.Millisecond,
 	})
 	if _, err := client.Complete(context.Background(), "prompt"); err == nil {
@@ -383,7 +383,7 @@ func TestCompleteRateLimited(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := New(Options{BaseURL: server.URL, Model: "m", Timeout: 5 * time.Second})
+	client := New(Options{APIKey: "test", BaseURL: server.URL, Model: "m", Timeout: 5 * time.Second})
 	_, err := client.Complete(context.Background(), "prompt")
 	if !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("error = %v, want ErrRateLimited", err)
@@ -400,7 +400,7 @@ func TestCompletePaymentRequiredIsRateLimited(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := New(Options{BaseURL: server.URL, Model: "m", Timeout: 5 * time.Second})
+	client := New(Options{APIKey: "test", BaseURL: server.URL, Model: "m", Timeout: 5 * time.Second})
 	if _, err := client.Complete(context.Background(), "prompt"); !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("error = %v, want ErrRateLimited", err)
 	}
@@ -416,7 +416,7 @@ func TestCompleteBeforeRequestHook(t *testing.T) {
 
 	stop := errors.New("quota")
 	client := New(Options{
-		BaseURL: server.URL, Model: "m", Timeout: 5 * time.Second,
+		BaseURL: server.URL, Model: "m", APIKey: "test", Timeout: 5 * time.Second,
 		BeforeRequest: func(context.Context) error { return stop },
 	})
 	_, err := client.Complete(context.Background(), "prompt")
@@ -438,7 +438,7 @@ func TestCompleteEmptyAnswerTwice(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := New(Options{BaseURL: server.URL, Timeout: 5 * time.Second})
+	client := New(Options{APIKey: "test", BaseURL: server.URL, Timeout: 5 * time.Second})
 	_, err := client.Complete(context.Background(), "prompt")
 	if err == nil || !strings.Contains(err.Error(), "empty completion after retry") {
 		t.Fatalf("error = %v", err)
@@ -456,7 +456,7 @@ func TestCompleteTruncatedTwice(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := New(Options{BaseURL: server.URL, Timeout: 5 * time.Second})
+	client := New(Options{APIKey: "test", BaseURL: server.URL, Timeout: 5 * time.Second})
 	_, err := client.Complete(context.Background(), "prompt")
 	if err == nil || !strings.Contains(err.Error(), "still truncated after retry") {
 		t.Fatalf("error = %v", err)
@@ -471,7 +471,7 @@ func TestCompleteHTTPError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := New(Options{BaseURL: server.URL, Timeout: 5 * time.Second})
+	client := New(Options{APIKey: "test", BaseURL: server.URL, Timeout: 5 * time.Second})
 	_, err := client.Complete(context.Background(), "prompt")
 	if err == nil {
 		t.Fatal("expected an error")
@@ -494,7 +494,7 @@ func TestCompleteHTTPErrorWithoutBody(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := New(Options{BaseURL: server.URL, Timeout: 5 * time.Second})
+	client := New(Options{APIKey: "test", BaseURL: server.URL, Timeout: 5 * time.Second})
 	_, err := client.Complete(context.Background(), "prompt")
 	if err == nil || !strings.Contains(err.Error(), "502 Bad Gateway") {
 		t.Fatalf("error = %v", err)
@@ -507,7 +507,7 @@ func TestCompleteBrokenJSON(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := New(Options{BaseURL: server.URL, Timeout: 5 * time.Second})
+	client := New(Options{APIKey: "test", BaseURL: server.URL, Timeout: 5 * time.Second})
 	_, err := client.Complete(context.Background(), "prompt")
 	if err == nil || !strings.Contains(err.Error(), "decode response") {
 		t.Fatalf("error = %v", err)
@@ -535,7 +535,7 @@ func TestCompleteRetryThenHTTPErrorKeepsUsage(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := New(Options{BaseURL: server.URL, Timeout: 5 * time.Second})
+	client := New(Options{APIKey: "test", BaseURL: server.URL, Timeout: 5 * time.Second})
 	result, err := client.Complete(context.Background(), "prompt")
 	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("error = %v", err)
@@ -554,7 +554,7 @@ func TestCompleteFallsBackToConfiguredModel(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := New(Options{BaseURL: server.URL, Model: "configured", Timeout: 5 * time.Second})
+	client := New(Options{APIKey: "test", BaseURL: server.URL, Model: "configured", Timeout: 5 * time.Second})
 	result, err := client.Complete(context.Background(), "prompt")
 	if err != nil {
 		t.Fatalf("Complete: %v", err)

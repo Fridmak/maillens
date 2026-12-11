@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Fridmak/maillens/internal/digest"
+	"github.com/Fridmak/maillens/internal/domain"
 )
 
 type markPayload struct {
@@ -22,26 +22,16 @@ type markPayload struct {
 }
 
 // accountRunActive reports a run of the requested mailbox.
-//
-// The fallback to RunActive keeps partial test wiring working; a full server
-// always injects RunActiveAccount so marking one mailbox is not blocked by a
-// run of another one.
 func (s *Server) accountRunActive(accountID string) bool {
-	if s.deps.RunActiveAccount != nil {
-		return s.deps.RunActiveAccount(accountID)
-	}
-	if s.deps.RunActive != nil {
-		return s.deps.RunActive()
-	}
-	return false
+	return s.deps.RunActiveAccount(accountID)
 }
 
 func (s *Server) handleMark(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
-	if s.deps.MarkManyRead == nil && s.deps.MarkRead == nil {
+	if s.deps.MarkManyRead == nil {
 		writeJSON(w, map[string]string{"status": "mark is not configured"}, http.StatusNotImplemented)
 		return
 	}
@@ -58,29 +48,23 @@ func (s *Server) handleMark(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "busy"}, http.StatusConflict)
 		return
 	}
-	var result digest.MarkResult
-	if s.deps.MarkManyRead != nil {
-		// A single card goes through the same request shape as "Прочитать
-		// все", so the revision and window rules cannot drift apart.
-		result, err = s.deps.MarkManyRead(payload.AccountID, digest.MarkRequest{
-			UIDs:     []string{payload.UID},
-			Revision: payload.Revision,
-		})
-	} else {
-		// Older wiring has no revision-aware callback; keep it usable for
-		// pages that do not send a revision.
-		result, err = s.deps.MarkRead(payload.AccountID, payload.UID)
-	}
+	var result MarkResult
+	// A single card goes through the same request shape as "Прочитать
+	// все", so the revision and window rules cannot drift apart.
+	result, err = s.deps.MarkManyRead(r.Context(), payload.AccountID, MarkRequest{
+		UIDs:     []string{payload.UID},
+		Revision: payload.Revision,
+	})
 	if err != nil {
 		if errors.Is(err, ErrAccountNotFound) || errors.Is(err, os.ErrNotExist) {
 			writeJSON(w, map[string]string{"status": "not found"}, http.StatusNotFound)
 			return
 		}
-		if errors.Is(err, digest.ErrStaleRevision) {
+		if errors.Is(err, domain.ErrStaleRevision) {
 			writeJSON(w, map[string]string{"status": "stale"}, http.StatusConflict)
 			return
 		}
-		if errors.Is(err, digest.ErrStaleUIDValidity) {
+		if errors.Is(err, domain.ErrStaleUIDValidity) {
 			writeJSON(w, map[string]string{"status": "stale-validity"}, http.StatusConflict)
 			return
 		}
@@ -99,7 +83,7 @@ func (s *Server) handleMark(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMarkAll(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
@@ -130,7 +114,7 @@ func (s *Server) handleMarkAll(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "busy"}, http.StatusConflict)
 		return
 	}
-	result, err := s.deps.MarkManyRead(payload.AccountID, digest.MarkRequest{
+	result, err := s.deps.MarkManyRead(r.Context(), payload.AccountID, MarkRequest{
 		UIDs:     uids,
 		Revision: payload.Revision,
 	})
@@ -139,11 +123,11 @@ func (s *Server) handleMarkAll(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]string{"status": "not found"}, http.StatusNotFound)
 			return
 		}
-		if errors.Is(err, digest.ErrStaleRevision) {
+		if errors.Is(err, domain.ErrStaleRevision) {
 			writeJSON(w, map[string]string{"status": "stale"}, http.StatusConflict)
 			return
 		}
-		if errors.Is(err, digest.ErrStaleUIDValidity) {
+		if errors.Is(err, domain.ErrStaleUIDValidity) {
 			writeJSON(w, map[string]string{"status": "stale-validity"}, http.StatusConflict)
 			return
 		}
@@ -184,11 +168,11 @@ func normalizeUIDs(raw []string) []string {
 }
 
 func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
-	if s.deps.RunActive != nil && s.deps.RunActive() {
+	if s.deps.RunActiveAccount("") {
 		writeJSON(w, map[string]string{"status": "busy"}, http.StatusConflict)
 		return
 	}

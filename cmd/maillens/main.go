@@ -81,22 +81,28 @@ func run() error {
 		fmt.Fprintln(os.Stderr, "maillens: register protocol:", err)
 	}
 
-	if !*install && !*remove {
-		lock, acquired, lockErr := instance.Acquire(`Local\MailLens.Server`)
-		if lockErr != nil {
-			return lockErr
-		}
-		if !acquired {
-			if *once {
-				// The server owns config.json and the account journals; a
-				// second process would overwrite both.
-				fmt.Println("MailLens уже запущен: одновременный сбор пропущен.")
-				return nil
-			}
-			return handleExistingInstance(*port, target)
-		}
-		defer lock.Release()
+	lock, acquired, lockErr := instance.Acquire(`Local\MailLens.Server`)
+	if lockErr != nil {
+		return lockErr
 	}
+	if !acquired {
+		switch {
+		case *once:
+			// The server owns config.json and the account journals; a
+			// second process would overwrite both.
+			fmt.Println("MailLens уже запущен: одновременный сбор пропущен.")
+			return nil
+		case *install || *remove:
+			fmt.Println("MailLens уже запущен: сначала закройте работающий экземпляр.")
+			return nil
+		case *background && !*openOnly:
+			// Unlock trigger: the server already runs. Stay silent instead
+			// of raising its window over the lock screen.
+			return nil
+		}
+		return handleExistingInstance(*port, target)
+	}
+	defer lock.Release()
 
 	application, err := app.Build(*configPath, app.WithVersion(version))
 	if err != nil {
@@ -111,7 +117,7 @@ func run() error {
 		}
 		if err := installScheduledTask(*configPath); err != nil {
 			fmt.Fprintln(os.Stderr, "maillens: scheduled task:", err)
-			fmt.Println("Автозапуск установлен, задача при разблокировке не создана.")
+			fmt.Println("Автозапуск установлен, задача Планировщика не создана.")
 			return nil
 		}
 		if err := startMenuShortcut(); err != nil {
@@ -381,7 +387,7 @@ func resolveBaseURL(port int) string {
 // Two quick clicks otherwise both see "no window" and each opens one. The
 // second launcher waits for the first to create its window, then focuses it.
 func launchUI(args []string) {
-	lock, acquired, err := instance.Acquire(`Local\MailLens.Launcher`)
+	lock, acquired, err := instance.AcquireWait(`Local\MailLens.Launcher`, 8*time.Second)
 	if err == nil && acquired {
 		defer lock.Release()
 	}

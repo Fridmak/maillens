@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Themed-icon silhouette: the paper sheet solid. The system tints it;
+         the rules stay in the foreground layer for the unthemed icon. -->
+    <path
+        android:fillColor="#000000"
+        android:pathData="M28,22 H80 Q86,22 86,28 V80 Q86,86 80,86 H28 Q22,86 22,80 V28 Q22,22 28,22 Z" />
+</vector>

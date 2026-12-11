@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/gmail"
 )
 
 // NormalizeMessageID returns the canonical storage form of a Message-ID.
@@ -54,4 +55,11 @@ type Journal interface {
 	History(ctx context.Context, limit int) ([]domain.HistoryEntry, error)
 	// Count returns the number of processed records.
 	Count(ctx context.Context) (int, error)
+	// MissingGmailIDs returns the UIDs of stored records without a Gmail
+	// identifier, newest first. A positive limit bounds the batch.
+	MissingGmailIDs(ctx context.Context, limit int) ([]string, error)
+	// SetGmailIDs stores resolved Gmail references by UID. It rewrites the
+	// link of every matched record, so an old search link becomes the direct
+	// one; UIDs without a resolved reference are left untouched.
+	SetGmailIDs(ctx context.Context, refs map[string]gmail.Ref) error
 }

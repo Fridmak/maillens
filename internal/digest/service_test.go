@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/gmail"
+	"github.com/Fridmak/maillens/internal/journal"
 	"github.com/Fridmak/maillens/internal/notify"
 	"github.com/Fridmak/maillens/internal/timewindow"
 )
@@ -45,11 +47,13 @@ func (f *fakeJournal) SeenUIDs(context.Context) (map[string]bool, error) {
 func (f *fakeJournal) SeenMessageIDs(context.Context) (map[string]bool, error) {
 	result := make(map[string]bool, len(f.seenIDs))
 	for id := range f.seenIDs {
-		result[id] = true
+		if canonical := journal.NormalizeMessageID(id); canonical != "" {
+			result[canonical] = true
+		}
 	}
 	for _, entry := range f.entries {
-		if entry.MessageID != "" {
-			result[entry.MessageID] = true
+		if canonical := journal.NormalizeMessageID(entry.MessageID); canonical != "" {
+			result[canonical] = true
 		}
 	}
 	return result, nil
@@ -97,7 +101,8 @@ func (f *fakeJournal) store(entry domain.HistoryEntry, remember bool) (bool, err
 	}
 	for i := range f.entries {
 		sameUID := f.entries[i].UID == entry.UID
-		sameID := entry.MessageID != "" && f.entries[i].MessageID == entry.MessageID
+		canonicalEntry := journal.NormalizeMessageID(entry.MessageID)
+		sameID := canonicalEntry != "" && canonicalEntry == journal.NormalizeMessageID(f.entries[i].MessageID)
 		if sameUID || sameID {
 			if f.entries[i].Summary == "" {
 				f.entries[i].Summary = entry.Summary
@@ -110,6 +115,9 @@ func (f *fakeJournal) store(entry domain.HistoryEntry, remember bool) (bool, err
 			}
 			if f.entries[i].MessageID == "" {
 				f.entries[i].MessageID = entry.MessageID
+			}
+			if f.entries[i].GmailID == "" {
+				f.entries[i].GmailID = entry.GmailID
 			}
 			return false, nil
 		}
@@ -127,6 +135,31 @@ func (f *fakeJournal) History(_ context.Context, limit int) ([]domain.HistoryEnt
 }
 func (f *fakeJournal) Count(context.Context) (int, error) { return len(f.entries), nil }
 
+func (f *fakeJournal) MissingGmailIDs(_ context.Context, limit int) ([]string, error) {
+	var uids []string
+	for _, entry := range f.entries {
+		if entry.GmailID == "" && entry.UID != "" {
+			uids = append(uids, entry.UID)
+		}
+	}
+	if limit > 0 && len(uids) > limit {
+		uids = uids[:limit]
+	}
+	return uids, nil
+}
+
+func (f *fakeJournal) SetGmailIDs(_ context.Context, refs map[string]gmail.Ref) error {
+	for i := range f.entries {
+		ref, ok := refs[f.entries[i].UID]
+		if !ok {
+			continue
+		}
+		f.entries[i].GmailID = ref.ID
+		f.entries[i].Link = ref.Link
+	}
+	return nil
+}
+
 // remember stores a Message-ID the way the SQLite journal does: the set
 // outlives Reset.
 func (f *fakeJournal) remember(messageID string) {
@@ -136,13 +169,13 @@ func (f *fakeJournal) remember(messageID string) {
 	if f.seenIDs == nil {
 		f.seenIDs = make(map[string]bool)
 	}
-	f.seenIDs[messageID] = true
+	f.seenIDs[journal.NormalizeMessageID(messageID)] = true
 }
 
 func testMessage(index int, date time.Time) domain.Message {
 	return domain.Message{
 		UID:       "uid-" + strconv.Itoa(index),
-		MessageID: "<m" + strconv.Itoa(index) + "@example.com>",
+		MessageID: "m" + strconv.Itoa(index) + "@example.com",
 		From:      "HR <hr@example.com>",
 		Subject:   "Письмо",
 		Date:      date,
@@ -162,6 +195,20 @@ type fakeMailbox struct {
 	searchErr error
 	fetchErr  error
 	closed    bool
+}
+
+// resolvingMailbox adds the optional Gmail backfill capability to a fake.
+type resolvingMailbox struct {
+	*fakeMailbox
+	refs map[string]gmail.Ref
+	err  error
+}
+
+func (m *resolvingMailbox) GmailRefs(context.Context, []string) (map[string]gmail.Ref, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	return m.refs, nil
 }
 
 func (f *fakeMailbox) SelectINBOX(context.Context) (string, error) {
@@ -321,7 +368,7 @@ func newPaths(t *testing.T) Paths {
 	}
 }
 
-func newService(mailbox *fakeMailbox, model *fakeModel, notifier *recordingNotifier, jr *fakeJournal) *Service {
+func newService(mailbox Mailbox, model *fakeModel, notifier *recordingNotifier, jr *fakeJournal) *Service {
 	return New(Deps{
 		Mailboxes:    func(context.Context) (Mailbox, error) { return mailbox, nil },
 		Model:        model,
@@ -1335,6 +1382,99 @@ func TestRunKeepsMessageIDDedupAcrossValidityChange(t *testing.T) {
 	}
 	if count, _ := jr.Count(context.Background()); count != 0 {
 		t.Fatalf("journal entries=%d, the stale UID row must be cleared", count)
+	}
+}
+
+func TestRunBackfillsStoredGmailIDs(t *testing.T) {
+	paths := newPaths(t)
+	const uid = "7"
+	previous := domain.Digest{
+		Generated:   "2026-12-05T18:00:00Z",
+		Revision:    1,
+		UIDValidity: "1",
+		Items: []domain.Item{{
+			Index: 1, UID: uid, MessageID: "old@example.com", From: "Sender <sender@example.com>",
+			Subject: "Старое письмо", Date: "Fri, 05 Dec 2026 10:00:00 +0500",
+			Link: "https://mail.google.com/mail/?authuser=user%40example.com#search/rfc822msgid%3Aold%40example.com",
+		}},
+	}
+	payload, _ := json.Marshal(previous)
+	if err := os.WriteFile(paths.DigestJSON, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ref := gmail.Ref{
+		ID:   "1a2604d840ccc7e3",
+		Link: gmail.DirectLink("1a2604d840ccc7e3", "user@example.com"),
+	}
+	jr := &fakeJournal{
+		uidValidity: "1",
+		entries: []domain.HistoryEntry{{
+			UID: uid, MessageID: "old@example.com", From: "Sender <sender@example.com>",
+			Subject: "Старое письмо", Link: previous.Items[0].Link,
+			Processed: "2026-12-05T18:00:00Z",
+		}},
+	}
+	mailbox := &resolvingMailbox{
+		fakeMailbox: &fakeMailbox{uidv: "1", messages: map[string]domain.Message{}},
+		refs:        map[string]gmail.Ref{uid: ref},
+	}
+	service := newService(mailbox, &fakeModel{}, &recordingNotifier{}, jr)
+
+	result, err := service.Run(context.Background(), RunOptions{
+		Paths: paths, Since: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), Limit: 5,
+		AccountEmail: "user@example.com",
+	})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(result.Items) != 1 || result.Items[0].GmailID != ref.ID || result.Items[0].Link != ref.Link {
+		t.Fatalf("items=%+v, want the direct link", result.Items)
+	}
+	saved := readDigestFile(t, paths.DigestJSON)
+	if len(saved.Items) != 1 || saved.Items[0].GmailID != ref.ID || saved.Items[0].Link != ref.Link {
+		t.Fatalf("saved items=%+v, want the direct link", saved.Items)
+	}
+	history, _ := jr.History(context.Background(), 0)
+	if len(history) != 1 || history[0].GmailID != ref.ID || history[0].Link != ref.Link {
+		t.Fatalf("history=%+v, want the direct link", history)
+	}
+}
+
+func TestRunKeepsSearchLinksWhenGmailResolutionFails(t *testing.T) {
+	paths := newPaths(t)
+	const uid = "7"
+	searchLink := "https://mail.google.com/mail/?authuser=user%40example.com#search/rfc822msgid%3Aold%40example.com"
+	previous := domain.Digest{
+		Generated:   "2026-12-05T18:00:00Z",
+		Revision:    1,
+		UIDValidity: "1",
+		Items: []domain.Item{{
+			Index: 1, UID: uid, MessageID: "old@example.com", Subject: "Старое",
+			Date: "Fri, 05 Dec 2026 10:00:00 +0500", Link: searchLink,
+		}},
+	}
+	payload, _ := json.Marshal(previous)
+	if err := os.WriteFile(paths.DigestJSON, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jr := &fakeJournal{
+		uidValidity: "1",
+		entries:     []domain.HistoryEntry{{UID: uid, MessageID: "old@example.com", Subject: "Старое", Link: searchLink}},
+	}
+	mailbox := &resolvingMailbox{
+		fakeMailbox: &fakeMailbox{uidv: "1", messages: map[string]domain.Message{}},
+		err:         errors.New("network is down"),
+	}
+	service := newService(mailbox, &fakeModel{}, &recordingNotifier{}, jr)
+
+	result, err := service.Run(context.Background(), RunOptions{
+		Paths: paths, Since: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), Limit: 5,
+	})
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if len(result.Items) != 1 || result.Items[0].Link != searchLink || result.Items[0].GmailID != "" {
+		t.Fatalf("items=%+v, the old link must survive a network failure", result.Items)
 	}
 }
 

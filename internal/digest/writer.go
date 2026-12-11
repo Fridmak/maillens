@@ -8,16 +8,12 @@ import (
 	"path/filepath"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/platform"
 )
 
 // LoadDigest reads digest.json.
 func LoadDigest(path string) (domain.Digest, error) {
 	return readDigest(path)
-}
-
-// FilterByCutoff returns the cards the user should see for the given cutoff.
-func FilterByCutoff(items []domain.Item, cutoff string) []domain.Item {
-	return filterByCutoff(items, cutoff)
 }
 
 // readDigest loads digest.json. A missing file returns os.ErrNotExist wrapped
@@ -74,24 +70,8 @@ func writeFile(path string, payload []byte) error {
 	if path == "" {
 		return nil
 	}
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return fmt.Errorf("digest: create temp for %s: %w", path, err)
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		_ = os.Remove(tmpName)
-	}()
-	if _, err := tmp.Write(payload); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("digest: write %s: %w", tmpName, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("digest: close %s: %w", tmpName, err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("digest: replace %s: %w", path, err)
+	if err := platform.WriteFileAtomic(path, payload, 0o600); err != nil {
+		return fmt.Errorf("digest: write %s: %w", path, err)
 	}
 	return nil
 }

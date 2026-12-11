@@ -12,17 +12,16 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/Fridmak/maillens/internal/llmprovider"
 	"github.com/Fridmak/maillens/internal/notify"
+	"github.com/Fridmak/maillens/internal/platform"
 	"github.com/Fridmak/maillens/internal/timewindow"
 )
 
 const (
-	cutoffLayout          = "2006-01-02"
 	minMaxEmails          = 1
 	maxMaxEmails          = 100
 	minBodyChars          = 200
@@ -502,58 +501,8 @@ func (c Config) EffectiveDaysBack() int {
 	return 7
 }
 
-// CutoffTime parses CutoffDate as a UTC midnight date.
-//
-// Deprecated: the cutoff is a calendar date, not a moment. Use
-// timewindow.Resolve with the user's location so the day starts at local
-// midnight on every platform.
-//
-// The second result is false when the setting is empty. A non-empty value
-// that is not YYYY-MM-DD returns a wrapped time.Parse error and an invalid
-// time. Callers should use the returned time only when ok is true.
-func (c Config) CutoffTime() (time.Time, bool, error) {
-	text := strings.TrimSpace(c.CutoffDate)
-	if text == "" {
-		return time.Time{}, false, nil
-	}
-	moment, err := time.Parse(cutoffLayout, text)
-	if err != nil {
-		return time.Time{}, false, fmt.Errorf("config: cutoff_date %q: %w", c.CutoffDate, err)
-	}
-	return moment, true, nil
-}
-
 // writeFileAtomic writes data to a temporary sibling of path and renames it
 // into place. The temporary file is removed when any step fails.
 func writeFileAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("create directory %q: %w", dir, err)
-	}
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return fmt.Errorf("create temp file: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		if tmpName != "" {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("write temp file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("sync temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp file: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("rename temp file: %w", err)
-	}
-	tmpName = ""
-	return nil
+	return platform.WriteFileAtomic(path, data, 0o600)
 }

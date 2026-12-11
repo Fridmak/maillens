@@ -42,7 +42,7 @@ type promptPayload struct {
 }
 
 func (s *Server) handleSavePrompt(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}

@@ -22,10 +22,10 @@ const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="
     <h2 class="entry-title">{{.Subject}}</h2>
     <div class="entry-main">
       {{if .Summary}}<p class="entry-summary">{{.Summary}}</p>{{end}}
+      {{if .HasAction}}<div class="entry-do"><span class="entry-do-label">Что сделать</span><a class="entry-action" href="{{.Link}}" target="_blank" rel="noopener">{{.Action}}</a></div>{{end}}
       <div class="entry-actions">
-        {{if .HasAction}}<a class="entry-action" href="{{.Link}}" target="_blank" rel="noopener">{{.Action}}</a>{{end}}
         <button class="entry-detail" type="button" aria-label="Показать описание: {{.Subject}}">{{icon "info"}}<span class="detail-label">Описание</span></button>
-        <a class="entry-gmail" href="{{.Link}}" target="_blank" rel="noopener" aria-label="Открыть в Gmail: {{.Subject}}">{{icon "gmail"}}<span class="gmail-label">Открыть в Gmail</span></a>
+        <a class="entry-gmail" href="{{.Link}}" target="_blank" rel="noopener" data-subject="{{.Subject}}" data-search="{{.Search}}" aria-label="Открыть в Gmail: {{.Subject}}">{{icon "gmail"}}<span class="gmail-label">Gmail</span></a>
         {{if .HasUID}}<button class="entry-read" type="button" data-uid="{{.UID}}" aria-label="Пометить прочитанным: {{.Subject}}">Прочитано</button>{{end}}
       </div>
     </div>
@@ -44,7 +44,7 @@ const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="
     <p class="ledger-meta">{{if .HasCategory}}<span>{{.Category}}</span>{{end}}{{if .HasReceived}}<span>получено {{.Received}}</span>{{end}}{{if .HasProcessed}}<span>прочитано {{.Processed}}</span>{{end}}</p>
     {{if .HasSummary}}<p class="entry-summary">{{.Summary}}</p>{{else}}<p class="entry-summary">Краткое содержание не сохранилось: запись сделана до обновления.</p>{{end}}
     {{if .HasAction}}<p class="entry-summary"><b>Что сделать:</b> {{.Action}}</p>{{end}}
-    <a class="entry-gmail" href="{{.Link}}" target="_blank" rel="noopener">{{icon "gmail"}}Открыть в Gmail</a>
+    <a class="entry-gmail" href="{{.Link}}" target="_blank" rel="noopener" data-subject="{{.Subject}}" data-search="{{.Search}}">{{icon "gmail"}}Открыть в Gmail</a>
   </div>
 </details>
 {{end}}{{end}}
@@ -177,6 +177,28 @@ const digestTemplate = `{{define "entry"}}<article class="entry" data-priority="
   <div class="detail-actions">
     <a class="entry-gmail" id="detailGmail" href="#" target="_blank" rel="noopener">{{icon "gmail"}}<span>Открыть в Gmail</span></a>
     <button class="entry-read" id="detailRead" type="button">Прочитано</button>
+  </div>
+</dialog>
+
+<dialog class="detail-sheet" id="mailOpenSheet" aria-labelledby="mailOpenTitle">
+  <div class="sheet-handle" aria-hidden="true"></div>
+  <div class="detail-head">
+    <p class="detail-meta">Gmail на телефоне</p>
+    <button class="detail-close" type="button" id="mailOpenClose" aria-label="Закрыть">{{icon "close"}}</button>
+  </div>
+  <h2 class="detail-title" id="mailOpenTitle">Открыть письмо в Gmail</h2>
+  <p class="detail-summary">На телефоне Gmail может не открыть письмо по ссылке. Вставьте запрос в поиск Gmail — он найдёт это письмо.</p>
+  <div class="mail-copy-label">Запрос для Gmail</div>
+  <div class="mail-copy-card">
+    <div class="mail-copy-main">
+      <div class="mail-copy-subject" id="mailOpenSubjectBox"></div>
+      <div class="mail-copy-hint">Нажмите кнопку, чтобы скопировать запрос поиска</div>
+    </div>
+    <button class="mail-copy-btn" id="mailOpenCopyBtn" type="button" aria-label="Скопировать запрос поиска">{{icon "copy"}}</button>
+  </div>
+  <div class="mail-copy-status"><span class="saved" id="mailOpenStatus" role="status" aria-live="polite"></span></div>
+  <div class="detail-actions mail-open-actions">
+    <a class="btn btn-primary mail-open-link" id="mailOpenLink" href="https://mail.google.com/mail/" target="_blank" rel="noopener">{{icon "gmail"}}<span>Открыть Gmail</span></a>
   </div>
 </dialog>
 

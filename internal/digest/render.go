@@ -33,29 +33,10 @@ func notificationTitle(email string, count, high int, level notify.Level) string
 	}
 	if level.Normalize() == notify.LevelHigh {
 		return fmt.Sprintf("%s: %d %s", prefix, high,
-			pluralRU(high, "важное письмо", "важных письма", "важных писем"))
+			domain.PluralRU(high, "важное письмо", "важных письма", "важных писем"))
 	}
 	return fmt.Sprintf("%s: %d %s, важных %d", prefix, count,
-		pluralRU(count, "новое письмо", "новых письма", "новых писем"), high)
-}
-
-// pluralRU returns the Russian plural form for count.
-//
-// The count is treated as non-negative, so a negative value selects many.
-func pluralRU(count int, one, few, many string) string {
-	if count < 0 {
-		count = -count
-	}
-	last := count % 10
-	lastTwo := count % 100
-	switch {
-	case last == 1 && lastTwo != 11:
-		return one
-	case last >= 2 && last <= 4 && (lastTwo < 10 || lastTwo >= 20):
-		return few
-	default:
-		return many
-	}
+		domain.PluralRU(count, "новое письмо", "новых письма", "новых писем"), high)
 }
 
 // mailboxLabel keeps a long address from pushing the counters out of the

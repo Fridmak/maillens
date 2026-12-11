@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/Fridmak/maillens/internal/config"
-	"github.com/Fridmak/maillens/internal/httpapi"
+	"github.com/Fridmak/maillens/internal/domain"
 	"github.com/Fridmak/maillens/internal/prompt"
 )
 
@@ -14,8 +14,8 @@ import (
 // to.
 //
 // The wrapped error keeps its original message so logs and the settings page
-// stay readable, while errors.Is reports httpapi.ErrInvalidInput or
-// httpapi.ErrStorage without leaking the transport into every caller.
+// stay readable, while errors.Is reports domain.ErrInvalidInput or
+// domain.ErrStorage without leaking the transport into every caller.
 type statusError struct {
 	class error
 	err   error
@@ -32,12 +32,12 @@ func (e *statusError) Is(target error) bool { return target == e.class }
 
 // invalidInput marks a rejected configuration value.
 func invalidInput(err error) error {
-	return &statusError{class: httpapi.ErrInvalidInput, err: err}
+	return &statusError{class: domain.ErrInvalidInput, err: err}
 }
 
 // storageError marks a failed config, keystore or data-file write.
 func storageError(err error) error {
-	return &statusError{class: httpapi.ErrStorage, err: err}
+	return &statusError{class: domain.ErrStorage, err: err}
 }
 
 // MutateConfig applies mutate to a detached copy of the current configuration
@@ -94,7 +94,6 @@ func (a *App) storeConfig(cfg config.Config) {
 	cfg = cfg.Normalized()
 	a.cfgMu.Lock()
 	a.cfg = cfg
-	a.activeID = cfg.ActiveAccount
 	a.cfgMu.Unlock()
 	a.Wake()
 }

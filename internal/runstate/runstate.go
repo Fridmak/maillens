@@ -11,9 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/Fridmak/maillens/internal/platform"
 )
 
 // State is the durable scheduler state.
@@ -81,8 +82,13 @@ func (s *Store) LastAttempt() time.Time {
 func (s *Store) Attempt() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := s.file
 	s.file.LastAttempt = s.now().UTC()
-	return s.writeLocked()
+	if err := s.writeLocked(); err != nil {
+		s.file = prev
+		return err
+	}
+	return nil
 }
 
 // Seed records a historical attempt when the state file is new.
@@ -98,30 +104,45 @@ func (s *Store) Seed(at time.Time) error {
 	if !s.file.LastAttempt.IsZero() {
 		return nil
 	}
+	prev := s.file
 	s.file.LastAttempt = at.UTC()
-	return s.writeLocked()
+	if err := s.writeLocked(); err != nil {
+		s.file = prev
+		return err
+	}
+	return nil
 }
 
 // Success records a completed run and clears the previous error.
 func (s *Store) Success() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := s.file
 	now := s.now().UTC()
 	s.file.LastSuccess = now
 	s.file.LastError = ""
 	s.file.LastErrorAt = time.Time{}
-	return s.writeLocked()
+	if err := s.writeLocked(); err != nil {
+		s.file = prev
+		return err
+	}
+	return nil
 }
 
 // Failure records a failed run.
 func (s *Store) Failure(runErr error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := s.file
 	s.file.LastErrorAt = s.now().UTC()
 	if runErr != nil {
 		s.file.LastError = runErr.Error()
 	}
-	return s.writeLocked()
+	if err := s.writeLocked(); err != nil {
+		s.file = prev
+		return err
+	}
+	return nil
 }
 
 // writeLocked persists the state. The caller holds s.mu.
@@ -130,29 +151,5 @@ func (s *Store) writeLocked() error {
 	if err != nil {
 		return fmt.Errorf("runstate: encode: %w", err)
 	}
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("runstate: create directory: %w", err)
-	}
-	tmp, err := os.CreateTemp(dir, "run-state.tmp-*")
-	if err != nil {
-		return fmt.Errorf("runstate: create temp file: %w", err)
-	}
-	name := tmp.Name()
-	defer func() { _ = os.Remove(name) }()
-	if _, err := tmp.Write(payload); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("runstate: write: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("runstate: sync: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("runstate: close: %w", err)
-	}
-	if err := os.Rename(name, s.path); err != nil {
-		return fmt.Errorf("runstate: replace: %w", err)
-	}
-	return nil
+	return platform.WriteFileAtomic(s.path, payload, 0o600)
 }

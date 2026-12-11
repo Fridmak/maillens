@@ -44,7 +44,7 @@
 
   function notify(message) {
     // The compact toolbar has no status line, so a failure must not be silent.
-    if (!status && window.MailLensToast) window.MailLensToast(message);
+    if (!status && window.MailLensToast) window.MailLensToast(message, true);
   }
 
   function announce(message) {

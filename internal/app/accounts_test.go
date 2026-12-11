@@ -13,7 +13,6 @@ import (
 
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/domain"
-	"github.com/Fridmak/maillens/internal/httpapi"
 )
 
 // writeAccountDigest stores one card in the given mailbox digest file.
@@ -75,7 +74,7 @@ func TestMarkReadUsesRequestedAccount(t *testing.T) {
 	writeAccountDigest(t, f.app, first.ID, "a1")
 	writeAccountDigest(t, f.app, second.ID, "b1")
 
-	result, err := f.app.MarkRead(second.ID, "b1")
+	result, err := f.app.MarkRead(context.Background(), second.ID, "b1")
 	if err != nil {
 		t.Fatalf("mark second: %v", err)
 	}
@@ -96,15 +95,37 @@ func TestMarkReadUsesRequestedAccount(t *testing.T) {
 	}
 
 	// An empty id keeps using the active mailbox.
-	if _, err := f.app.MarkRead("", "a1"); err != nil {
+	if _, err := f.app.MarkRead(context.Background(), "", "a1"); err != nil {
 		t.Fatalf("mark active: %v", err)
 	}
 	if digest := accountDigest(t, f.app, first.ID); len(digest.Items) != 0 {
 		t.Fatalf("empty account id did not use the active mailbox: %+v", digest.Items)
 	}
 
-	if _, err := f.app.MarkRead("missing", "b1"); !errors.Is(err, httpapi.ErrAccountNotFound) {
+	if _, err := f.app.MarkRead(context.Background(), "missing", "b1"); !errors.Is(err, domain.ErrAccountNotFound) {
 		t.Fatalf("unknown account error = %v", err)
+	}
+}
+
+func TestMarkReadReportsBusyWhileAccountLocked(t *testing.T) {
+	f := newFixture(t)
+	first := f.app.Accounts()[0]
+	writeAccountDigest(t, f.app, first.ID, "a1")
+	runtime := f.app.runtimeFor(first.ID)
+	if runtime == nil {
+		t.Fatal("active runtime is missing")
+	}
+	unlock, ok := runtime.tryLock()
+	if !ok {
+		t.Fatal("setup lock failed")
+	}
+	if _, err := f.app.MarkRead(context.Background(), first.ID, "a1"); !errors.Is(err, domain.ErrBusy) {
+		unlock()
+		t.Fatalf("mark while locked: err=%v, want busy", err)
+	}
+	unlock()
+	if _, err := f.app.MarkRead(context.Background(), first.ID, "a1"); err != nil {
+		t.Fatalf("mark after unlock: %v", err)
 	}
 }
 

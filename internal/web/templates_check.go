@@ -78,7 +78,7 @@ const checkScript = `
         })[0] || check;
         if (window.MailLensToast) {
           window.MailLensToast((check.name || 'Проверка') + ': ' +
-            (current.ok ? 'в порядке' : 'ошибка'));
+            (current.ok ? 'в порядке' : 'ошибка'), !current.ok);
         }
       });
     });

@@ -16,7 +16,7 @@ func TestSettingsPageRendersAccountOptions(t *testing.T) {
 		{ID: "acc-two", Email: "two@example.com", Enabled: true},
 	}
 	cfg.ActiveAccount = "acc-two"
-	page := RenderSettingsVersion(cfg, "", "", false, false, "", "")
+	page := RenderSettingsWithProblem(cfg, "", "", false, false, "", "", "")
 	for _, want := range []string{
 		`<option value="acc-one">one@example.com</option>`,
 		`<option value="acc-two" selected>two@example.com</option>`,
@@ -37,7 +37,7 @@ func TestSettingsPageRendersAccountOptions(t *testing.T) {
 }
 
 func TestDailyTokenInputAcceptsTheDefault(t *testing.T) {
-	page := RenderSettingsVersion(config.Default(), "", "", false, false, "", "")
+	page := RenderSettingsWithProblem(config.Default(), "", "", false, false, "", "", "")
 	start := strings.Index(page, `id="daily-token-limit"`)
 	if start < 0 {
 		t.Fatal("settings page has no token limit input")
@@ -91,7 +91,7 @@ func TestPageTitlesCarryTheWindowMarker(t *testing.T) {
 	presenter := NewPresenter(time.UTC, time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
 	pages := map[string]string{
 		"digest":   RenderDigestAt(sampleDigest(), nil, presenter),
-		"settings": RenderSettingsVersion(config.Default(), "", "", false, false, "", ""),
+		"settings": RenderSettingsWithProblem(config.Default(), "", "", false, false, "", "", ""),
 		"check":    RenderCheck(),
 	}
 	want := uimark.TitleSuffix + "</title>"

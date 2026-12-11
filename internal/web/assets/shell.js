@@ -5,7 +5,7 @@
   var root = document.documentElement;
   var THEME_KEY = 'mailLens.theme';
   var VIEW_KEY = 'mailLens.view';
-  var THEME_COLORS = { dark: '#12150f', light: '#e8e5d9' };
+  var THEME_COLORS = { dark: '#0a0a0a', light: '#ffffff' };
   var toastEl = document.getElementById('toast');
   var toastText = document.getElementById('toast-text');
   var toastTimer = null;
@@ -37,6 +37,15 @@
     } catch (error) {
       /* storage is optional */
     }
+    // The Android WebView mirrors the page theme in its system bars through
+    // this bridge; everywhere else the call is simply absent.
+    try {
+      if (window.MailLensTheme && window.MailLensTheme.setDarkMode) {
+        window.MailLensTheme.setDarkMode(next === 'dark');
+      }
+    } catch (error) {
+      /* the bridge is optional */
+    }
   }
 
   setTheme(storedTheme() || 'dark');
@@ -47,10 +56,19 @@
     setTheme(target.getAttribute('data-theme-btn'));
   });
 
+  // The phone top bar carries one toggle instead of the two-button switch:
+  // tapping it flips to the other theme.
+  document.addEventListener('click', function (event) {
+    var toggle = event.target.closest('[data-theme-toggle]');
+    if (!toggle) return;
+    setTheme(root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+  });
+
   /* ---------- Toast ---------- */
 
-  function showToast(message) {
+  function showToast(message, isError) {
     if (!toastEl || !toastText) return;
+    toastEl.dataset.state = isError ? 'error' : '';
     toastText.textContent = message;
     toastEl.classList.add('is-on');
     if (toastTimer) window.clearTimeout(toastTimer);
@@ -224,7 +242,7 @@
         window.location.href = '/';
       })
       .catch(function () {
-        showToast('Не удалось переключить почту.');
+        showToast('Не удалось переключить почту.', true);
       });
   });
 

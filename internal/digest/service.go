@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/gmail"
 	"github.com/Fridmak/maillens/internal/journal"
 	"github.com/Fridmak/maillens/internal/notify"
 	"github.com/Fridmak/maillens/internal/timewindow"
@@ -24,6 +25,13 @@ type Mailbox interface {
 	SearchUnseenSince(ctx context.Context, since time.Time) ([]string, error)
 	Fetch(ctx context.Context, uid string) (domain.Message, error)
 	Close() error
+}
+
+// GmailResolver is an optional mailbox capability: it batch-resolves the Gmail
+// message identifier of stored UIDs, so links saved before MailLens kept the
+// identifier can become direct links.
+type GmailResolver interface {
+	GmailRefs(ctx context.Context, uids []string) (map[string]gmail.Ref, error)
 }
 
 // MailboxFactory opens a new mailbox per run.
@@ -100,9 +108,9 @@ type Deps struct {
 
 // Service performs digest runs and mark-as-read actions.
 //
-// The mutex serializes the actions of one Service instance. The application
-// creates a separate Service per run, so run-vs-mark protection lives one layer
-// up: the account run lock and the busy check in the HTTP handlers.
+// The mutex serializes the actions of one Service instance. Runs use a
+// separate Service instance, so run-vs-mark serialization lives one layer
+// up: the application account lock taken by both paths.
 type Service struct {
 	deps Deps
 	// setupErr is the first required collaborator missing at construction.
@@ -265,10 +273,11 @@ func (s *Service) Run(ctx context.Context, opts RunOptions) (Result, error) {
 	}
 	revision := previous.Revision
 
-	messages, uidValidity, pending, validityChanged, err := s.fetch(ctx, opts, journalStore, window)
+	messages, refs, uidValidity, pending, validityChanged, err := s.fetch(ctx, opts, journalStore, window, previous.Items)
 	if err != nil {
 		return Result{}, err
 	}
+	applyGmailRefs(previous.Items, refs)
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}

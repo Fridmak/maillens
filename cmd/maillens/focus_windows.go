@@ -102,7 +102,8 @@ func pickWindow(windows []winwindow.Info, policy winwindow.Policy) (winwindow.In
 	return winwindow.Rank(candidates)
 }
 
-// installScheduledTask registers the logon and unlock triggers.
+// installScheduledTask registers the logon task (opens the window) and the
+// unlock task (ensures the background server only, silently).
 //
 // Creating a task for the current user usually works without elevation; when
 // Windows refuses it, the caller keeps the Startup shortcut and reports the
@@ -120,29 +121,55 @@ func installScheduledTask(configPath string) error {
 	if strings.TrimSpace(configPath) == "" {
 		return fmt.Errorf("config path is empty")
 	}
-	xml, err := scheduledTaskXML(executable, configPath)
-	if err != nil {
-		return err
-	}
 	dir, err := os.MkdirTemp("", "maillens-task-*")
 	if err != nil {
 		return fmt.Errorf("create temp dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	path := filepath.Join(dir, "task.xml")
-	if err := os.WriteFile(path, encodeUTF16(xml), 0o600); err != nil {
-		return fmt.Errorf("write task xml: %w", err)
+	for _, task := range []struct {
+		name  string
+		unlock bool
+	}{
+		{autostart.TaskName, false},
+		{autostart.TaskNameUnlock, true},
+	} {
+		xml, err := scheduledTaskXML(executable, configPath, task.unlock)
+		if err != nil {
+			return err
+		}
+		path := filepath.Join(dir, task.name+".xml")
+		if err := os.WriteFile(path, encodeUTF16(xml), 0o600); err != nil {
+			return fmt.Errorf("write task xml: %w", err)
+		}
+		if err := createTask(task.name, path); err != nil {
+			return err
+		}
 	}
-	output, err := exec.Command("schtasks.exe", "/Create", "/TN", autostart.TaskName, "/XML", path, "/F").CombinedOutput() // #nosec G204 -- fixed binary and constant task name
+	return nil
+}
+
+// createTask registers one scheduled task from its XML definition file.
+func createTask(name, path string) error {
+	output, err := exec.Command("schtasks.exe", "/Create", "/TN", name, "/XML", path, "/F").CombinedOutput() // #nosec G204 -- fixed binary and constant task name
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
 	}
 	return nil
 }
 
-// removeScheduledTask deletes the task, ignoring a missing one.
+// removeScheduledTask deletes both scheduled tasks, ignoring missing ones.
 func removeScheduledTask() error {
-	output, err := exec.Command("schtasks.exe", "/Delete", "/TN", autostart.TaskName, "/F").CombinedOutput() // #nosec G204 -- fixed binary and constant task name
+	for _, name := range []string{autostart.TaskName, autostart.TaskNameUnlock} {
+		if err := deleteTask(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteTask deletes one scheduled task, ignoring a missing one.
+func deleteTask(name string) error {
+	output, err := exec.Command("schtasks.exe", "/Delete", "/TN", name, "/F").CombinedOutput() // #nosec G204 -- fixed binary and constant task name
 	if err != nil {
 		text := strings.ToLower(string(output))
 		if strings.Contains(text, "cannot find") || strings.Contains(text, "не удается найти") {
@@ -153,8 +180,9 @@ func removeScheduledTask() error {
 	return nil
 }
 
-// scheduledTaskXML builds the task definition with logon and unlock triggers.
-func scheduledTaskXML(executable, configPath string) (string, error) {
+// scheduledTaskXML builds one task definition: the logon task opens the
+// window, the unlock task only ensures the background server runs.
+func scheduledTaskXML(executable, configPath string, unlock bool) (string, error) {
 	user := os.Getenv("USERDOMAIN") + `\` + os.Getenv("USERNAME")
 	if strings.TrimSpace(os.Getenv("USERNAME")) == "" {
 		return "", fmt.Errorf("USERNAME is not set")
@@ -163,12 +191,17 @@ func scheduledTaskXML(executable, configPath string) (string, error) {
 		replacer := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
 		return replacer.Replace(value)
 	}
+	trigger := `<LogonTrigger><Enabled>true</Enabled><UserId>%s</UserId></LogonTrigger>`
+	arguments := `--open --background --config "%s"`
+	if unlock {
+		trigger = `<SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>SessionUnlock</StateChange><UserId>%s</UserId></SessionStateChangeTrigger>`
+		arguments = `--background --config "%s"`
+	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>MailLens background mail check</Description></RegistrationInfo>
   <Triggers>
-    <LogonTrigger><Enabled>true</Enabled><UserId>%s</UserId></LogonTrigger>
-    <SessionStateChangeTrigger><Enabled>true</Enabled><StateChange>SessionUnlock</StateChange><UserId>%s</UserId></SessionStateChangeTrigger>
+    `+trigger+`
   </Triggers>
   <Principals><Principal id="Author"><UserId>%s</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings>
@@ -178,9 +211,9 @@ func scheduledTaskXML(executable, configPath string) (string, error) {
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
   </Settings>
-  <Actions Context="Author"><Exec><Command>%s</Command><Arguments>--open --background --config "%s"</Arguments></Exec></Actions>
+  <Actions Context="Author"><Exec><Command>%s</Command><Arguments>`+arguments+`</Arguments></Exec></Actions>
 </Task>
-`, escape(user), escape(user), escape(user), escape(executable), escape(configPath)), nil
+`, escape(user), escape(user), escape(executable), escape(configPath)), nil
 }
 
 // encodeUTF16 returns the XML as UTF-16LE with a byte order mark, which is what

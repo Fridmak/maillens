@@ -17,26 +17,21 @@ import (
 	"time"
 
 	"github.com/Fridmak/maillens/internal/config"
-	"github.com/Fridmak/maillens/internal/digest"
 	"github.com/Fridmak/maillens/internal/domain"
 	"github.com/Fridmak/maillens/internal/llmprovider"
 	"github.com/Fridmak/maillens/internal/update"
 	"github.com/Fridmak/maillens/internal/web"
 )
 
-// ErrBusy means a digest run already holds the lock.
-var ErrBusy = errors.New("httpapi: digest run is active")
-
-// ErrAccountNotFound means the requested mailbox is not configured.
-var ErrAccountNotFound = errors.New("httpapi: mail account is not found")
-
-// ErrInvalidInput marks a rejected configuration or form value. Mutations that
-// return it are answered with 400 instead of 500.
-var ErrInvalidInput = errors.New("httpapi: invalid input")
-
-// ErrStorage marks a failed config, keystore or data-file write. Mutations
-// that return it are answered with 500 even when the user input was valid.
-var ErrStorage = errors.New("httpapi: storage failure")
+// Status errors are owned by domain so the application layer never imports
+// this transport package for them. The aliases keep the historical
+// httpapi.Err* names working for transport code and tests.
+var (
+	ErrBusy            = domain.ErrBusy
+	ErrAccountNotFound = domain.ErrAccountNotFound
+	ErrInvalidInput    = domain.ErrInvalidInput
+	ErrStorage         = domain.ErrStorage
+)
 
 const (
 	// sessionCookie carries the mobile session token after the first load.
@@ -45,102 +40,43 @@ const (
 	tokenHeader = "X-Maillens-Token" // #nosec G101 -- HTTP header name, not a secret
 )
 
-// Check is one diagnostic row shown on the check page.
-type Check struct {
-	Name   string `json:"name"`
-	OK     bool   `json:"ok"`
-	Detail string `json:"detail"`
+// Status DTOs are owned by domain (the application builds them); the
+// transport only serializes them. Aliases keep the httpapi names working.
+type (
+	Check         = domain.Check
+	ProviderTest  = domain.ProviderTest
+	QuotaStatus   = domain.QuotaStatus
+	UsageToday    = domain.UsageToday
+	UsageProvider = domain.UsageProvider
+	UsageLastRun  = domain.UsageLastRun
+	UsageLimits   = domain.UsageLimits
+	UsageStatus   = domain.UsageStatus
+)
+
+// MarkRequest is the transport copy of a mark selection. The application
+// converts it to the digest request and fills the time window itself, so the
+// transport never sees digest internals.
+type MarkRequest struct {
+	// UIDs is the explicit selection sent by the page.
+	UIDs []string
+	// Revision guards against a digest rewritten after the page rendered.
+	//
+	// Zero disables the check, which keeps older callers working.
+	Revision int
 }
 
-// ProviderTest is the result of one connection check.
-type ProviderTest struct {
-	// Provider is the display name of the tested profile.
-	Provider string `json:"provider"`
-	// Model is the configured model identifier.
-	Model string `json:"model"`
-	// Reply is the trimmed model answer.
-	Reply string `json:"reply"`
-	// ElapsedMS is the round trip in milliseconds.
-	ElapsedMS int64 `json:"elapsed_ms"`
-}
-
-// QuotaStatus is the local free-provider usage shown in the settings page.
-type QuotaStatus struct {
-	// Date is the local day the counter belongs to.
-	Date string `json:"date"`
-	// Requests is the number of model requests attempted today.
-	Requests int `json:"requests"`
-	// Limit is the safe local cap derived from the vendor limit.
-	Limit int `json:"limit"`
-	// Notified reports that the once-a-day warning was sent.
-	Notified bool `json:"notified"`
-	// Exhausted reports that the local cap is used up.
-	Exhausted bool `json:"exhausted"`
-	// Blocked reports a temporary provider pause after 429/402.
-	Blocked bool `json:"blocked"`
-	// BlockedUntil is the pause end in RFC3339 form, empty when not blocked.
-	BlockedUntil string `json:"blocked_until,omitempty"`
-}
-
-// UsageToday is the model usage of the current local day.
-type UsageToday struct {
-	// Date is the local day in YYYY-MM-DD form.
-	Date string `json:"date"`
-	// Tokens is the number of completion tokens recorded in usage.log.
-	Tokens int `json:"tokens"`
-	// Runs is the number of completed digest runs that called the model.
-	Runs int `json:"runs"`
-	// Emails is the number of messages sent to the model.
-	Emails int `json:"emails"`
-	// Cost is the reported provider cost, when the provider returns one.
-	Cost float64 `json:"cost"`
-}
-
-// UsageProvider is one provider profile with its share of today's usage.
-type UsageProvider struct {
-	// ID is the provider profile identifier, empty when the model is unknown.
-	ID string `json:"id"`
-	// Name is the profile display name or the model identifier as a fallback.
-	Name string `json:"name"`
-	// Model is the model identifier recorded in usage.log.
-	Model string `json:"model"`
-	// Tokens is the completion tokens spent by this model today.
-	Tokens int `json:"tokens"`
-	// Runs is the number of runs that used this model today.
-	Runs int `json:"runs"`
-	// Active reports the profile currently selected for future requests.
-	Active bool `json:"active"`
-}
-
-// UsageLastRun describes the latest recorded digest run.
-type UsageLastRun struct {
-	// Time is the run time in RFC3339 form.
-	Time string `json:"time"`
-	// Tokens is the completion tokens spent by that run.
-	Tokens int `json:"tokens"`
-	// Model is the model identifier used by that run.
-	Model string `json:"model"`
-}
-
-// UsageLimits describes the shared daily token budget.
-type UsageLimits struct {
-	// Tokens is the configured daily completion-token limit, zero when unset.
-	Tokens int `json:"tokens"`
-	// TokenPercent is the used share of the limit, rounded to one decimal.
-	TokenPercent float64 `json:"token_percent"`
-}
-
-// UsageStatus is the read-only model usage shown by the redesigned pages.
-//
-// It is aggregated across every mailbox because the daily token budget is
-// shared by the process. No prompt, subject or address is included.
-type UsageStatus struct {
-	Today          UsageToday      `json:"today"`
-	Limits         UsageLimits     `json:"limits"`
-	Providers      []UsageProvider `json:"providers"`
-	Quota          QuotaStatus     `json:"quota"`
-	LastRun        *UsageLastRun   `json:"last_run,omitempty"`
-	NextRunSeconds int64           `json:"next_run_seconds"`
+// MarkResult is the transport copy of a mark outcome.
+type MarkResult struct {
+	// Left is the number of cards left in the digest after the mark.
+	Left int
+	// Marked is the number of cards moved by this request.
+	Marked int
+	// Already counts cards that were already marked.
+	Already int
+	// Skipped counts cards skipped as invisible or without a UID.
+	Skipped int
+	// Revision is the digest revision after the mark.
+	Revision int
 }
 
 // Deps is the set of callbacks the server needs. They are injected so the
@@ -187,14 +123,11 @@ type Deps struct {
 	// DigestWithAccount returns the digest together with the mailbox it was
 	// built for, so the page label and the cards cannot drift apart.
 	DigestWithAccount func() (domain.Digest, string, error)
-	// MarkRead marks one card of the selected mailbox; an empty account id
-	// means the active one.
-	MarkRead func(accountID, uid string) (digest.MarkResult, error)
 	// MarkManyRead marks an explicit selection of the selected mailbox; an
-	// empty account id means the active one.
-	MarkManyRead func(accountID string, req digest.MarkRequest) (digest.MarkResult, error)
+	// empty account id means the active one. The context is the request
+	// context, so a client disconnect or shutdown can abort the mark.
+	MarkManyRead func(ctx context.Context, accountID string, req MarkRequest) (MarkResult, error)
 	RunAsync     func(force bool) error
-	RunActive    func() bool
 	// RunActiveAccount reports a run for one mailbox; an empty id means the
 	// active one.
 	RunActiveAccount func(accountID string) bool
@@ -221,6 +154,11 @@ type Server struct {
 }
 
 // New builds a server with the given dependencies.
+//
+// Required callbacks are validated eagerly: handlers call them without nil
+// checks, so a partially wired server must fail at construction instead of
+// panicking mid-request. SecretStatusFor, SecretProblem and Logger stay
+// optional; Now and Location get defaults.
 func New(deps Deps) *Server {
 	if deps.Now == nil {
 		deps.Now = time.Now
@@ -231,10 +169,54 @@ func New(deps Deps) *Server {
 	if deps.Version == "" {
 		deps.Version = "1.0"
 	}
+	var missing []string
+	require := func(name string, present bool) {
+		if !present {
+			missing = append(missing, name)
+		}
+	}
+	require("UpdateCheck", deps.UpdateCheck != nil)
+	require("LoadConfig", deps.LoadConfig != nil)
+	require("MutateConfig", deps.MutateConfig != nil)
+	require("SaveConfig", deps.SaveConfig != nil)
+	require("SaveSetup", deps.SaveSetup != nil)
+	require("SaveSettings", deps.SaveSettings != nil)
+	require("SecretStatus", deps.SecretStatus != nil)
+	require("MaskedAPIKey", deps.MaskedAPIKey != nil)
+	require("ProviderKey", deps.ProviderKey != nil)
+	require("AddProvider", deps.AddProvider != nil)
+	require("UpdateProvider", deps.UpdateProvider != nil)
+	require("RemoveProvider", deps.RemoveProvider != nil)
+	require("SetActiveProvider", deps.SetActiveProvider != nil)
+	require("TestProvider", deps.TestProvider != nil)
+	require("PrivateDefault", deps.PrivateDefault != nil)
+	require("Quota", deps.Quota != nil)
+	require("Usage", deps.Usage != nil)
+	require("Models", deps.Models != nil)
+	require("Instructions", deps.Instructions != nil)
+	require("SaveInstructions", deps.SaveInstructions != nil)
+	require("AddAccount", deps.AddAccount != nil)
+	require("UpdateAccount", deps.UpdateAccount != nil)
+	require("RemoveAccount", deps.RemoveAccount != nil)
+	require("SetActiveAccount", deps.SetActiveAccount != nil)
+	require("Digest", deps.Digest != nil)
+	require("DigestWithAccount", deps.DigestWithAccount != nil)
+	require("MarkManyRead", deps.MarkManyRead != nil)
+	require("RunAsync", deps.RunAsync != nil)
+	require("RunActiveAccount", deps.RunActiveAccount != nil)
+	require("Selfcheck", deps.Selfcheck != nil)
+	require("Favicon", deps.Favicon != nil)
+	require("CSS", deps.CSS != nil)
+	if len(missing) > 0 {
+		panic("httpapi: New: missing required Deps callbacks: " + strings.Join(missing, ", "))
+	}
 	return &Server{deps: deps}
 }
 
 // Port returns the port the server listens on after Start.
+//
+// The value is published by ListenOn, so a second listen (LAN mode) replaces
+// it; read it only after the final ListenOn call.
 func (s *Server) Port() int { return s.port }
 
 // Listen starts the server on 127.0.0.1:port and returns the listener.
@@ -305,6 +287,9 @@ func (s *Server) Close() error {
 // from the HttpOnly session cookie; the query bootstrap sets the cookie and
 // redirects to the same path without the token. An empty token disables the
 // check, which keeps the loopback-only desktop server unchanged.
+//
+// Must be called before Serve: the token is read per request without
+// synchronization.
 func (s *Server) SetToken(token string) {
 	s.token = token
 }
@@ -314,6 +299,7 @@ func (s *Server) SetToken(token string) {
 // Only the desktop enables it, and only together with a token for LAN clients:
 // the local browser must open the page without a token, while a multi-app
 // Android device must keep the token even on loopback. The default is false.
+// Must be called before Serve, like SetToken.
 func (s *Server) SetLoopbackTrust(trusted bool) {
 	s.trustLoopback = trusted
 }

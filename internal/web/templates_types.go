@@ -73,7 +73,9 @@ type cardView struct {
 	// SortTime is the RFC 3339 instant used by the client-side sort.
 	SortTime string
 	Link     string
-	HasUID   bool
+	// Search is the full Gmail query copied on a phone.
+	Search string
+	HasUID bool
 }
 
 // historyView is one processed message prepared for the ledger.
@@ -95,6 +97,8 @@ type historyView struct {
 	Action       string
 	HasAction    bool
 	Link         string
+	// Search is the full Gmail query copied on a phone.
+	Search string
 }
 
 // PercentScale returns the progress fraction used by the verdict bar's

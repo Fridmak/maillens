@@ -12,6 +12,18 @@ import (
 	"github.com/Fridmak/maillens/internal/notify"
 )
 
+// renderDigest renders with the platform zone for tests that do not care
+// about the presenter.
+func renderDigest(d domain.Digest, history []domain.HistoryEntry) string {
+	return RenderDigestAt(d, history, NewPresenter(time.Local, time.Now()))
+}
+
+// renderSettings renders the settings page without a version or a secret
+// warning.
+func renderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked string) string {
+	return RenderSettingsWithProblem(cfg, instructions, contract, passwordSet, apiKeySet, apiKeyMasked, "", "")
+}
+
 // sampleDigest builds a digest with two entries and one history row.
 func sampleDigest() domain.Digest {
 	now := time.Now()
@@ -72,7 +84,7 @@ func sampleDigest() domain.Digest {
 }
 
 func TestRenderDigestContainsPageParts(t *testing.T) {
-	page := RenderDigest(sampleDigest(), nil)
+	page := renderDigest(sampleDigest(), nil)
 	markers := []string{
 		"<!doctype html>",
 		`<html lang="ru" data-theme="dark">`,
@@ -133,7 +145,7 @@ func TestRenderDigestContainsPageParts(t *testing.T) {
 }
 
 func TestRenderDigestEmbedsAssets(t *testing.T) {
-	page := RenderDigest(sampleDigest(), nil)
+	page := renderDigest(sampleDigest(), nil)
 	if !strings.Contains(digestCSS, ".entry {") || !strings.Contains(digestCSS, "--accent") {
 		t.Fatal("embedded CSS does not look like digest.css")
 	}
@@ -178,7 +190,7 @@ func TestRenderDigestEmptyState(t *testing.T) {
 		Complete:  true,
 		Note:      "Новых писем нет.",
 	}
-	page := RenderDigest(digest, []domain.HistoryEntry{})
+	page := renderDigest(digest, []domain.HistoryEntry{})
 	if !strings.Contains(page, "Новых писем нет") {
 		t.Error("empty digest page does not say that there is no mail")
 	}
@@ -208,7 +220,7 @@ func TestRenderDigestEmptyState(t *testing.T) {
 }
 
 func TestRenderDigestFirstRun(t *testing.T) {
-	page := RenderDigest(domain.Digest{}, nil)
+	page := renderDigest(domain.Digest{}, nil)
 	if !strings.Contains(page, "Пока пусто") {
 		t.Error("first run does not say that no digest was built")
 	}
@@ -235,7 +247,7 @@ func TestRenderDigestShowsProgress(t *testing.T) {
 	digest.Complete = false
 	digest.Scanned = 3
 	digest.Target = 10
-	page := RenderDigest(digest, nil)
+	page := renderDigest(digest, nil)
 	banner := tagWithID(t, page, "verdictBar")
 	if strings.Contains(banner, "hidden") {
 		t.Errorf("running digest hides the verdict bar: %s", banner)
@@ -250,7 +262,7 @@ func TestRenderDigestShowsProgress(t *testing.T) {
 
 func TestRenderDigestUsesDigestHistoryWhenNil(t *testing.T) {
 	digest := sampleDigest()
-	page := RenderDigest(digest, nil)
+	page := renderDigest(digest, nil)
 	if !strings.Contains(page, "Старое письмо") {
 		t.Error("nil history does not fall back to digest.History")
 	}
@@ -277,7 +289,7 @@ func TestRenderDigestEscapesUserData(t *testing.T) {
 			},
 		},
 	}
-	page := RenderDigest(digest, []domain.HistoryEntry{{
+	page := renderDigest(digest, []domain.HistoryEntry{{
 		Subject:    `<script>alert("history")</script>`,
 		Importance: domain.ImportanceLow,
 		Category:   domain.Category(`<b>cat</b>`),
@@ -313,12 +325,12 @@ func TestRenderDigestEscapesUserData(t *testing.T) {
 	}
 }
 
-func TestRenderSettings(t *testing.T) {
+func TestRenderSettingsPage(t *testing.T) {
 	cfg := config.Default()
 	cfg.LLM.Providers[0].Model = "test-model"
 	cfg.MaxEmails = 7
 	cfg.CutoffDate = "2026-12-01"
-	page := RenderSettingsVersion(cfg, `<script>alert("prompt")</script>`, `{"format": "<json>"}`, false, false, "", "1.2.1")
+	page := RenderSettingsWithProblem(cfg, `<script>alert("prompt")</script>`, `{"format": "<json>"}`, false, false, "", "", "1.2.1")
 	markers := []string{
 		"Настройки",
 		`id="mail"`,
@@ -394,7 +406,7 @@ func TestRenderSettings(t *testing.T) {
 func TestRenderSettingsNotifyLevel(t *testing.T) {
 	cfg := config.Default()
 	cfg.NotifyImportance = notify.LevelHigh
-	page := RenderSettings(cfg, "", "", false, false, "")
+	page := renderSettings(cfg, "", "", false, false, "")
 	if !strings.Contains(page, `<option value="high" selected>`) {
 		t.Error("settings page does not preselect the stored notification level")
 	}
@@ -405,8 +417,8 @@ func TestRenderSettingsNotifyLevel(t *testing.T) {
 	}
 }
 
-func TestRenderSettingsVersion(t *testing.T) {
-	page := RenderSettingsVersion(config.Default(), "", "", false, false, "", "1.2.3")
+func TestSettingsVersionShown(t *testing.T) {
+	page := RenderSettingsWithProblem(config.Default(), "", "", false, false, "", "", "1.2.3")
 	if !strings.Contains(page, `id="app-version" type="text" value="1.2.3"`) {
 		t.Error("settings page does not show the build version")
 	}
@@ -416,7 +428,7 @@ func TestRenderSettingsVersion(t *testing.T) {
 }
 
 func TestRenderSettingsDefaults(t *testing.T) {
-	page := RenderSettings(config.Config{}, "", "", false, false, "")
+	page := renderSettings(config.Config{}, "", "", false, false, "")
 	if !strings.Contains(page, `value="openai-fast"`) {
 		t.Error("empty config does not fall back to the default model")
 	}
@@ -453,7 +465,7 @@ func TestRenderSettingsConnectionPanel(t *testing.T) {
 	cfg.PasswordFile = `C:\private\gmail.password`
 	cfg.LLM.Providers[0].APIKeyFile = `C:\private\api.key`
 	cfg.LLM.Providers[0].APIKeyEnv = "MAILLENS_SECRET_ENV"
-	page := RenderSettings(cfg, "", "", true, false, "")
+	page := renderSettings(cfg, "", "", true, false, "")
 	markers := []string{
 		`id="email" type="email" required`,
 		`value="user@example.com"`,
@@ -506,7 +518,7 @@ func TestRenderSettingsMaskedKey(t *testing.T) {
 		Model: "m", MaxTokens: 4000,
 	}
 	cfg.LLM.Active = "work"
-	page := RenderSettings(cfg, "", "", true, true, "sk-1...ghij")
+	page := renderSettings(cfg, "", "", true, true, "sk-1...ghij")
 	if !strings.Contains(page, `id="api-key-masked">sk-1...ghij</code>`) {
 		t.Fatal("settings page does not show the masked key")
 	}
@@ -516,12 +528,12 @@ func TestRenderSettingsMaskedKey(t *testing.T) {
 	if strings.Contains(page, "sk-1234567890") {
 		t.Fatal("settings page contains a full key")
 	}
-	empty := RenderSettings(cfg, "", "", true, true, "")
+	empty := renderSettings(cfg, "", "", true, true, "")
 	if !strings.Contains(empty, `id="api-key-current" hidden`) {
 		t.Fatal("empty mask must hide the current key line")
 	}
 
-	free := RenderSettings(config.Default(), "", "", false, false, "")
+	free := renderSettings(config.Default(), "", "", false, false, "")
 	if !strings.Contains(free, `id="api-key-state">не требуется</span>`) {
 		t.Fatal("a keyless profile must report that no key is required")
 	}
@@ -536,7 +548,7 @@ func TestRenderSettingsPrivacyWarning(t *testing.T) {
 		ID: "acc-test", Email: "user@example.com", IMAPHost: "imap.gmail.com", Enabled: true,
 	}}
 	cfg.ActiveAccount = "acc-test"
-	page := RenderSettings(cfg, "", "", false, false, "")
+	page := renderSettings(cfg, "", "", false, false, "")
 	if !strings.Contains(page, `id="privacy-warning"`) {
 		t.Fatal("a public provider without private mode must show the privacy warning")
 	}
@@ -553,7 +565,7 @@ func TestRenderSettingsPrivacyWarning(t *testing.T) {
 	cfg.Accounts = append(cfg.Accounts, config.Account{
 		ID: "acc-two", Email: "second@example.com", IMAPHost: "imap.gmail.com", Enabled: true,
 	})
-	mixed := RenderSettings(cfg, "", "", false, false, "")
+	mixed := renderSettings(cfg, "", "", false, false, "")
 	if !strings.Contains(mixed, "second@example.com") {
 		t.Fatal("the privacy notice must name the mailbox without private mode")
 	}
@@ -565,7 +577,7 @@ func TestRenderSettingsPrivacyWarning(t *testing.T) {
 	}
 
 	cfg.Accounts = cfg.Accounts[:1]
-	private := RenderSettings(cfg, "", "", false, false, "")
+	private := renderSettings(cfg, "", "", false, false, "")
 	if !strings.Contains(private, `id="privacy-warning" role="note" hidden`) {
 		t.Fatal("the privacy warning must be hidden when every mailbox is private")
 	}
@@ -580,7 +592,7 @@ func TestRenderSettingsPrivacyWarning(t *testing.T) {
 		ID: "acc-test", Email: "user@example.com", IMAPHost: "imap.gmail.com", Enabled: true,
 	}}
 	local.ActiveAccount = "acc-test"
-	localPage := RenderSettings(local, "", "", false, false, "")
+	localPage := renderSettings(local, "", "", false, false, "")
 	if !strings.Contains(localPage, `id="privacy-warning" role="note" hidden`) {
 		t.Fatal("a loopback keyless provider must not show the privacy warning")
 	}
@@ -591,7 +603,7 @@ func TestRenderSettingsPrivacyWarning(t *testing.T) {
 
 func TestRenderSettingsNewAccountPrivateDefault(t *testing.T) {
 	cfg := config.Default()
-	page := RenderSettings(cfg, "", "", false, false, "")
+	page := renderSettings(cfg, "", "", false, false, "")
 	if !strings.Contains(page, `id="new-private" type="checkbox" role="switch" checked`) {
 		t.Fatal("a free provider must check private mode for a new mailbox")
 	}
@@ -606,7 +618,7 @@ func TestRenderSettingsNewAccountPrivateDefault(t *testing.T) {
 		ID: "work", Name: "Работа", BaseURL: "https://api.example.com/v1", Model: "m",
 	}
 	cfg.LLM.Active = "work"
-	paid := RenderSettings(cfg, "", "", false, false, "")
+	paid := renderSettings(cfg, "", "", false, false, "")
 	if !strings.Contains(paid, `id="new-private" type="checkbox" role="switch">`) {
 		t.Fatal("a keyed provider must leave private mode off by default")
 	}
@@ -615,7 +627,7 @@ func TestRenderSettingsNewAccountPrivateDefault(t *testing.T) {
 func TestRenderSettingsModelPicker(t *testing.T) {
 	cfg := config.Default()
 	cfg.LLM.Providers[0].Model = "current-model"
-	page := RenderSettings(cfg, "", "", false, false, "")
+	page := renderSettings(cfg, "", "", false, false, "")
 	markers := []string{
 		`id="model-selected" type="hidden" value="current-model"`,
 		`id="model-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="model-sheet"`,
@@ -688,7 +700,7 @@ func TestSettingsScriptShowsProviderPause(t *testing.T) {
 func TestRenderSettingsEscapesEmail(t *testing.T) {
 	cfg := config.Default()
 	cfg.Email = `"><script>alert("email")</script>`
-	page := RenderSettings(cfg, "", "", false, false, "")
+	page := renderSettings(cfg, "", "", false, false, "")
 	if strings.Contains(page, `<script>alert("email")</script>`) {
 		t.Error("email is not escaped")
 	}
@@ -769,20 +781,20 @@ func TestFormatHelpers(t *testing.T) {
 		t.Errorf("shortDateAt(empty) = %q", got)
 	}
 	wantFull := today.Format("2 ") + monthsFull[today.Month()-1] + today.Format(" 2006, 15:04")
-	if got := fullDateTime(today.Format(time.RFC3339)); got != wantFull {
-		t.Errorf("fullDateTime(today) = %q, want %q", got, wantFull)
+	if got := fullDateTimeAt(today.Format(time.RFC3339), time.Local); got != wantFull {
+		t.Errorf("fullDateTimeAt(today, time.Local) = %q, want %q", got, wantFull)
 	}
-	if got := fullDateTime("garbage value of some length"); got != "garbage value of" {
-		t.Errorf("fullDateTime(invalid) = %q", got)
+	if got := fullDateTimeAt("garbage value of some length", time.Local); got != "garbage value of" {
+		t.Errorf("fullDateTimeAt(invalid, time.Local) = %q", got)
 	}
-	if got := fullDateTime(""); got != "" {
-		t.Errorf("fullDateTime(empty) = %q", got)
+	if got := fullDateTimeAt("", time.Local); got != "" {
+		t.Errorf("fullDateTimeAt(empty, time.Local) = %q", got)
 	}
-	if got := isoDate("Thu, 04 Dec 2026 09:10:00 +0300 (MSK)"); got == "" {
+	if got := isoDateAt("Thu, 04 Dec 2026 09:10:00 +0300 (MSK)", time.Local); got == "" {
 		t.Error("isoDate did not parse an RFC 5322 date with a zone comment")
 	}
-	if got := isoDate("nonsense"); got != "" {
-		t.Errorf("isoDate(invalid) = %q", got)
+	if got := isoDateAt("nonsense", time.Local); got != "" {
+		t.Errorf("isoDateAt(invalid, time.Local) = %q", got)
 	}
 }
 
@@ -858,21 +870,24 @@ func TestPluralRU(t *testing.T) {
 		111: "писем",
 	}
 	for count, want := range cases {
-		if got := pluralRU(count, "письмо", "письма", "писем"); got != want {
-			t.Errorf("pluralRU(%d) = %q, want %q", count, got, want)
+		if got := domain.PluralRU(count, "письмо", "письма", "писем"); got != want {
+			t.Errorf("domain.PluralRU(%d) = %q, want %q", count, got, want)
 		}
 	}
-	if got := pluralRU(-1, "письмо", "письма", "писем"); got != "письмо" {
-		t.Errorf("pluralRU(-1) = %q", got)
+	if got := domain.PluralRU(-1, "письмо", "письма", "писем"); got != "письмо" {
+		t.Errorf("domain.PluralRU(-1) = %q", got)
 	}
 }
 
 func TestGmailLink(t *testing.T) {
-	if got := gmailLink("<one@example.com>", "ignored"); got != "https://mail.google.com/mail/u/0/#search/rfc822msgid%3A%3Cone%40example.com%3E" {
+	if got := gmailLink("<one@example.com>", "ignored", ""); got != "https://mail.google.com/mail/u/0/#search/rfc822msgid%3A%3Cone%40example.com%3E" {
 		t.Errorf("gmailLink with Message-ID = %q", got)
 	}
-	if got := gmailLink("", "два слова"); !strings.HasSuffix(got, "%D0%B4%D0%B2%D0%B0%20%D1%81%D0%BB%D0%BE%D0%B2%D0%B0") {
+	if got := gmailLink("", "два слова", ""); !strings.Contains(got, "%D0%B4%D0%B2%D0%B0%20%D1%81%D0%BB%D0%BE%D0%B2%D0%B0") {
 		t.Errorf("gmailLink with subject = %q", got)
+	}
+	if got := gmailLink("", "два слова", "Sender <sender@example.com>"); !strings.Contains(got, "from%3A%28example.com%29") {
+		t.Errorf("gmailLink must use the sender domain = %q", got)
 	}
 }
 
@@ -918,7 +933,7 @@ func TestLevelHelpers(t *testing.T) {
 }
 
 func TestMobilePageContract(t *testing.T) {
-	page := RenderDigest(domain.Digest{}, nil)
+	page := renderDigest(domain.Digest{}, nil)
 	if !strings.Contains(page, "viewport-fit=cover") {
 		t.Fatal("viewport does not cover the safe area")
 	}
@@ -953,7 +968,7 @@ func TestPagesHaveUniqueIDs(t *testing.T) {
 	presenter := NewPresenter(time.UTC, time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC))
 	pages := map[string]string{
 		"digest":   RenderDigestAt(sampleDigest(), nil, presenter),
-		"settings": RenderSettings(config.Default(), "", "", false, false, ""),
+		"settings": renderSettings(config.Default(), "", "", false, false, ""),
 		"check":    RenderCheck(),
 		"help":     RenderHelpPassword(),
 	}

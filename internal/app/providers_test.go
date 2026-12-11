@@ -24,7 +24,7 @@ func TestLLMAdapterKeepsUsageOfFailedAttempt(t *testing.T) {
 	defer server.Close()
 
 	adapter := llmAdapter{client: llm.New(llm.Options{
-		BaseURL: server.URL, Model: "test-model", Timeout: 5 * time.Second,
+		BaseURL: server.URL, Model: "test-model", APIKey: "test-key", Timeout: 5 * time.Second,
 	})}
 	completion, err := adapter.Complete(context.Background(), "prompt")
 	if err == nil {

@@ -13,4 +13,9 @@
     <string name="error_foreground_blocked">Система не разрешила фоновую службу. Нажмите «Запустить MailLens», чтобы попробовать снова.</string>
     <string name="status_stopped">MailLens остановлен.\n\nФоновая проверка почты не выполняется.</string>
     <string name="action_start">Запустить MailLens</string>
+    <string name="status_server_lost">Сервер недоступен.\n\nНажмите «Запустить MailLens», чтобы попробовать снова.</string>
+    <string name="permission_notifications_title">Уведомления отключены</string>
+    <string name="permission_notifications_message">Без уведомлений не видно, что MailLens проверяет почту в фоне, и нельзя быстро остановить сбор. Разрешите уведомления в настройках приложения.</string>
+    <string name="permission_open_settings">Открыть настройки</string>
+    <string name="permission_not_now">Не сейчас</string>
 </resources>

@@ -12,12 +12,13 @@ import (
 	"github.com/Fridmak/maillens/internal/timewindow"
 )
 
-// ErrStaleRevision means the digest changed between rendering and marking.
-var ErrStaleRevision = errors.New("digest: digest changed during the request")
-
-// ErrStaleUIDValidity means the digest was built for a previous mailbox
-// UIDVALIDITY, so its cards describe messages the journal no longer tracks.
-var ErrStaleUIDValidity = errors.New("digest: digest belongs to a previous uidvalidity")
+// Stale-mark errors are owned by domain so the transport can map them
+// without importing this package for the values. The aliases keep the
+// historical digest.Err* names working.
+var (
+	ErrStaleRevision    = domain.ErrStaleRevision
+	ErrStaleUIDValidity = domain.ErrStaleUIDValidity
+)
 
 // ensureCurrentUIDValidity rejects a digest produced under a different
 // UIDVALIDITY than the one the journal currently tracks.

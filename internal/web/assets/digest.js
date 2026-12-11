@@ -103,6 +103,49 @@
     return isNaN(date.getTime()) ? new Date(0) : date;
   }
 
+  // gmailQuery builds the full search query copied on a phone. The server
+  // sends item.search; the local form keeps an older payload usable.
+  function gmailQuery(item) {
+    if (item && item.search) return String(item.search);
+    var messageID = String((item && item.message_id) || '').trim();
+    var lower = messageID.toLowerCase();
+    var usable = messageID &&
+      lower.indexOf('smtpin_added_broken') === -1 &&
+      lower.indexOf('smtp_in_added_broken') === -1 &&
+      !/@mx\.google\.com$/.test(lower);
+    if (usable) return 'rfc822msgid:' + messageID;
+    var parts = [];
+    var email = parseFrom((item && item.from) || '').email;
+    var at = email.lastIndexOf('@');
+    var sender = '';
+    if (at > 0 && at < email.length - 1) {
+      sender = email.slice(at + 1).toLowerCase();
+    } else {
+      // Mirror the Go sender fallback: the raw From value, trimmed of angle
+      // brackets and quotes, when no address could be extracted.
+      var raw = String((item && item.from) || '').trim();
+      var lt = raw.lastIndexOf('<');
+      var gt = raw.lastIndexOf('>');
+      if (lt >= 0 && gt > lt + 1) raw = raw.slice(lt + 1, gt);
+      sender = raw.replace(/^["'\s]+|["'\s]+$/g, '');
+    }
+    if (sender) parts.push('from:(' + sender + ')');
+    var subject = String((item && item.subject) || '').trim();
+    if (subject === '(без темы)') subject = '';
+    if (subject) {
+      parts.push('subject:("' + subject.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '")');
+    }
+    return parts.join(' ') || subject;
+  }
+
+  function itemLink(item) {
+    if (item && item.link) return item.link;
+    if (item && item.gmail_id) {
+      return 'https://mail.google.com/mail/u/0/#all/' + String(item.gmail_id).toLowerCase();
+    }
+    return '';
+  }
+
   function mapItem(item) {
     return {
       uid: String(item.uid || ''),
@@ -114,7 +157,8 @@
       summary: item.summary || '',
       action: item.action || '',
       date: toDate(item.date),
-      link: item.link || ''
+      link: itemLink(item),
+      search: gmailQuery(item)
     };
   }
 
@@ -123,10 +167,12 @@
       level: levelOf(entry.importance),
       badge: entry.importance || LEVEL_LABEL[levelOf(entry.importance)],
       subject: entry.subject || '(без темы)',
+      from: entry.from || '',
       category: entry.category || '',
       summary: entry.summary || '',
       action: entry.action || '',
-      link: entry.link || '',
+      link: itemLink(entry),
+      search: gmailQuery(entry),
       date: toDate(entry.date),
       processed: toDate(entry.processed)
     };
@@ -219,6 +265,8 @@
 
     var meta = [];
     if (from) meta.push(from.textContent.trim());
+    var time = card.querySelector('.entry-time');
+    if (time) meta.push(time.getAttribute('title') || time.textContent.trim());
     if (category) meta.push(category.textContent.trim());
     if (flag) meta.push(flag.textContent.trim());
     detailMeta.textContent = meta.join(' · ');
@@ -233,6 +281,8 @@
       detailAction.hidden = true;
     }
     detailGmail.href = gmail ? gmail.href : '#';
+    detailGmail.setAttribute('data-search', gmail ? (gmail.getAttribute('data-search') || '') : '');
+    detailGmail.setAttribute('data-subject', gmail ? (gmail.getAttribute('data-subject') || '') : '');
     if (read && read.getAttribute('data-uid')) {
       detailRead.hidden = false;
       detailRead.setAttribute('data-uid', read.getAttribute('data-uid'));
@@ -260,8 +310,9 @@
     var domain = domainOf(sender.email);
     var iso = item.date.toISOString();
     var action = item.action
-      ? '<a class="entry-action" href="' + esc(safeLink(item.link)) + '" target="_blank" rel="noopener">' +
-        esc(item.action) + '</a>'
+      ? '<div class="entry-do"><span class="entry-do-label">Что сделать</span>' +
+        '<a class="entry-action" href="' + esc(safeLink(item.link)) + '" target="_blank" rel="noopener">' +
+        esc(item.action) + '</a></div>'
       : '';
     var read = item.uid
       ? '<button class="entry-read" type="button" data-uid="' + esc(item.uid) + '"' +
@@ -292,17 +343,18 @@
           '<span class="entry-flag">' + esc(item.badge) + '</span>' +
         '</div>' +
         '<h2 class="entry-title">' + esc(item.subject) + '</h2>' +
-        '<div class="entry-main">' + summary +
-          '<div class="entry-actions">' + action +
+        '<div class="entry-main">' + summary + action +
+          '<div class="entry-actions">' +
             '<button class="entry-detail" type="button" aria-label="Показать описание: ' + esc(item.subject) + '">' +
-            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">' +
+            '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">' +
             '<circle cx="12" cy="12" r="8.5"></circle><path d="M12 8.2v.2M12 11v5"></path></svg>' +
             '<span class="detail-label">Описание</span></button>' +
             '<a class="entry-gmail" href="' + esc(safeLink(item.link)) + '" target="_blank" rel="noopener"' +
+            ' data-subject="' + esc(item.subject) + '" data-search="' + esc(item.search) + '"' +
             ' aria-label="Открыть в Gmail: ' + esc(item.subject) + '">' +
-            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">' +
+            '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">' +
             '<rect x="3" y="5.5" width="18" height="13" rx="1.5"></rect><path d="M3.6 6.6l8.4 6 8.4-6"></path></svg>' +
-            '<span class="gmail-label">Открыть в Gmail</span></a>' + read +
+            '<span class="gmail-label">Gmail</span></a>' + read +
           '</div>' +
         '</div>' +
       '</div>' +
@@ -310,7 +362,8 @@
   }
 
   function ledgerRowHtml(entry) {
-    var link = entry.link || ('https://mail.google.com/mail/u/0/#search/' + encodeURIComponent(entry.subject));
+    var link = entry.link ||
+      ('https://mail.google.com/mail/u/0/#search/' + encodeURIComponent(entry.search || entry.subject));
     var meta = '';
     if (entry.category) meta += '<span>' + esc(entry.category) + '</span>';
     meta += '<span>получено ' + esc(fullDate(entry.date)) + '</span>';
@@ -333,7 +386,8 @@
       '</summary>' +
       '<div class="ledger-detail">' +
         '<p class="ledger-meta">' + meta + '</p>' + summary + action +
-        '<a class="entry-gmail" href="' + esc(safeLink(link)) + '" target="_blank" rel="noopener">' +
+        '<a class="entry-gmail" href="' + esc(safeLink(link)) + '" target="_blank" rel="noopener"' +
+        ' data-subject="' + esc(entry.subject) + '" data-search="' + esc(entry.search) + '">' +
         '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">' +
         '<rect x="3" y="5.5" width="18" height="13" rx="1.5"></rect><path d="M3.6 6.6l8.4 6 8.4-6"></path></svg>' +
         'Открыть в Gmail</a>' +
@@ -480,7 +534,6 @@
     if (!verdict) return;
     verdict.classList.toggle('is-empty', mode === 'empty');
     verdict.classList.toggle('is-error', mode === 'error');
-    verdict.classList.toggle('is-running', mode === 'running');
     if (verdictLine) verdictLine.textContent = line;
     if (verdictNote) verdictNote.textContent = note;
     var showBar = mode === 'running';
@@ -965,4 +1018,123 @@
   // the same markup instead of blanking the page before the fetch resolves.
   refresh(true);
   startPolling();
+
+
+  // Mobile Gmail workaround: the Gmail app cannot open a message from the
+  // public IMAP-derived URL. On a phone the link opens a sheet first: the
+  // sheet shows the subject and copies the full search query into Gmail
+  // search, which finds the message even when the direct fragment fails.
+  // The direct link stays available below. The query lives in a JS variable;
+  // no hidden focusable field is kept in the sheet.
+  var mailOpenSheet = document.getElementById('mailOpenSheet');
+  var mailOpenSubjectBox = document.getElementById('mailOpenSubjectBox');
+  var mailOpenCopyBtn = document.getElementById('mailOpenCopyBtn');
+  var mailCopyCard = document.querySelector('.mail-copy-card');
+  var mailOpenLink = document.getElementById('mailOpenLink');
+  var mailOpenStatus = document.getElementById('mailOpenStatus');
+  var mailOpenClose = document.getElementById('mailOpenClose');
+  var mailOpenQueryText = '';
+
+  function isMobileMail() {
+    return window.matchMedia('(max-width: 900px)').matches || (navigator.maxTouchPoints > 0 && window.matchMedia('(pointer: coarse)').matches);
+  }
+
+  function openMailSheet(query, subject, href) {
+    if (!mailOpenSheet) return false;
+    mailOpenQueryText = query || '';
+    if (mailOpenSubjectBox) mailOpenSubjectBox.textContent = subject || query || '';
+    if (mailOpenLink) mailOpenLink.href = safeLink(href) === '#' ? 'https://mail.google.com/mail/' : href;
+    if (mailOpenStatus) { mailOpenStatus.textContent = ''; mailOpenStatus.dataset.state = ''; }
+    if (typeof mailOpenSheet.showModal === 'function') {
+      mailOpenSheet.showModal();
+    } else {
+      mailOpenSheet.setAttribute('open', '');
+    }
+    if (mailOpenCopyBtn) mailOpenCopyBtn.focus({ preventScroll: true });
+    return true;
+  }
+
+  function closeMailSheet() {
+    if (!mailOpenSheet) return;
+    if (typeof mailOpenSheet.close === 'function' && mailOpenSheet.open) {
+      mailOpenSheet.close();
+    } else {
+      mailOpenSheet.removeAttribute('open');
+    }
+  }
+
+  if (mailOpenClose) {
+    mailOpenClose.addEventListener('click', closeMailSheet);
+  }
+  if (mailOpenSheet) {
+    mailOpenSheet.addEventListener('click', function (event) {
+      if (event.target === mailOpenSheet) closeMailSheet();
+    });
+  }
+  async function copyMailQuery() {
+    var text = mailOpenQueryText;
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      if (mailOpenStatus) {
+        mailOpenStatus.textContent = 'Запрос скопирован.';
+        mailOpenStatus.dataset.state = 'ok';
+      }
+    } catch (error) {
+      // Clipboard API unavailable: select the query in a throwaway field so
+      // the user can copy it manually with the browser's own command.
+      var tmp = document.createElement('textarea');
+      tmp.value = text;
+      tmp.setAttribute('readonly', '');
+      tmp.style.position = 'absolute';
+      tmp.style.left = '-9999px';
+      document.body.appendChild(tmp);
+      tmp.focus();
+      tmp.select();
+      if (mailOpenStatus) {
+        mailOpenStatus.textContent = 'Не удалось скопировать автоматически. Запрос выделен — скопируйте вручную.';
+        mailOpenStatus.dataset.state = 'error';
+      }
+    }
+  }
+
+  // The whole card is the copy target, so a tap that misses the small button
+  // still copies. The button click bubbles here, keeping writes at one.
+  if (mailCopyCard) {
+    mailCopyCard.addEventListener('click', copyMailQuery);
+  }
+
+  document.addEventListener('click', function (event) {
+    var link = event.target.closest('.entry-gmail');
+    if (!link) return;
+    if (mailOpenSheet && mailOpenSheet.contains(link)) return;
+    if (!isMobileMail()) return;
+    var subject = (link.getAttribute('data-subject') || '').trim();
+    if (!subject) {
+      var card = link.closest('.entry, .history-entry, tr');
+      if (card) {
+        var title = card.querySelector('.entry-title, .history-subject');
+        if (title) subject = title.textContent.trim();
+      }
+    }
+    if (!subject && link.getAttribute('aria-label')) {
+      subject = link.getAttribute('aria-label').replace(/^Открыть в Gmail:\s*/i, '').trim();
+    }
+    if (!subject) {
+      var detailTitle = document.getElementById('detailTitle');
+      var detailSheet = document.getElementById('detailSheet');
+      if (detailTitle && detailSheet && detailSheet.open) {
+        subject = detailTitle.textContent.trim();
+      }
+    }
+    var query = link.getAttribute('data-search') || '';
+    var querySubject = subject === '(без темы)' ? '' : subject;
+    if (!query && querySubject) {
+      query = 'subject:("' + querySubject.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '")';
+    }
+    if (!query) return;
+    event.preventDefault();
+    openMailSheet(query, querySubject, link.href);
+  });
+
 })();

@@ -239,24 +239,24 @@ func newServer(t *testing.T) (*Server, *depsFixture) {
 			}
 			return fixture.accountErr
 		},
-		MarkRead: func(accountID, uid string) (digest.MarkResult, error) {
-			fixture.markAccountID = accountID
-			fixture.markUID = uid
-			return fixture.markResult, fixture.markErr
-		},
-		MarkManyRead: func(accountID string, request digest.MarkRequest) (digest.MarkResult, error) {
+		MarkManyRead: func(_ context.Context, accountID string, request MarkRequest) (MarkResult, error) {
 			fixture.markManyCalls++
 			fixture.markManyAccount = accountID
 			fixture.markManyUIDs = request.UIDs
 			fixture.markManyRevision = request.Revision
-			return fixture.markManyResult, fixture.markManyErr
+			return MarkResult{
+				Left:     fixture.markManyResult.Left,
+				Marked:   fixture.markManyResult.Marked,
+				Already:  fixture.markManyResult.Already,
+				Skipped:  fixture.markManyResult.Skipped,
+				Revision: fixture.markManyResult.Revision,
+			}, fixture.markManyErr
 		},
 		RunAsync: func(force bool) error {
 			fixture.runCalls++
 			fixture.runForce = force
 			return fixture.runErr
 		},
-		RunActive: func() bool { return fixture.runBusy },
 		RunActiveAccount: func(id string) bool {
 			if fixture.runBusyAccounts != nil {
 				if busy, ok := fixture.runBusyAccounts[id]; ok {
@@ -1059,14 +1059,11 @@ func TestMarkChecksRequestedAccountBusy(t *testing.T) {
 	}
 }
 
-func TestMarkReadFallsBackWithoutMarkMany(t *testing.T) {
-	server, fixture := newServer(t)
+func TestMarkReadRequiresMarkMany(t *testing.T) {
+	server, _ := newServer(t)
 	server.deps.MarkManyRead = nil
-	if response := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42","account_id":"acc-two"}`, nil); response.Code != http.StatusOK {
-		t.Fatalf("fallback mark: %d %s", response.Code, response.Body.String())
-	}
-	if fixture.markUID != "42" || fixture.markAccountID != "acc-two" {
-		t.Fatalf("fallback request = uid=%q account=%q", fixture.markUID, fixture.markAccountID)
+	if response := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42","account_id":"acc-two"}`, nil); response.Code != http.StatusNotImplemented {
+		t.Fatalf("unconfigured mark: %d %s", response.Code, response.Body.String())
 	}
 }
 
@@ -1097,8 +1094,15 @@ func TestMarkReadStaleRevisionDoesNotMarkCard(t *testing.T) {
 	service := digest.New(digest.Deps{Journal: store})
 
 	server, _ := newServer(t)
-	server.deps.MarkManyRead = func(_ string, request digest.MarkRequest) (digest.MarkResult, error) {
-		return service.MarkManyRead(context.Background(), paths, request, 15)
+	server.deps.MarkManyRead = func(ctx context.Context, _ string, request MarkRequest) (MarkResult, error) {
+		result, err := service.MarkManyRead(ctx, paths, digest.MarkRequest{UIDs: request.UIDs, Revision: request.Revision}, 15)
+		return MarkResult{
+			Left:     result.Left,
+			Marked:   result.Marked,
+			Already:  result.Already,
+			Skipped:  result.Skipped,
+			Revision: result.Revision,
+		}, err
 	}
 
 	stale := do(t, server, http.MethodPost, "/api/mark", `{"uid":"42","revision":3}`, nil)
@@ -1515,6 +1519,39 @@ func TestLANHostAllowlist(t *testing.T) {
 	}
 	if err := server.AllowHost("192.168.0.47:not-a-port"); err == nil {
 		t.Fatal("invalid host accepted")
+	}
+}
+
+// TestLANPostPassesHandlerGuard proves a mutating POST from a registered LAN
+// host passes both the middleware and the handler-level guard. Regression
+// test: handlers used the loopback-only package check and answered 403.
+func TestNewPanicsOnMissingDeps(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("New with empty Deps did not panic")
+		}
+	}()
+	_ = New(Deps{})
+}
+
+func TestLANPostPassesHandlerGuard(t *testing.T) {
+	server, fixture := newServer(t)
+	server.SetToken("secret-token")
+	if err := server.AllowHost("192.168.0.47"); err != nil {
+		t.Fatalf("allow host: %v", err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/api/mark", strings.NewReader(`{"uid":"42"}`))
+	request.Host = "192.168.0.47:47821"
+	request.RemoteAddr = "192.168.0.47:5555"
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(tokenHeader, "secret-token")
+	recorder := httptest.NewRecorder()
+	server.Handler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("LAN POST mark: status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if fixture.markUID != "42" && (len(fixture.markManyUIDs) != 1 || fixture.markManyUIDs[0] != "42") {
+		t.Fatalf("marked uid=%q uids=%v, want 42", fixture.markUID, fixture.markManyUIDs)
 	}
 }
 

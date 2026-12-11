@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Fridmak/maillens/internal/llmprovider"
 )
@@ -558,40 +557,6 @@ func TestEffectiveMaxEmails(t *testing.T) {
 		if got := cfg.EffectiveMaxEmails(); got != tt.want {
 			t.Errorf("MaxEmails %d: EffectiveMaxEmails() = %d, want %d", tt.value, got, tt.want)
 		}
-	}
-}
-
-func TestCutoffTime(t *testing.T) {
-	empty := Default()
-	moment, ok, err := empty.CutoffTime()
-	if err != nil {
-		t.Fatalf("CutoffTime() error = %v", err)
-	}
-	if ok {
-		t.Error("CutoffTime() ok = true for an empty cutoff")
-	}
-	if !moment.IsZero() {
-		t.Errorf("CutoffTime() = %v, want zero time", moment)
-	}
-
-	cfg := Config{CutoffDate: " 2026-12-05 "}
-	moment, ok, err = cfg.CutoffTime()
-	if err != nil {
-		t.Fatalf("CutoffTime() error = %v", err)
-	}
-	if !ok {
-		t.Fatal("CutoffTime() ok = false, want true")
-	}
-	if want := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC); !moment.Equal(want) {
-		t.Errorf("CutoffTime() = %v, want %v", moment, want)
-	}
-	if moment.Location() != time.UTC {
-		t.Errorf("CutoffTime() location = %v, want UTC", moment.Location())
-	}
-
-	bad := Config{CutoffDate: "2026-13-01"}
-	if _, ok, err := bad.CutoffTime(); err == nil || ok {
-		t.Errorf("CutoffTime(invalid) = (ok %t, err %v), want an error", ok, err)
 	}
 }
 

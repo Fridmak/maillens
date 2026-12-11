@@ -10,9 +10,10 @@ package llmquota
 import (
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/Fridmak/maillens/internal/platform"
 )
 
 // State is the request count and temporary pause of one local day.
@@ -175,34 +176,5 @@ func (s *Store) save() {
 		return
 	}
 	payload = append(payload, '\n')
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return
-	}
-	tmp, err := os.CreateTemp(dir, filepath.Base(s.path)+".tmp-*")
-	if err != nil {
-		return
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		if tmpName != "" {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(payload); err != nil {
-		_ = tmp.Close()
-		return
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		return
-	}
-	if err := os.Rename(tmpName, s.path); err != nil {
-		return
-	}
-	tmpName = ""
-	_ = os.Chmod(s.path, 0o600)
+	_ = platform.WriteFileAtomic(s.path, payload, 0o600)
 }

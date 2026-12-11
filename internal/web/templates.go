@@ -1,11 +1,15 @@
 package web
 
-import "html/template"
+import (
+	"html/template"
+
+	"github.com/Fridmak/maillens/internal/domain"
+)
 
 // pageTemplates holds every page and shared block.
 var pageTemplates = template.Must(template.New("maillens").Funcs(template.FuncMap{
 	"icon":     icon,
-	"pluralRU": pluralRU,
+	"pluralRU": domain.PluralRU,
 }).Parse(sharedTemplates + digestTemplate + settingsTemplate + checkTemplate + mailLoginHelpTemplate))
 
 // sharedTemplates contains the head, the sidebar and the mobile chrome reused
@@ -51,7 +55,7 @@ if ('serviceWorker' in navigator && !/Android/i.test(navigator.userAgent)) {
 
 {{define "sidebar"}}<aside class="sidebar" aria-label="Навигация и аккаунты">
   <a class="brand" href="/">
-    <span class="brand-glyph">{{icon "brand"}}</span>
+    <img class="brand-icon" src="/favicon.svg" alt="" width="26" height="26">
     <span class="brand-name">MailLens</span>
     {{if .Version}}<span class="brand-tail">v{{.Version}}</span>{{end}}
   </a>
@@ -109,11 +113,11 @@ if ('serviceWorker' in navigator && !/Android/i.test(navigator.userAgent)) {
 
 {{define "mobilebar"}}<div class="mobile-bar">
   <a class="brand" href="/">
-    <span class="brand-glyph">{{icon "brand"}}</span>
+    <img class="brand-icon" src="/favicon.svg" alt="" width="26" height="26">
     <span class="brand-name">MailLens</span>
   </a>
   <div class="mobile-account-slot" id="mobile-account-slot"></div>
-  <div class="mobile-actions">{{template "theme_switch" .}}</div>
+  <div class="mobile-actions"><button class="theme-single" type="button" data-theme-toggle aria-label="Сменить тему"><span class="theme-ic-sun">{{icon "sun"}}</span><span class="theme-ic-moon">{{icon "moon"}}</span></button>{{template "theme_switch" .}}</div>
 </div>{{end}}
 
 {{define "tabbar"}}<nav class="tabbar" aria-label="Разделы">
@@ -121,7 +125,7 @@ if ('serviceWorker' in navigator && !/Android/i.test(navigator.userAgent)) {
   {{end}}
 </nav>{{end}}
 
-{{define "toast"}}<div class="toast" id="toast" role="status" aria-live="polite">{{icon "check"}}<span id="toast-text"></span></div>{{end}}
+{{define "toast"}}<div class="toast" id="toast" role="status" aria-live="polite"><span class="toast-ok">{{icon "check"}}</span><span class="toast-err">{{icon "error"}}</span><span id="toast-text"></span></div>{{end}}
 
 {{define "run"}}<div class="run" data-run>
   <div class="head-actions">

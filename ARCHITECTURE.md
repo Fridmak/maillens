@@ -5,7 +5,7 @@
 
 ## Правила
 
-- Один пакет — одна ответственность. Зависимости идут только вниз: `cmd` → `app`/`httpapi` → сервисы → `domain`.
+- Один пакет — одна ответственность. Зависимости идут только вниз: `cmd` → `app` → `httpapi` → сервисы → `domain`; `app` и `httpapi` делят DTO и sentinel-ошибки из `domain`, транспорт не импортирует `app`.
 - Пакеты не знают о `main`, не читают глобальные переменные и не пишут в `stdout` без необходимости.
 - Все внешние эффекты (IMAP, LLM, файлы, уведомления, часы) скрыты за интерфейсами и подменяются в тестах.
 - Секретов в коде нет. Пароли почт и ключи модели шифруются и лежат в локальной SQLite `secrets.db`; env и старые файлы остаются fallback-источниками и читаются при миграции. `config.json`, `maillens.db`, `secrets.db`, `secrets.key`, `llm-quota.json`, `state.json`, `output/`, логи и `.exe` в `.gitignore`.
@@ -131,6 +131,8 @@ type Journal interface {
     AddMarked(ctx, []domain.HistoryEntry) (int, error)    // отметки пользователя, с seen_message_ids
     History(ctx, limit int) ([]domain.HistoryEntry, error)
     Count(ctx) (int, error)
+    MissingGmailIDs(ctx, limit int) ([]string, error) // UID без gmail_id, для дозаполнения
+    SetGmailIDs(ctx, map[string]gmail.Ref) error      // сохраняет X-GM-MSGID и прямую ссылку
 }
 
 // timewindow: one calendar date means the same thing everywhere.
@@ -187,7 +189,7 @@ func (s *Service) MarkManyRead(ctx context.Context, paths Paths, req MarkRequest
 // ErrStaleUIDValidity -> 409 stale-validity
 
 // httpapi
-func New(deps Deps) *Server
+func New(deps Deps) *Server // валидирует обязательные колбэки и паникует со списком отсутствующих
 func (s *Server) SetToken(token string) // header или ?token= -> HttpOnly cookie
 func (s *Server) SetLoopbackTrust(trusted bool) // desktop: 127.0.0.1 без токена
 func (s *Server) AllowHost(host string) error // один не-loopback authority для LAN
@@ -205,9 +207,9 @@ func (a *App) AddProvider(llmprovider.Profile, string) (llmprovider.Profile, err
 func (a *App) UpdateProvider(llmprovider.Profile, string) error
 func (a *App) RemoveProvider(id string) error
 func (a *App) SetActiveProvider(id string) error
-func (a *App) TestProvider(ctx context.Context, id string) (httpapi.ProviderTest, error)
+func (a *App) TestProvider(ctx context.Context, id string) (domain.ProviderTest, error)
 func (a *App) Models(ctx context.Context) ([]string, error) // активный профиль, ключ через secrets.APIKeyFor
-func (a *App) QuotaStatus() httpapi.QuotaStatus
+func (a *App) QuotaStatus() domain.QuotaStatus
 func (a *App) PrivateDefault() bool // публичный профиль включает приватный режим у новой почты
 ```
 

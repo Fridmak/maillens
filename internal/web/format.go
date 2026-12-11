@@ -2,12 +2,12 @@ package web
 
 import (
 	"fmt"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/gmail"
 	"github.com/Fridmak/maillens/internal/maildate"
 )
 
@@ -96,25 +96,6 @@ func parseFrom(raw string) sender {
 	return sender{Name: name, Email: email}
 }
 
-// pluralRU returns the Russian plural form for count.
-//
-// The count is treated as non-negative, so a negative value selects many.
-func pluralRU(count int, one, few, many string) string {
-	if count < 0 {
-		count = -count
-	}
-	last := count % 10
-	lastTwo := count % 100
-	switch {
-	case last == 1 && lastTwo != 11:
-		return one
-	case last >= 2 && last <= 4 && (lastTwo < 10 || lastTwo >= 20):
-		return few
-	default:
-		return many
-	}
-}
-
 // parseTimeAt parses a stored date, interpreting zone-less values in loc.
 func parseTimeAt(value string, loc *time.Location) (time.Time, bool) {
 	return maildate.Parse(value, loc)
@@ -146,15 +127,10 @@ func shortDateAt(value string, now time.Time) string {
 	}
 }
 
-// fullDateTime formats a message date for the expanded card body.
+// fullDateTimeAt formats a message date for the expanded card body.
 //
 // The result looks like "4 декабря 2026, 09:10". Unparseable values are
 // returned trimmed to 16 runes, and empty values yield an empty string.
-func fullDateTime(value string) string {
-	return fullDateTimeAt(value, time.Local)
-}
-
-// fullDateTimeAt is fullDateTime in an explicit zone.
 func fullDateTimeAt(value string, loc *time.Location) string {
 	text := strings.TrimSpace(value)
 	if text == "" {
@@ -182,11 +158,6 @@ func isoDateAt(value string, loc *time.Location) string {
 		return ""
 	}
 	return moment.UTC().Format(time.RFC3339)
-}
-
-// isoDate is isoDateAt in the platform zone.
-func isoDate(value string) string {
-	return isoDateAt(value, time.Local)
 }
 
 // formatGeneratedAt formats the digest generation timestamp for the hero line.
@@ -221,17 +192,11 @@ func truncateRunes(value string, limit int) string {
 
 // gmailLink returns a Gmail search URL that opens one message.
 //
-// A Message-ID is more precise than a subject, so it wins when both are
-// present. The query is escaped with %20 for spaces, matching urllib.quote of
-// the Python version.
-func gmailLink(messageID, subject string) string {
-	const base = "https://mail.google.com/mail/u/0/#search/"
-	query := subject
-	if strings.TrimSpace(messageID) != "" {
-		query = "rfc822msgid:" + strings.TrimSpace(messageID)
-	}
-	escaped := strings.ReplaceAll(url.QueryEscape(query), "+", "%20")
-	return base + escaped
+// It is the fallback for a card whose stored link is empty. The account is not
+// known at render time, so the URL opens the default Gmail account; direct
+// links built by the IMAP client already carry authuser.
+func gmailLink(messageID, subject, from string) string {
+	return gmail.SearchLink(gmail.SearchQuery(messageID, subject, from), "")
 }
 
 // splitMode separates the mode label from the cutoff suffix.

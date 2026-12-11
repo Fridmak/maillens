@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -63,6 +64,7 @@ var (
 	procLoadIconW        = user32.NewProc("LoadIconW")
 	procExtractIconExW   = shell32.NewProc("ExtractIconExW")
 	procShellNotifyIcon  = shell32.NewProc("Shell_NotifyIconW")
+	procRegisterMessageW = user32.NewProc("RegisterWindowMessageW")
 	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
 	procUnregisterClassW = user32.NewProc("UnregisterClassW")
 )
@@ -125,9 +127,34 @@ type state struct {
 	nid       notifyIconData
 	done      chan struct{}
 	once      sync.Once
+	// taskbarCreated is the registered Explorer-restart broadcast message.
+	taskbarCreated uint32
 }
 
-var current *state
+var (
+	current   *state
+	currentMu sync.Mutex
+)
+
+func setCurrent(s *state) {
+	currentMu.Lock()
+	current = s
+	currentMu.Unlock()
+}
+
+func currentState() *state {
+	currentMu.Lock()
+	defer currentMu.Unlock()
+	return current
+}
+
+func clearCurrent(s *state) {
+	currentMu.Lock()
+	if current == s {
+		current = nil
+	}
+	currentMu.Unlock()
+}
 
 // Start creates the tray icon and returns a function that removes it.
 //
@@ -140,7 +167,7 @@ func Start(opts Options) (func(), error) {
 		return nil, err
 	}
 	s := &state{opts: opts, className: className, done: make(chan struct{})}
-	current = s
+	setCurrent(s)
 	ready := make(chan error, 1)
 	go s.run(ready)
 	if err := <-ready; err != nil {
@@ -194,10 +221,14 @@ func (s *state) run(ready chan<- error) {
 		Icon:            icon,
 	}
 	setTip(&s.nid.Tip, s.opts.Title)
-	if ok, _, err := procShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&s.nid))); ok == 0 {
+	if taskbarName, err := syscall.UTF16PtrFromString("TaskbarCreated"); err == nil {
+		ret, _, _ := procRegisterMessageW.Call(uintptr(unsafe.Pointer(taskbarName)))
+		s.taskbarCreated = uint32(ret) // #nosec G115 -- registered message ids fit in 32 bits
+	}
+	if !s.addIcon() {
 		procDestroyWindow.Call(hwnd)
 		procUnregisterClassW.Call(uintptr(unsafe.Pointer(s.className)), instance)
-		ready <- errors.New("tray: Shell_NotifyIcon failed: " + err.Error())
+		ready <- errors.New("tray: Shell_NotifyIcon failed")
 		return
 	}
 	ready <- nil
@@ -269,18 +300,36 @@ func (s *state) stop() {
 		if s.hwnd != 0 {
 			procPostMessageW.Call(s.hwnd, wmClose, 0, 0)
 		}
-		<-s.done
-		if current == s {
-			current = nil
+		// An open context menu runs a modal loop that delays WM_CLOSE; bound
+		// the wait so shutdown never hangs on the tray thread.
+		select {
+		case <-s.done:
+		case <-time.After(5 * time.Second):
 		}
+		clearCurrent(s)
 	})
 }
 
+// addIcon installs (or re-installs) the shell notification icon.
+func (s *state) addIcon() bool {
+	if s.nid.HWnd == 0 {
+		return false
+	}
+	ok, _, _ := procShellNotifyIcon.Call(nimAdd, uintptr(unsafe.Pointer(&s.nid)))
+	return ok != 0
+}
+
 func windowProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
-	s := current
+	s := currentState()
 	if s == nil {
 		ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wparam, lparam)
 		return ret
+	}
+	if s.taskbarCreated != 0 && msg == s.taskbarCreated {
+		// Explorer restarted and dropped every tray icon; re-add ours.
+		s.nid.HWnd = hwnd
+		s.addIcon()
+		return 0
 	}
 	switch msg {
 	case wmApp + 1:

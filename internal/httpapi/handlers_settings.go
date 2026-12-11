@@ -276,7 +276,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 // the old configuration and the old credentials intact. The request body is
 // never logged.
 func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}

@@ -20,7 +20,9 @@ import (
 	"github.com/Fridmak/maillens/internal/timewindow"
 )
 
-// Selfcheck runs local diagnostics without touching the network unless asked.
+// Selfcheck runs local diagnostics plus an IMAP connection check for every
+// mailbox with a stored password. The model is contacted only when includeLLM
+// is set.
 func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 	cfg := a.configSnapshot()
 	checks := make([]httpapi.Check, 0, 12)
@@ -139,12 +141,21 @@ func (a *App) Selfcheck(ctx context.Context, includeLLM bool) []httpapi.Check {
 	if outputDir == "" {
 		add("Запись в output", false, "нет активного аккаунта")
 	} else {
-		probe := filepath.Join(outputDir, ".write_test")
-		if err := os.WriteFile(probe, []byte("ok"), 0o600); err != nil {
+		probe, err := os.CreateTemp(outputDir, ".write_test-*")
+		if err != nil {
 			add("Запись в output", false, activeAccount.Email+": "+err.Error())
 		} else {
-			_ = os.Remove(probe)
-			add("Запись в output", true, activeAccount.Email+": "+outputDir)
+			_, writeErr := probe.WriteString("ok")
+			closeErr := probe.Close()
+			_ = os.Remove(probe.Name())
+			switch {
+			case writeErr != nil:
+				add("Запись в output", false, activeAccount.Email+": "+writeErr.Error())
+			case closeErr != nil:
+				add("Запись в output", false, activeAccount.Email+": "+closeErr.Error())
+			default:
+				add("Запись в output", true, activeAccount.Email+": "+outputDir)
+			}
 		}
 	}
 

@@ -2,7 +2,6 @@ package imap
 
 import (
 	"encoding/base64"
-	"net/url"
 	"strings"
 	"testing"
 )
@@ -47,21 +46,6 @@ func TestDecodeHeader(t *testing.T) {
 				t.Fatalf("decodeHeader(%q) = %q, want %q", test.value, got, test.want)
 			}
 		})
-	}
-}
-
-func TestGmailLink(t *testing.T) {
-	escape := func(value string) string {
-		return strings.ReplaceAll(url.QueryEscape(value), "+", "%20")
-	}
-	if got, want := gmailLink("abc@example.com", "ignored"), gmailSearchBase+escape("rfc822msgid:abc@example.com"); got != want {
-		t.Fatalf("link = %q, want %q", got, want)
-	}
-	if got, want := gmailLink("", "Hello world"), gmailSearchBase+escape("Hello world"); got != want {
-		t.Fatalf("link = %q, want %q", got, want)
-	}
-	if got, want := gmailDirectLink(1278455344230334865), gmailMessageBase+"11bdfc5cae0c8191"; got != want {
-		t.Fatalf("direct link = %q, want %q", got, want)
 	}
 }
 

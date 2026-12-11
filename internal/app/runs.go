@@ -12,7 +12,6 @@ import (
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/digest"
 	"github.com/Fridmak/maillens/internal/domain"
-	"github.com/Fridmak/maillens/internal/httpapi"
 	"github.com/Fridmak/maillens/internal/platform"
 	"github.com/Fridmak/maillens/internal/schedule"
 	"github.com/Fridmak/maillens/internal/timewindow"
@@ -48,7 +47,7 @@ func (a *App) DigestWithAccount() (domain.Digest, string, error) {
 	}
 	current, err := digest.LoadDigest(active.paths.DigestJSON)
 	if errors.Is(err, os.ErrNotExist) {
-		return domain.Digest{AccountID: active.id}, active.id, nil
+		return domain.Digest{AccountID: active.id, AccountEmail: a.accountEmail(active.id)}, active.id, nil
 	}
 	if err != nil {
 		return domain.Digest{}, active.id, err
@@ -70,7 +69,19 @@ func (a *App) DigestWithAccount() (domain.Digest, string, error) {
 	current.Total = len(items)
 	current.Cutoff = cutoff
 	current.AccountID = active.id
+	current.AccountEmail = a.accountEmail(active.id)
+	digest.FillSearchQueries(&current)
 	return current, active.id, nil
+}
+
+// accountEmail returns the configured address of one mailbox, or empty when
+// the account is unknown.
+func (a *App) accountEmail(accountID string) string {
+	account, ok := a.configSnapshot().AccountByID(accountID)
+	if !ok {
+		return ""
+	}
+	return account.Email
 }
 
 // clearCutoffNote removes the cutoff sentences added by cutoffNote while
@@ -113,7 +124,7 @@ func cutoffNote(existing, cutoff string, visible int) string {
 //
 // An empty accountID means the active mailbox, which keeps older callers and
 // the digest page working without knowing the id. An unknown id is reported as
-// httpapi.ErrAccountNotFound so the transport can answer 404 without importing
+// domain.ErrAccountNotFound so the transport can answer 404 without importing
 // the account layout.
 func (a *App) runtimeForAccount(accountID string) (*accountRuntime, error) {
 	accountID = strings.TrimSpace(accountID)
@@ -126,9 +137,35 @@ func (a *App) runtimeForAccount(accountID string) (*accountRuntime, error) {
 	}
 	runtime := a.runtimeFor(accountID)
 	if runtime == nil {
-		return nil, fmt.Errorf("%w: %s", httpapi.ErrAccountNotFound, accountID)
+		return nil, fmt.Errorf("%w: %s", domain.ErrAccountNotFound, accountID)
 	}
 	return runtime, nil
+}
+
+// beginMark serializes one mark operation against the runs and marks of the
+// same account and registers it with Close.
+//
+// Contention is reported as busy instead of queueing: a run can hold the
+// account for minutes, and the page already treats busy as a retryable
+// conflict. The returned function unregisters the mark and releases the
+// account lock.
+func (a *App) beginMark(runtime *accountRuntime) (func(), error) {
+	unlock, ok := runtime.tryLock()
+	if !ok {
+		return nil, domain.ErrBusy
+	}
+	a.runMu.Lock()
+	if a.closing || a.shutdown {
+		a.runMu.Unlock()
+		unlock()
+		return nil, errors.New("app: closed")
+	}
+	a.markWG.Add(1)
+	a.runMu.Unlock()
+	return func() {
+		a.markWG.Done()
+		unlock()
+	}, nil
 }
 
 // MarkRead moves one card of the selected account into its processed journal.
@@ -136,7 +173,7 @@ func (a *App) runtimeForAccount(accountID string) (*accountRuntime, error) {
 // An empty accountID means the active mailbox. The card is marked through the
 // same path as MarkManyRead, so the revision, window and empty-digest rules
 // stay identical.
-func (a *App) MarkRead(accountID, uid string) (digest.MarkResult, error) {
+func (a *App) MarkRead(ctx context.Context, accountID, uid string) (digest.MarkResult, error) {
 	runtime, err := a.runtimeForAccount(accountID)
 	if err != nil {
 		return digest.MarkResult{}, err
@@ -145,7 +182,12 @@ func (a *App) MarkRead(accountID, uid string) (digest.MarkResult, error) {
 	if err != nil {
 		return digest.MarkResult{}, err
 	}
-	return runtime.service.MarkRead(context.Background(), runtime.paths, digest.MarkRequest{
+	done, err := a.beginMark(runtime)
+	if err != nil {
+		return digest.MarkResult{}, err
+	}
+	defer done()
+	return runtime.service.MarkRead(ctx, runtime.paths, digest.MarkRequest{
 		UIDs:   []string{uid},
 		Window: window,
 	}, a.historyLimit)
@@ -157,7 +199,7 @@ func (a *App) MarkRead(accountID, uid string) (digest.MarkResult, error) {
 // An empty accountID means the active mailbox. The selection comes from the
 // page and is intersected with the visible cards and the current time window,
 // so a stale page cannot hide mail the user did not see.
-func (a *App) MarkManyRead(accountID string, req digest.MarkRequest) (digest.MarkResult, error) {
+func (a *App) MarkManyRead(ctx context.Context, accountID string, req digest.MarkRequest) (digest.MarkResult, error) {
 	runtime, err := a.runtimeForAccount(accountID)
 	if err != nil {
 		return digest.MarkResult{}, err
@@ -167,34 +209,12 @@ func (a *App) MarkManyRead(accountID string, req digest.MarkRequest) (digest.Mar
 		return digest.MarkResult{}, err
 	}
 	req.Window = window
-	return runtime.service.MarkManyRead(context.Background(), runtime.paths, req, a.historyLimit)
-}
-
-// MarkAllRead moves every current card of the active account into the
-// processed journal.
-//
-// Deprecated: the page sends an explicit selection to MarkManyRead.
-func (a *App) MarkAllRead() (digest.MarkResult, error) {
-	active := a.activeRuntime()
-	if active == nil {
-		return digest.MarkResult{}, errors.New("app: no mail account configured")
-	}
-	window, err := a.Window()
+	done, err := a.beginMark(runtime)
 	if err != nil {
 		return digest.MarkResult{}, err
 	}
-	current, err := a.Digest()
-	if err != nil {
-		return digest.MarkResult{}, err
-	}
-	uids := make([]string, 0, len(current.Items))
-	for _, item := range current.Items {
-		uids = append(uids, item.UID)
-	}
-	return active.service.MarkManyRead(context.Background(), active.paths, digest.MarkRequest{
-		UIDs:   uids,
-		Window: window,
-	}, a.historyLimit)
+	defer done()
+	return runtime.service.MarkManyRead(ctx, runtime.paths, req, a.historyLimit)
 }
 
 // RunOnce performs one digest run of the active account.
@@ -225,10 +245,17 @@ func (a *App) runRuntime(ctx context.Context, runtime *accountRuntime, cfg confi
 
 // runRuntimeWithModel performs one digest run for a single account.
 //
-// A non-nil sharedModel is reused across accounts in one scheduler pass. Its
+// The whole run is serialized against marks of the same account through the
+// runtime lock; contention is reported as busy instead of queueing. A
+// non-nil sharedModel is reused across accounts in one scheduler pass. Its
 // client keeps the provider pacing and the free-provider guard shared, so the
 // 45-second pause and a 429 cooldown do not reset for every mailbox.
 func (a *App) runRuntimeWithModel(ctx context.Context, runtime *accountRuntime, cfg config.Config, dryRun, force bool, sharedModel digest.Model) (digest.Result, error) {
+	unlock, ok := runtime.tryLock()
+	if !ok {
+		return digest.Result{}, domain.ErrBusy
+	}
+	defer unlock()
 	interval := time.Duration(cfg.MinIntervalMinutes) * time.Minute
 	if !force && interval > 0 && !schedule.Due(runtime.runState.Snapshot(), interval, a.now()) {
 		return digest.Result{}, ErrTooSoon
@@ -236,7 +263,7 @@ func (a *App) runRuntimeWithModel(ctx context.Context, runtime *accountRuntime, 
 	lock, err := platform.Acquire(runtime.lockPath, runLockTTL)
 	if err != nil {
 		if platform.Active(runtime.lockPath, runLockTTL) {
-			return digest.Result{}, httpapi.ErrBusy
+			return digest.Result{}, domain.ErrBusy
 		}
 		return digest.Result{}, fmt.Errorf("app: lock: %w", err)
 	}
@@ -393,7 +420,7 @@ func (a *App) RunAsync(force bool) error {
 			a.pendingForce = true
 		}
 		a.runMu.Unlock()
-		return httpapi.ErrBusy
+		return domain.ErrBusy
 	}
 	a.runBusy = true
 	a.pendingForce = false
@@ -407,7 +434,7 @@ func (a *App) RunAsync(force bool) error {
 		defer cancel()
 		if _, err := a.runRuntime(ctx, active, cfg, false, force); err != nil &&
 			!errors.Is(err, ErrTooSoon) &&
-			!errors.Is(err, httpapi.ErrBusy) &&
+			!errors.Is(err, domain.ErrBusy) &&
 			!errors.Is(err, context.Canceled) {
 			a.Log(fmt.Sprintf("background run: %v", err))
 			title := "MailLens: ошибка сбора"
@@ -589,7 +616,7 @@ func (a *App) Run() error {
 // returns, so the periodic loop cannot start a second digest while the startup
 // pass is still running. Accounts still run one after another inside the pass.
 //
-// It returns httpapi.ErrBusy when another pass already holds the gate and an
+// It returns domain.ErrBusy when another pass already holds the gate and an
 // error wrapping "app: closed" when the application is shutting down. A
 // non-positive interval still performs the one startup pass; it disables only
 // the periodic loop.
@@ -602,7 +629,7 @@ func (a *App) RunStartup() error {
 	}
 	if a.runBusy {
 		a.runMu.Unlock()
-		return httpapi.ErrBusy
+		return domain.ErrBusy
 	}
 	a.runBusy = true
 	a.runWG.Add(1)
@@ -638,7 +665,7 @@ func (a *App) runDueAccounts(cfg config.Config) {
 		_, err := a.runRuntimeWithModel(ctx, runtime, cfg, false, false, sharedModel)
 		cancel()
 		if err != nil && !errors.Is(err, ErrTooSoon) &&
-			!errors.Is(err, httpapi.ErrBusy) && !errors.Is(err, context.Canceled) {
+			!errors.Is(err, domain.ErrBusy) && !errors.Is(err, context.Canceled) {
 			a.Log(fmt.Sprintf("background run %s: %v", account.Email, err))
 			_ = a.notifier.Notify(
 				failureTitle(account.Email),

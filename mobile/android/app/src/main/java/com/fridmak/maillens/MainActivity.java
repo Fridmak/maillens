@@ -2,19 +2,28 @@ package com.fridmak.maillens;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.graphics.Color;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.provider.Settings;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsetsController;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -87,6 +96,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        applySystemBars(isNightMode());
         showMessage("Запуск MailLens…");
         requestNotificationPermission();
         rememberIntent(getIntent());
@@ -97,7 +107,12 @@ public final class MainActivity extends Activity {
         super.onStart();
         active = true;
         Intent intent = new Intent(this, MailLensService.class);
-        startForegroundService(intent);
+        try {
+            startForegroundService(intent);
+        } catch (RuntimeException error) {
+            showFailure(new IllegalStateException(getString(R.string.error_foreground_blocked)));
+            return;
+        }
         if (!bound) {
             bound = bindService(intent, connection, BIND_AUTO_CREATE);
             if (!bound) {
@@ -115,6 +130,43 @@ public final class MainActivity extends Activity {
             return;
         }
         requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != NOTIFICATION_PERMISSION || destroyed || isFinishing()) {
+            return;
+        }
+        boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (granted) {
+            return;
+        }
+        // Without the permission the ongoing notification cannot be shown, so
+        // the user must learn where to enable it instead of losing the
+        // background indicator silently.
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.permission_notifications_title)
+                .setMessage(R.string.permission_notifications_message)
+                .setPositiveButton(R.string.permission_open_settings, (dialog, which) -> openNotificationSettings())
+                .setNegativeButton(R.string.permission_not_now, null)
+                .show();
+    }
+
+    /** Opens this app's notification settings screen. */
+    private void openNotificationSettings() {
+        Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+        try {
+            startActivity(intent);
+        } catch (ActivityNotFoundException ignored) {
+            try {
+                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                        .setData(Uri.parse("package:" + getPackageName())));
+            } catch (ActivityNotFoundException ignoredToo) {
+                // No settings screen exists on this device; nothing to open.
+            }
+        }
     }
 
     /** Installs or reloads the WebView after the server is listening. */
@@ -195,6 +247,51 @@ public final class MainActivity extends Activity {
         return origin(left).equalsIgnoreCase(origin(right));
     }
 
+    /** Reports whether the system is currently in night mode. */
+    private boolean isNightMode() {
+        return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    /** Colors the system bars after the page theme so the chrome never clashes with the page. */
+    private void applySystemBars(boolean dark) {
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        int bar = Color.parseColor(dark ? "#0A0A0A" : "#FFFFFF");
+        window.setStatusBarColor(bar);
+        window.setNavigationBarColor(bar);
+        int lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsetsController controller = window.getInsetsController();
+            if (controller != null) {
+                controller.setSystemBarsAppearance(dark ? 0 : lightBars, lightBars);
+            }
+        } else {
+            View decor = window.getDecorView();
+            int flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                    | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            decor.setSystemUiVisibility(dark
+                    ? decor.getSystemUiVisibility() & ~flags
+                    : decor.getSystemUiVisibility() | flags);
+        }
+    }
+
+    /** Page-side theme bridge: the web theme drives the native system bars. */
+    private final class ThemeBridge {
+        @JavascriptInterface
+        public void setDarkMode(boolean dark) {
+            runOnUiThread(() -> {
+                applySystemBars(dark);
+                if (webView != null) {
+                    webView.setBackgroundColor(Color.parseColor(dark ? "#0A0A0A" : "#FFFFFF"));
+                }
+            });
+        }
+    }
+
     /** Applies the security and rendering settings of the embedded browser. */
     private void configure(WebView view) {
         WebSettings settings = view.getSettings();
@@ -207,11 +304,14 @@ public final class MainActivity extends Activity {
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         settings.setSupportMultipleWindows(false);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
-        settings.setSupportZoom(false);
-        settings.setBuiltInZoomControls(false);
+        // Pinch zoom stays available for low-vision users; the page itself
+        // already lifts form fields to 16px so focus does not trigger it.
+        settings.setSupportZoom(true);
+        settings.setBuiltInZoomControls(true);
         settings.setDisplayZoomControls(false);
         settings.setGeolocationEnabled(false);
         settings.setDatabaseEnabled(false);
+        view.addJavascriptInterface(new ThemeBridge(), "MailLensTheme");
 
         CookieManager cookies = CookieManager.getInstance();
         cookies.setAcceptCookie(true);
@@ -227,6 +327,19 @@ public final class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView browser, String url) {
                 return route(Uri.parse(url));
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame()) {
+                    runOnUiThread(() -> showMessage(getString(R.string.status_server_lost), true));
+                }
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                runOnUiThread(() -> showMessage(getString(R.string.status_server_lost), true));
+                return true;
             }
         });
     }
@@ -340,11 +453,14 @@ public final class MainActivity extends Activity {
             return;
         }
         releaseWebView();
+        float density = getResources().getDisplayMetrics().density;
+        int padding = Math.round(24 * density);
         LinearLayout layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
-        int padding = Math.round(24 * getResources().getDisplayMetrics().density);
+        layout.setGravity(Gravity.CENTER);
         TextView view = new TextView(this);
         view.setPadding(padding, padding, padding, padding);
+        view.setGravity(Gravity.CENTER);
         view.setTextSize(15);
         view.setText(text);
         layout.addView(view);
@@ -352,6 +468,11 @@ public final class MainActivity extends Activity {
             Button start = new Button(this);
             start.setText(R.string.action_start);
             start.setOnClickListener(ignored -> restartServer());
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    Math.round(200 * density), Math.round(48 * density));
+            params.topMargin = Math.round(16 * density);
+            params.gravity = Gravity.CENTER_HORIZONTAL;
+            start.setLayoutParams(params);
             layout.addView(start);
         }
         setContentView(layout);

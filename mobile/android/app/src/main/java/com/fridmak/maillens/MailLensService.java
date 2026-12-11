@@ -34,6 +34,15 @@ public final class MailLensService extends Service {
     /** Action that stops the service and the Go server. */
     static final String ACTION_STOP = "com.fridmak.maillens.action.STOP";
 
+    /**
+     * Action delivered when the user swipes the ongoing notification away.
+     *
+     * Android 14+ lets users dismiss foreground-service notifications despite
+     * {@code setOngoing}; the service reposts its notification at once so the
+     * collection state stays visible while the service keeps running.
+     */
+    static final String ACTION_REPOST_ONGOING = "com.fridmak.maillens.action.REPOST_ONGOING";
+
     /** Channel for the ongoing foreground notification. */
     static final String CHANNEL_BACKGROUND = "maillens_background";
 
@@ -43,9 +52,15 @@ public final class MailLensService extends Service {
     private static final int ONGOING_ID = 1;
 
     /** Persistent state that survives a service recreation. */
-    private static final String PREFS_NAME = "maillens_lifecycle";
+    static final String PREFS_NAME = "maillens_lifecycle";
 
-    private static final String PREF_FOREGROUND_PENDING = "foreground_pending";
+    static final String PREF_FOREGROUND_PENDING = "foreground_pending";
+
+    /** Wake lock expiry; the refresh runnable below renews it while active. */
+    private static final long WAKE_LOCK_TIMEOUT_MS = 10 * 60 * 1000L;
+
+    /** Wake lock renewal cadence, half the timeout. */
+    private static final long WAKE_LOCK_REFRESH_MS = 5 * 60 * 1000L;
 
     /** Notification id used when the system refuses the foreground start. */
     private static final int FOREGROUND_BLOCKED_ID = 2;
@@ -82,9 +97,31 @@ public final class MailLensService extends Service {
     private boolean starting;
     private boolean stopping;
     private boolean startWanted;
+    /** True while the ongoing notification is posted for a live foreground run. */
+    private boolean foregroundActive;
     private long stopEpoch;
     private volatile int lastStartId;
     private PowerManager.WakeLock wakeLock;
+
+    /**
+     * Renews the wake lock while the foreground run is alive.
+     *
+     * The lock is acquired with a timeout so a wedged service cannot hold the
+     * CPU forever; this runnable re-acquires before expiry and stops itself
+     * when the run ends.
+     */
+    private final Runnable wakeLockRefresh = new Runnable() {
+        @Override
+        public void run() {
+            synchronized (lifecycle) {
+                if (destroyed || stopping || !foregroundActive) {
+                    return;
+                }
+            }
+            acquireWakeLock();
+            mainHandler.postDelayed(this, WAKE_LOCK_REFRESH_MS);
+        }
+    };
 
     @Override
     public void onCreate() {
@@ -99,9 +136,12 @@ public final class MailLensService extends Service {
      * Keeps the CPU awake while the service runs, so short background intervals
      * are not postponed by the screen turning off.
      *
-     * A partial wake lock does not keep the screen on; the ongoing notification
-     * still tells the user that collection is active. Repeated calls are
-     * harmless, which lets the start paths share the same guard.
+     * The lock carries a timeout: {@link #wakeLockRefresh} renews it while the
+     * foreground run is alive, and a wedged service loses the lock instead of
+     * holding the CPU forever. A partial wake lock does not keep the screen
+     * on; the ongoing notification still tells the user that collection is
+     * active. Repeated calls are harmless, which lets the start paths share
+     * the same guard.
      */
     private void acquireWakeLock() {
         synchronized (lifecycle) {
@@ -115,7 +155,7 @@ public final class MailLensService extends Service {
             PowerManager.WakeLock lock = manager.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK, "maillens:background");
             lock.setReferenceCounted(false);
-            lock.acquire();
+            lock.acquire(WAKE_LOCK_TIMEOUT_MS);
             wakeLock = lock;
         }
     }
@@ -134,17 +174,35 @@ public final class MailLensService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_REPOST_ONGOING.equals(intent.getAction())) {
+            // The user swiped the ongoing notification away. Repost it at once
+            // while the foreground run is alive; a stopped or destroyed
+            // service must never resurrect itself from this signal.
+            boolean active;
+            synchronized (lifecycle) {
+                active = foregroundActive && !destroyed && !stopping;
+            }
+            if (active) {
+                int text = app == null ? R.string.notification_starting : R.string.notification_running;
+                if (startForegroundNow(getString(text))) {
+                    return START_STICKY;
+                }
+            }
+            return START_NOT_STICKY;
+        }
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             boolean alreadyStopping;
             synchronized (lifecycle) {
                 alreadyStopping = stopping;
                 stopping = true;
                 startWanted = false;
+                foregroundActive = false;
                 // A start that is already inside Mobile.startVersioned must
                 // notice that this stop was requested after it began.
                 stopEpoch++;
             }
             stopForeground(STOP_FOREGROUND_REMOVE);
+            mainHandler.removeCallbacks(wakeLockRefresh);
             if (alreadyStopping) {
                 // A stop worker is already winding the server down; it owns
                 // the lifecycle transition and reports the stopped state.
@@ -178,10 +236,12 @@ public final class MailLensService extends Service {
                 alreadyStopping = stopping;
                 stopping = true;
                 startWanted = false;
+                foregroundActive = false;
                 stopEpoch++;
                 lastFailure = error;
             }
             notifyFailed(error);
+            mainHandler.removeCallbacks(wakeLockRefresh);
             if (alreadyStopping) {
                 stopSelf(startId);
             } else {
@@ -190,8 +250,13 @@ public final class MailLensService extends Service {
             }
             return START_NOT_STICKY;
         }
+        synchronized (lifecycle) {
+            foregroundActive = true;
+        }
         clearForegroundFailure();
         acquireWakeLock();
+        mainHandler.removeCallbacks(wakeLockRefresh);
+        mainHandler.postDelayed(wakeLockRefresh, WAKE_LOCK_REFRESH_MS);
         ensureStarted();
         return START_STICKY;
     }
@@ -293,7 +358,7 @@ public final class MailLensService extends Service {
                 .setContentText(text)
                 .setStyle(new Notification.BigTextStyle().bigText(text))
                 .setContentIntent(content)
-                .setAutoCancel(true)
+                .setAutoCancel(false)
                 .build();
         manager.notify(FOREGROUND_BLOCKED_ID, notification);
     }
@@ -502,6 +567,17 @@ public final class MailLensService extends Service {
 
     /** Replaces the text of the ongoing notification. */
     private void updateOngoing(String text) {
+        boolean active;
+        synchronized (lifecycle) {
+            active = foregroundActive;
+        }
+        if (active) {
+            // Re-post through startForeground so the update re-binds to the
+            // foreground state instead of looking like a plain notification
+            // the user can dismiss for good.
+            startForegroundNow(text);
+            return;
+        }
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager != null) {
             manager.notify(ONGOING_ID, buildOngoing(text));
@@ -517,15 +593,29 @@ public final class MailLensService extends Service {
         Intent stop = new Intent(this, MailLensService.class).setAction(ACTION_STOP);
         PendingIntent stopIntent = PendingIntent.getService(this, 1, stop,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        return new Notification.Builder(this, CHANNEL_BACKGROUND)
+        // Android 14+ allows dismissing even ongoing foreground notifications.
+        // The delete intent reposts this notification immediately, so a swipe
+        // only flickers it instead of hiding a running collector.
+        Intent dismissed = new Intent(this, MailLensService.class).setAction(ACTION_REPOST_ONGOING);
+        PendingIntent dismissedIntent = PendingIntent.getService(this, 3, dismissed,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_BACKGROUND)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle(getString(R.string.notification_title))
                 .setContentText(text)
                 .setContentIntent(content)
                 .setOngoing(true)
+                .setAutoCancel(false)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false)
                 .setCategory(Notification.CATEGORY_SERVICE)
-                .addAction(R.drawable.ic_notification, getString(R.string.notification_stop), stopIntent)
-                .build();
+                .setDeleteIntent(dismissedIntent)
+                .setFlag(Notification.FLAG_NO_CLEAR, true)
+                .addAction(R.drawable.ic_notification, getString(R.string.notification_stop), stopIntent);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        }
+        return builder.build();
     }
 
     /** Creates both notification channels; repeated calls are harmless. */
@@ -554,11 +644,13 @@ public final class MailLensService extends Service {
         App current;
         synchronized (lifecycle) {
             destroyed = true;
+            foregroundActive = false;
             listener = null;
             current = app;
             app = null;
             lifecycle.notifyAll();
         }
+        mainHandler.removeCallbacks(wakeLockRefresh);
         if (current != null) {
             // Avoid blocking the main thread while a digest run is winding down.
             new Thread(current::stop, "maillens-destroy").start();

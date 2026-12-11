@@ -9,6 +9,7 @@ import (
 
 	"github.com/Fridmak/maillens/internal/config"
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/gmail"
 	"github.com/Fridmak/maillens/internal/llmprovider"
 	"github.com/Fridmak/maillens/internal/uimark"
 )
@@ -17,13 +18,6 @@ import (
 var weekdaysFull = [...]string{
 	"Воскресенье", "Понедельник", "Вторник", "Среда",
 	"Четверг", "Пятница", "Суббота",
-}
-
-// RenderDigest returns the self-contained digest page in the platform zone.
-//
-// Deprecated: callers that know the user's zone must use RenderDigestAt.
-func RenderDigest(d domain.Digest, history []domain.HistoryEntry) string {
-	return RenderDigestAt(d, history, NewPresenter(time.Local, time.Now()))
 }
 
 // RenderDigestAt returns the self-contained digest page for one presenter.
@@ -87,8 +81,8 @@ func RenderDigestAt(d domain.Digest, history []domain.HistoryEntry, p Presenter)
 	} else if hasGenerated && d.Pending > 0 {
 		runHint = fmt.Sprintf("Ещё %d %s %s следующего запуска.",
 			d.Pending,
-			pluralRU(d.Pending, "письмо", "письма", "писем"),
-			pluralRU(d.Pending, "ждёт", "ждут", "ждут"))
+			domain.PluralRU(d.Pending, "письмо", "письма", "писем"),
+			domain.PluralRU(d.Pending, "ждёт", "ждут", "ждут"))
 	}
 	runTitle := "Дайджест"
 	if !hasGenerated {
@@ -110,7 +104,7 @@ func RenderDigestAt(d domain.Digest, history []domain.HistoryEntry, p Presenter)
 		Generated:    formatGeneratedAt(d.Generated, p.Location),
 		HasGenerated: hasGenerated,
 		Mode:         strings.TrimSpace(mode),
-		CountText:    fmt.Sprintf("%d %s", len(cards), pluralRU(len(cards), "письмо", "письма", "писем")),
+		CountText:    fmt.Sprintf("%d %s", len(cards), domain.PluralRU(len(cards), "письмо", "письма", "писем")),
 		CountAll:     len(cards),
 		CountHigh:    high,
 		CountMed:     medium,
@@ -123,7 +117,7 @@ func RenderDigestAt(d domain.Digest, history []domain.HistoryEntry, p Presenter)
 		Scanned:      scanned,
 		Target:       target,
 		Pending:      d.Pending,
-		PendingText:  pluralRU(d.Pending, "письмо", "письма", "писем"),
+		PendingText:  domain.PluralRU(d.Pending, "письмо", "письма", "писем"),
 		Percent:      percent,
 		HasItems:     len(cards) > 0,
 		Items:        cards,
@@ -156,7 +150,7 @@ func digestVerdict(high, medium, low, total int, hasGenerated bool, note string,
 			text = "Новых писем нет."
 		}
 		if pending > 0 {
-			text += fmt.Sprintf(" Ещё %d %s ждут следующего запуска.", pending, pluralRU(pending, "письмо", "письма", "писем"))
+			text += fmt.Sprintf(" Ещё %d %s ждут следующего запуска.", pending, domain.PluralRU(pending, "письмо", "письма", "писем"))
 		}
 		return "Пока пусто", text
 	}
@@ -168,7 +162,7 @@ func digestVerdict(high, medium, low, total int, hasGenerated bool, note string,
 	case attention == 1:
 		line = "1 письмо требует внимания"
 	default:
-		line = fmt.Sprintf("%d %s требуют внимания", attention, pluralRU(attention, "письмо", "письма", "писем"))
+		line = fmt.Sprintf("%d %s требуют внимания", attention, domain.PluralRU(attention, "письмо", "письма", "писем"))
 	}
 	parts := make([]string, 0, 3)
 	if high == 0 {
@@ -182,32 +176,12 @@ func digestVerdict(high, medium, low, total int, hasGenerated bool, note string,
 		text += " " + note
 	}
 	if pending > 0 {
-		text += fmt.Sprintf(" Ещё %d %s ждут следующего запуска.", pending, pluralRU(pending, "письмо", "письма", "писем"))
+		text += fmt.Sprintf(" Ещё %d %s ждут следующего запуска.", pending, domain.PluralRU(pending, "письмо", "письма", "писем"))
 	}
 	return line, text
 }
 
-// RenderSettings returns the settings page.
-//
-// Zero config values fall back to the config defaults, so the connection form
-// stays usable on first launch when the mailbox is not filled in yet.
-// passwordSet and apiKeySet drive the "задан" and "не задан" labels, and
-// apiKeyMasked is the display-safe form of the key. The page never receives a
-// full secret value. Empty instructions still render an empty textarea; the
-// caller decides whether that is an error. The contract block is read-only and
-// always comes from the prompt package, never from the textarea.
-func RenderSettings(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked string) string {
-	return RenderSettingsVersion(cfg, instructions, contract, passwordSet, apiKeySet, apiKeyMasked, "")
-}
-
-// RenderSettingsVersion is RenderSettings with the build version shown in the
-// sidebar and the System panel, so an installed APK can be identified without
-// /health.
-func RenderSettingsVersion(cfg config.Config, instructions, contract string, passwordSet, apiKeySet bool, apiKeyMasked, version string) string {
-	return RenderSettingsWithProblem(cfg, instructions, contract, passwordSet, apiKeySet, apiKeyMasked, "", version)
-}
-
-// RenderSettingsWithProblem is RenderSettingsVersion plus a decrypt warning.
+// RenderSettingsWithProblem returns the settings page.
 //
 // secretProblem is shown as a status line above the forms; an empty value
 // hides it. The caller must pass a user-facing sentence without a secret value
@@ -497,13 +471,18 @@ func newCardViewAt(item domain.Item, p Presenter) cardView {
 	from := parseFrom(item.From)
 	subject := strings.TrimSpace(item.Subject)
 	if subject == "" {
-		subject = "(без темы)"
+		subject = domain.NoSubject
 	}
 	action := strings.TrimSpace(item.Action)
 	link := strings.TrimSpace(item.Link)
 	if link == "" {
-		link = gmailLink(item.MessageID, subject)
+		if item.GmailID != "" {
+			link = gmail.DirectLink(item.GmailID, "")
+		} else {
+			link = gmailLink(item.MessageID, subject, item.From)
+		}
 	}
+	search := gmail.SearchQuery(item.MessageID, subject, item.From)
 	summary := strings.TrimSpace(item.Summary)
 	domain := domainOf(from.Email)
 	showDomain := domain != "" && !strings.Contains(from.Name, "@") && !strings.EqualFold(domain, from.Name)
@@ -526,6 +505,7 @@ func newCardViewAt(item domain.Item, p Presenter) cardView {
 		DateTimeISO: isoDateAt(item.Date, p.Location),
 		SortTime:    sortTimeAt(item.Date, p.Location),
 		Link:        link,
+		Search:      search,
 		HasUID:      strings.TrimSpace(item.UID) != "",
 	}
 }
@@ -535,7 +515,7 @@ func newHistoryViewAt(entry domain.HistoryEntry, p Presenter) historyView {
 	level := levelOf(entry.Importance)
 	subject := strings.TrimSpace(entry.Subject)
 	if subject == "" {
-		subject = "(без темы)"
+		subject = domain.NoSubject
 	}
 	category := string(entry.Category)
 	summary := strings.TrimSpace(entry.Summary)
@@ -544,8 +524,13 @@ func newHistoryViewAt(entry domain.HistoryEntry, p Presenter) historyView {
 	processed := fullDateTimeAt(entry.Processed, p.Location)
 	link := strings.TrimSpace(entry.Link)
 	if link == "" {
-		link = gmailLink(entry.MessageID, subject)
+		if entry.GmailID != "" {
+			link = gmail.DirectLink(entry.GmailID, "")
+		} else {
+			link = gmailLink(entry.MessageID, subject, entry.From)
+		}
 	}
+	search := gmail.SearchQuery(entry.MessageID, subject, entry.From)
 	return historyView{
 		Level:        level,
 		Badge:        badgeText(entry.Importance),
@@ -564,6 +549,7 @@ func newHistoryViewAt(entry domain.HistoryEntry, p Presenter) historyView {
 		Action:       action,
 		HasAction:    action != "",
 		Link:         link,
+		Search:       search,
 	}
 }
 
@@ -592,7 +578,7 @@ func newHistoryGroupsAt(history []domain.HistoryEntry, p Presenter) ([]historyGr
 		parts = append(parts, fmt.Sprintf("%s — %d %s",
 			group.Label,
 			len(group.Rows),
-			pluralRU(len(group.Rows), "письмо", "письма", "писем")))
+			domain.PluralRU(len(group.Rows), "письмо", "письма", "писем")))
 	}
 	return groups, len(history), strings.Join(parts, ", ")
 }

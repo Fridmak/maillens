@@ -180,36 +180,36 @@ type App struct {
 // the WebView can show the settings page. The Android app passes
 // Context.getFilesDir(). The returned App must be stopped to release the
 // journal and the listener.
-func Start(dataDir string) (*App, error) {
-	return StartAt(dataDir, "", 0)
+func start(dataDir string) (*App, error) {
+	return startAt(dataDir, "", 0)
 }
 
-// StartIn boots MailLens with the given IANA time zone.
+// start boots MailLens with the given IANA time zone.
 //
 // Android reports Go's time.Local as UTC, so the clock is pinned to the
 // phone's zone; otherwise "today" and "yesterday" labels shift by the device
 // offset. An empty or unknown zone falls back to UTC.
-func StartIn(dataDir, timeZone string) (*App, error) {
-	return StartAt(dataDir, timeZone, 0)
+func startIn(dataDir, timeZone string) (*App, error) {
+	return startAt(dataDir, timeZone, 0)
 }
 
-// StartAt boots MailLens with a time zone and a fallback UTC offset in
+// startAt boots MailLens with a time zone and a fallback UTC offset in
 // minutes.
 //
 // Android may hide its packed tzdata from the Go runtime, so the Java side
 // passes the current offset as a fallback. The IANA zone still wins when it
 // loads, because it carries daylight saving rules.
-func StartAt(dataDir, timeZone string, offsetMinutes int) (*App, error) {
-	return StartWithNotifier(dataDir, timeZone, offsetMinutes, nil)
+func startAt(dataDir, timeZone string, offsetMinutes int) (*App, error) {
+	return startWithNotifier(dataDir, timeZone, offsetMinutes, nil)
 }
 
-// StartWithNotifier boots MailLens like StartAt and sends run notifications
+// startWithNotifier boots MailLens like startAt and sends run notifications
 // to the Java notifier.
 //
 // A nil notifier discards notifications. The notifier may be called from a Go
 // background goroutine, so the Java implementation must be safe to call off
 // the UI thread.
-func StartWithNotifier(dataDir, timeZone string, offsetMinutes int, notifier Notifier) (*App, error) {
+func startWithNotifier(dataDir, timeZone string, offsetMinutes int, notifier Notifier) (*App, error) {
 	return StartVersioned(dataDir, timeZone, offsetMinutes, notifier, nil, "1.0")
 }
 

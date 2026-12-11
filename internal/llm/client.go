@@ -214,6 +214,9 @@ func (c *Client) pace(ctx context.Context) error {
 // characters. When the error is not nil, the returned Result may still carry
 // the content and accounting data of the attempts that reached the API.
 func (c *Client) Complete(ctx context.Context, prompt string) (Result, error) {
+	if c.apiKey == "" && !c.keyless {
+		return Result{}, ErrMissingAPIKey
+	}
 	total := Result{Model: c.model}
 	for attempt := 0; attempt < 2; attempt++ {
 		result, retry, err := c.completeOnce(ctx, prompt, c.attemptBudget(attempt))

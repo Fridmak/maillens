@@ -14,6 +14,7 @@ import (
 	_ "modernc.org/sqlite" // pure-Go driver, works on Windows and Android
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/gmail"
 	"github.com/Fridmak/maillens/internal/journal"
 )
 
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS mails (
     summary      TEXT NOT NULL DEFAULT '',
     action       TEXT NOT NULL DEFAULT '',
     link         TEXT NOT NULL DEFAULT '',
+    gmail_id     TEXT NOT NULL DEFAULT '',
     processed_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS mails_processed_at ON mails(processed_at);
@@ -56,6 +58,11 @@ CREATE TABLE IF NOT EXISTS seen_message_ids (
 const uniqueMessageIDIndex = `
 CREATE UNIQUE INDEX IF NOT EXISTS mails_message_id
     ON mails(message_id) WHERE message_id IS NOT NULL AND message_id <> ''`
+
+// messageIDMigrationVersion is the PRAGMA user_version stamped once the
+// Message-ID canonicalization migration has run. Later opens skip the
+// full-table deduplication scan.
+const messageIDMigrationVersion = 2
 
 // deduplicateMessageIDs removes every row that has a newer row with the same
 // non-empty Message-ID. processed_at orders the rows, rowid breaks ties.
@@ -86,14 +93,21 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("sqlite: apply schema: %w", err)
 	}
+	if err := migrateGmailID(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := migrateMessageIDs(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	// The journal contains mail subjects and summaries; keep it user-only.
-	if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, os.ErrPermission) {
-		_ = db.Close()
-		return nil, fmt.Errorf("sqlite: chmod %s: %w", path, err)
+	// The WAL sidecar files hold the same bodies, so they get the same mode.
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Chmod(path+suffix, 0o600); err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, os.ErrNotExist) {
+			_ = db.Close()
+			return nil, fmt.Errorf("sqlite: chmod %s: %w", path+suffix, err)
+		}
 	}
 	return &Store{db: db, path: path}, nil
 }
@@ -116,7 +130,20 @@ func dsn(path string) string {
 // duplicate non-empty IDs, leaving the application unable to start. The newest
 // row of every duplicate group survives, because it describes the latest state
 // of that letter.
+//
+// The migration is stamped with PRAGMA user_version; later opens only ensure
+// the index exists instead of rescanning the whole table on every start.
 func migrateMessageIDs(db *sql.DB) error {
+	var version int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		return fmt.Errorf("sqlite: read user version: %w", err)
+	}
+	if version >= messageIDMigrationVersion {
+		if _, err := db.Exec(uniqueMessageIDIndex); err != nil {
+			return fmt.Errorf("sqlite: create message id index: %w", err)
+		}
+		return nil
+	}
 	tx, err := db.Begin()
 	if err != nil {
 		return fmt.Errorf("sqlite: begin message id migration: %w", err)
@@ -149,8 +176,50 @@ func migrateMessageIDs(db *sql.DB) error {
 	if _, err := tx.Exec(uniqueMessageIDIndex); err != nil {
 		return fmt.Errorf("sqlite: create message id index: %w", err)
 	}
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, messageIDMigrationVersion)); err != nil {
+		return fmt.Errorf("sqlite: stamp user version: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("sqlite: commit message id migration: %w", err)
+	}
+	return nil
+}
+
+// migrateGmailID adds the Gmail identifier column to a database written before
+// the column existed. CREATE TABLE IF NOT EXISTS does not alter an existing
+// table, so the column is added explicitly; every old row then gets an empty
+// value and is backfilled on a later digest run.
+func migrateGmailID(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(mails)`)
+	if err != nil {
+		return fmt.Errorf("sqlite: inspect mails: %w", err)
+	}
+	found := false
+	for rows.Next() {
+		var name string
+		// Only the column name matters; the remaining PRAGMA fields are
+		// scanned into throwaway values so the row can be read at all.
+		if err := rows.Scan(new(int), &name, new(string), new(int), new(sql.NullString), new(int)); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("sqlite: scan mails column: %w", err)
+		}
+		if name == "gmail_id" {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("sqlite: iterate mails columns: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("sqlite: close mails columns: %w", err)
+	}
+	if found {
+		return nil
+	}
+	if _, err := db.Exec(
+		`ALTER TABLE mails ADD COLUMN gmail_id TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("sqlite: add gmail id column: %w", err)
 	}
 	return nil
 }
@@ -395,10 +464,11 @@ func markProcessed(ctx context.Context, exec executor, entry domain.HistoryEntry
 	case errors.Is(err, sql.ErrNoRows):
 		if _, err := exec.ExecContext(ctx, `
 			INSERT INTO mails(uid, message_id, subject, from_addr, mail_date, importance,
-			                  category, summary, action, link, processed_at)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			                  category, summary, action, link, gmail_id, processed_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			entry.UID, entry.MessageID, entry.Subject, entry.From, entry.Date, string(entry.Importance),
-			string(entry.Category), entry.Summary, entry.Action, entry.Link, entry.Processed); err != nil {
+			string(entry.Category), entry.Summary, entry.Action, entry.Link, entry.GmailID,
+			entry.Processed); err != nil {
 			// A concurrent writer may have inserted the same Message-ID under a
 			// different uid between the SELECT and the INSERT.
 			var conflictUID string
@@ -448,9 +518,10 @@ func enrichRow(ctx context.Context, exec executor, uid string, entry domain.Hist
 			summary    = CASE WHEN summary = '' THEN ? ELSE summary END,
 			action     = CASE WHEN action = '' THEN ? ELSE action END,
 			link       = CASE WHEN link = '' THEN ? ELSE link END,
-			from_addr  = CASE WHEN from_addr = '' THEN ? ELSE from_addr END
+			from_addr  = CASE WHEN from_addr = '' THEN ? ELSE from_addr END,
+			gmail_id   = CASE WHEN gmail_id = '' THEN ? ELSE gmail_id END
 		WHERE uid = ?`,
-		entry.MessageID, entry.Summary, entry.Action, entry.Link, entry.From, uid); err != nil {
+		entry.MessageID, entry.Summary, entry.Action, entry.Link, entry.From, entry.GmailID, uid); err != nil {
 		return fmt.Errorf("sqlite: update %s: %w", uid, err)
 	}
 	return nil
@@ -507,7 +578,7 @@ func (s *Store) add(ctx context.Context, entries []domain.HistoryEntry, remember
 // History returns the newest records first.
 func (s *Store) History(ctx context.Context, limit int) ([]domain.HistoryEntry, error) {
 	query := `SELECT uid, message_id, subject, from_addr, mail_date, importance, category,
-	                 summary, action, link, processed_at
+	                 summary, action, link, gmail_id, processed_at
 	          FROM mails ORDER BY processed_at DESC, uid DESC`
 	args := []any{}
 	if limit > 0 {
@@ -525,7 +596,7 @@ func (s *Store) History(ctx context.Context, limit int) ([]domain.HistoryEntry, 
 		var messageID sql.NullString
 		if err := rows.Scan(&entry.UID, &messageID, &entry.Subject, &entry.From, &entry.Date,
 			&entry.Importance, &entry.Category, &entry.Summary, &entry.Action,
-			&entry.Link, &entry.Processed); err != nil {
+			&entry.Link, &entry.GmailID, &entry.Processed); err != nil {
 			return nil, fmt.Errorf("sqlite: scan history: %w", err)
 		}
 		if messageID.Valid {
@@ -537,6 +608,67 @@ func (s *Store) History(ctx context.Context, limit int) ([]domain.HistoryEntry, 
 		return nil, fmt.Errorf("sqlite: iterate history: %w", err)
 	}
 	return result, nil
+}
+
+// MissingGmailIDs returns the UIDs of records that have no Gmail identifier,
+// newest first. A positive limit bounds one backfill batch.
+func (s *Store) MissingGmailIDs(ctx context.Context, limit int) ([]string, error) {
+	query := `SELECT uid FROM mails
+	          WHERE gmail_id = '' AND uid <> ''
+	          ORDER BY processed_at DESC, uid DESC`
+	args := []any{}
+	if limit > 0 {
+		query += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: missing gmail ids: %w", err)
+	}
+	defer rows.Close()
+	var uids []string
+	for rows.Next() {
+		var uid string
+		if err := rows.Scan(&uid); err != nil {
+			return nil, fmt.Errorf("sqlite: scan missing gmail id: %w", err)
+		}
+		uids = append(uids, uid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: iterate missing gmail ids: %w", err)
+	}
+	return uids, nil
+}
+
+// SetGmailIDs stores resolved Gmail references and replaces the stored links
+// with their direct form.
+//
+// The update runs in one transaction, so a failed batch leaves every record as
+// it was. A reference without both an identifier and a link is ignored instead
+// of writing a link that opens nothing.
+func (s *Store) SetGmailIDs(ctx context.Context, refs map[string]gmail.Ref) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("sqlite: begin gmail ids: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	for uid, ref := range refs {
+		if strings.TrimSpace(uid) == "" || ref.ID == "" || ref.Link == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE mails SET gmail_id = ?, link = ? WHERE uid = ?`,
+			ref.ID, ref.Link, uid); err != nil {
+			return fmt.Errorf("sqlite: store gmail id of %s: %w", uid, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("sqlite: commit gmail ids: %w", err)
+	}
+	return nil
 }
 
 // Count returns the number of processed records.

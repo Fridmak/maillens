@@ -48,6 +48,7 @@ func (a *App) modelFor(cfg config.Config) digest.Model {
 	}
 	provider, err := a.resolvedProvider(cfg)
 	if err != nil {
+		a.Log(fmt.Sprintf("model: resolve provider: %v", err))
 		return nil
 	}
 	return a.modelForProvider(provider)
@@ -66,6 +67,12 @@ func (a *App) resolvedProvider(cfg config.Config) (llmprovider.Resolved, error) 
 // hook and reports provider rate limits so the run stops calling the model.
 func (a *App) modelForProvider(provider llmprovider.Resolved) digest.Model {
 	key, err := secrets.APIKeyFor(a.keys, provider)
+	if err != nil && !errors.Is(err, secrets.ErrEmpty) && !provider.Keyless {
+		// An empty key is a normal unconfigured state; anything else (for
+		// example a decrypt failure) must be visible instead of silently
+		// degrading every run to the local classifier.
+		a.Log(fmt.Sprintf("model: api key for %s: %v", provider.Name, err))
+	}
 	if (err != nil || strings.TrimSpace(key) == "") && !provider.Keyless {
 		return nil
 	}

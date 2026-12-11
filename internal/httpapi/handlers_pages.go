@@ -79,7 +79,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 // runs. A missing or unknown identifier is rejected without touching the
 // stored config.
 func (s *Server) handleSettingsSwitch(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -122,6 +122,6 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "digest is not available", http.StatusInternalServerError)
 		return
 	}
-	running := s.deps.RunActive != nil && s.deps.RunActive()
+	running := s.deps.RunActiveAccount("")
 	writeJSON(w, digestResponse{Digest: d, Running: running}, http.StatusOK)
 }

@@ -157,7 +157,7 @@ func TestStopCancelsRunBeforeWaitingForScheduler(t *testing.T) {
 // run two Go servers or delete the lock of a live digest.
 func TestSecondStartWaitsForStop(t *testing.T) {
 	dir := t.TempDir()
-	first, err := Start(dir)
+	first, err := start(dir)
 	if err != nil {
 		t.Fatalf("first Start: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestSecondStartWaitsForStop(t *testing.T) {
 	}
 	secondResult := make(chan startResult, 1)
 	go func() {
-		app, startErr := Start(dir)
+		app, startErr := start(dir)
 		secondResult <- startResult{app: app, err: startErr}
 	}()
 	select {

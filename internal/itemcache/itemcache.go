@@ -17,10 +17,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/journal"
+	"github.com/Fridmak/maillens/internal/platform"
 )
 
 // maxEntries bounds the cache; the oldest entries are dropped first.
@@ -111,11 +112,12 @@ func (s *Store) Put(scope string, item domain.Item) {
 	}
 }
 
-// cacheKey joins the message identity with the settings scope. The NUL
-// separator cannot appear in a Message-ID or in the hex scope, so two pairs
-// cannot collide.
+// cacheKey joins the canonical message identity with the settings scope. The
+// NUL separator cannot appear in a Message-ID or in the hex scope, so two
+// pairs cannot collide. Normalizing here makes an IMAP-trimmed ID and a
+// legacy bracketed one hit the same entry.
 func cacheKey(scope, messageID string) string {
-	return messageID + "\x00" + scope
+	return journal.NormalizeMessageID(messageID) + "\x00" + scope
 }
 
 // Flush writes the cache when it changed.
@@ -129,25 +131,8 @@ func (s *Store) Flush() error {
 	if err != nil {
 		return fmt.Errorf("itemcache: encode: %w", err)
 	}
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("itemcache: create dir: %w", err)
-	}
-	tmp, err := os.CreateTemp(dir, "itemcache.tmp-*")
-	if err != nil {
-		return fmt.Errorf("itemcache: temp file: %w", err)
-	}
-	name := tmp.Name()
-	defer func() { _ = os.Remove(name) }()
-	if _, err := tmp.Write(payload); err != nil {
-		_ = tmp.Close()
+	if err := platform.WriteFileAtomic(s.path, payload, 0o600); err != nil {
 		return fmt.Errorf("itemcache: write: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("itemcache: close: %w", err)
-	}
-	if err := os.Rename(name, s.path); err != nil {
-		return fmt.Errorf("itemcache: replace: %w", err)
 	}
 	s.dirty = false
 	return nil

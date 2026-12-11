@@ -53,6 +53,7 @@ type App struct {
 	runCtx       context.Context
 	runCancel    context.CancelFunc
 	runWG        sync.WaitGroup
+	markWG       sync.WaitGroup
 	runBusy      bool
 	pendingForce bool
 	// closing closes the run gate for both shutdown and a mailbox removal;
@@ -66,7 +67,6 @@ type App struct {
 	promptPath   string
 	accountsMu   sync.RWMutex
 	accounts     map[string]*accountRuntime
-	activeID     string
 	baseDeps     digest.Deps
 	cache        *itemcache.Store
 	keys         *keystore.Store
@@ -347,22 +347,17 @@ func Build(cfgPath string, opts ...Option) (*App, error) {
 		}
 		application.accounts[account.ID] = runtime
 	}
-	application.activeID = cfg.ActiveAccount
-	if _, ok := application.accounts[application.activeID]; !ok {
-		application.activeID = ""
-		for _, account := range cfg.Accounts {
-			application.activeID = account.ID
-			break
-		}
-	}
 	return application, nil
 }
 
 // Close cancels background runs, waits for them and releases every journal.
 //
 // Run, RunStartup, RunOnce and RunAsync register themselves in runWG before
-// they touch a journal, so the wait covers every production entry point and a
-// database is never closed under a running digest.
+// they touch a journal, and marks register in markWG the same way, so the
+// waits cover every production entry point and a database is never closed
+// under a running digest or a mark transaction. The item cache is flushed
+// after successful runs only, not here: losing entries between Put and Flush
+// on an abrupt exit costs one reclassification per message.
 func (a *App) Close() error {
 	a.runMu.Lock()
 	a.shutdown = true
@@ -370,7 +365,22 @@ func (a *App) Close() error {
 	a.pendingForce = false
 	a.runMu.Unlock()
 	a.CancelRuns()
-	a.runWG.Wait()
+	// Bound the waits: a run stuck in a call that ignores cancellation must
+	// not hang shutdown forever. The log line keeps the degraded exit honest.
+	done := make(chan struct{})
+	go func() {
+		a.runWG.Wait()
+		a.markWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(60 * time.Second):
+		a.Log("close: runs or marks still active after 60s; closing journals anyway")
+	}
+	if closer, ok := a.notifier.(interface{ Close() }); ok {
+		closer.Close()
+	}
 
 	// Config mutations write secrets into the keystore; serialise with them
 	// before the store is closed.
@@ -629,10 +639,20 @@ func (a *App) NewServer() *httpapi.Server {
 		Contract:          prompt.Contract,
 		Digest:            a.Digest,
 		DigestWithAccount: a.DigestWithAccount,
-		MarkRead:          a.MarkRead,
-		MarkManyRead:      a.MarkManyRead,
+		MarkManyRead: func(ctx context.Context, accountID string, req httpapi.MarkRequest) (httpapi.MarkResult, error) {
+			result, err := a.MarkManyRead(ctx, accountID, digest.MarkRequest{
+				UIDs:     req.UIDs,
+				Revision: req.Revision,
+			})
+			return httpapi.MarkResult{
+				Left:     result.Left,
+				Marked:   result.Marked,
+				Already:  result.Already,
+				Skipped:  result.Skipped,
+				Revision: result.Revision,
+			}, err
+		},
 		RunAsync:          a.RunAsync,
-		RunActive:         a.RunActive,
 		RunActiveAccount:  a.RunActiveAccount,
 		Selfcheck:         a.Selfcheck,
 		Favicon:           web.FaviconSVG,

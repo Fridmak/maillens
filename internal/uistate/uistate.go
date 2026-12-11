@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/Fridmak/maillens/internal/platform"
 )
 
 // State describes one running server.
@@ -55,27 +57,7 @@ func Write(path string, state State) error {
 	if err != nil {
 		return fmt.Errorf("uistate: encode: %w", err)
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return fmt.Errorf("uistate: create dir: %w", err)
-	}
-	tmp, err := os.CreateTemp(dir, "ui.tmp-*")
-	if err != nil {
-		return fmt.Errorf("uistate: temp file: %w", err)
-	}
-	name := tmp.Name()
-	defer func() { _ = os.Remove(name) }()
-	if _, err := tmp.Write(payload); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("uistate: write: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("uistate: close: %w", err)
-	}
-	if err := os.Rename(name, path); err != nil {
-		return fmt.Errorf("uistate: replace: %w", err)
-	}
-	return nil
+	return platform.WriteFileAtomic(path, payload, 0o600)
 }
 
 // Remove deletes the state file, ignoring a missing file.

@@ -39,7 +39,7 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 
 // handleAccountSelect switches the account shown in the UI.
 func (s *Server) handleAccountSelect(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
@@ -63,7 +63,7 @@ func (s *Server) handleAccountSelect(w http.ResponseWriter, r *http.Request) {
 
 // handleAccountAdd creates one mailbox profile.
 func (s *Server) handleAccountAdd(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
@@ -98,7 +98,7 @@ func (s *Server) handleAccountAdd(w http.ResponseWriter, r *http.Request) {
 
 // handleAccountRemove deletes one mailbox profile, keeping its files.
 func (s *Server) handleAccountRemove(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}

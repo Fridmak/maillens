@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/gmail"
 )
 
 // fakeServer drives the server side of a net.Pipe connection.
@@ -315,7 +317,7 @@ func TestFetchDecodesHeadersAndQuotedPrintableBody(t *testing.T) {
 	if message.Body != "Hello, world! Second line" {
 		t.Fatalf("body = %q", message.Body)
 	}
-	wantLink := gmailSearchBase + url.QueryEscape("rfc822msgid:abc@example.com")
+	wantLink := gmail.SearchLink(gmail.SearchQuery("abc@example.com", "", ""), "")
 	if message.Link != wantLink {
 		t.Fatalf("link = %q, want %q", message.Link, wantLink)
 	}
@@ -336,7 +338,7 @@ func TestFetchDecodesRFC2047Subject(t *testing.T) {
 		t.Fatalf("fetch: %v", err)
 	}
 	if message.Subject != "Привет" {
-		t.Fatalf("subject = %q, want Привет", message.Subject)
+		t.Fatalf("subject = %q, want %q", message.Subject, "Привет")
 	}
 	if !message.Date.IsZero() {
 		t.Fatalf("date = %v, want zero", message.Date)
@@ -347,7 +349,7 @@ func TestFetchDecodesRFC2047Subject(t *testing.T) {
 	if message.MessageID != "" {
 		t.Fatalf("message id = %q, want empty", message.MessageID)
 	}
-	wantLink := gmailSearchBase + url.QueryEscape("Привет")
+	wantLink := gmail.SearchLink(gmail.SearchQuery("", "Привет", "sender@example.com"), "")
 	if message.Link != wantLink {
 		t.Fatalf("link = %q, want %q", message.Link, wantLink)
 	}
@@ -444,17 +446,19 @@ func TestFetchCharsets(t *testing.T) {
 
 func TestFetchMissingSubject(t *testing.T) {
 	client, server := newFakeClient(t)
+	headers := []byte("From: sender@example.com\r\nDate: Tue, 03 Jan 2006 15:04:05 -0700\r\n\r\n")
+	body := []byte("Subject: inside\r\n\r\nbody")
 	runScript(t, server, func() {
-		fetchScript(server, "11", []byte("From: a@example.com\r\n\r\n"), []byte("Content-Type: text/plain\r\n\r\nbody"))
+		fetchScript(server, "9", headers, body)
 	})
-	message, err := client.Fetch(context.Background(), "11")
+	message, err := client.Fetch(context.Background(), "9")
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
-	if message.Subject != "(без темы)" {
-		t.Fatalf("subject = %q", message.Subject)
+	if message.Subject != domain.NoSubject {
+		t.Fatalf("subject = %q, want %q", message.Subject, domain.NoSubject)
 	}
-	wantLink := gmailSearchBase + strings.ReplaceAll(url.QueryEscape("(без темы)"), "+", "%20")
+	wantLink := gmail.SearchLink("from:(example.com)", "")
 	if message.Link != wantLink {
 		t.Fatalf("link = %q, want %q", message.Link, wantLink)
 	}
@@ -485,13 +489,13 @@ func TestFetchFallsBackWithoutGmailExtension(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
-	want := gmailSearchBase + url.QueryEscape("rfc822msgid:fallback@example.com")
+	want := gmail.SearchLink(gmail.SearchQuery("fallback@example.com", "Fallback", ""), "")
 	if message.Link != want {
 		t.Fatalf("link = %q, want %q", message.Link, want)
 	}
 }
 
-func TestFetchUsesGmailMessageID(t *testing.T) {
+func TestFetchUsesGmailIDDirectLink(t *testing.T) {
 	client, server := newFakeClient(t)
 	headers := []byte("Subject: Direct\r\nMessage-ID: <direct@example.com>\r\n\r\n")
 	body := []byte("Content-Type: text/plain\r\n\r\nhello")
@@ -506,8 +510,42 @@ func TestFetchUsesGmailMessageID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
-	if want := gmailDirectLink(gmailID); message.Link != want {
+	if want := gmail.DirectLink(gmail.HexID(gmailID), ""); message.Link != want {
 		t.Fatalf("link = %q, want %q", message.Link, want)
+	}
+	if want := gmail.HexID(gmailID); message.GmailID != want {
+		t.Fatalf("gmail id = %q, want %q", message.GmailID, want)
+	}
+}
+
+func TestGmailRefsBatch(t *testing.T) {
+	client, server := newFakeClient(t)
+	client.accountEmail = "user@example.com"
+	runScript(t, server, func() {
+		server.expectCommand("a1 UID FETCH 7,8 (X-GM-MSGID)")
+		server.write("* 1 FETCH (UID 7 X-GM-MSGID 1278455344230334865)\r\n")
+		server.write("* 2 FETCH (UID 8 X-GM-MSGID 42)\r\n")
+		server.write("a1 OK FETCH completed\r\n")
+	})
+	refs, err := client.GmailRefs(context.Background(), []string{"7", "8", "7"})
+	if err != nil {
+		t.Fatalf("gmail refs: %v", err)
+	}
+	if len(refs) != 2 {
+		t.Fatalf("refs=%v, want one entry per unique UID", refs)
+	}
+	if want := gmail.DirectLink("11bdfc5cae0c8191", "user@example.com"); refs["7"].Link != want || refs["7"].ID != "11bdfc5cae0c8191" {
+		t.Fatalf("ref 7=%+v, want %q", refs["7"], want)
+	}
+	if refs["8"].ID != "2a" {
+		t.Fatalf("ref 8=%+v", refs["8"])
+	}
+}
+
+func TestGmailRefsRejectsInvalidUID(t *testing.T) {
+	client, _ := newFakeClient(t)
+	if _, err := client.GmailRefs(context.Background(), []string{"7", "bad"}); err == nil || !strings.Contains(err.Error(), "invalid uid") {
+		t.Fatalf("err=%v, want invalid uid", err)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/gmail"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -164,6 +165,49 @@ func TestAddProcessedBatch(t *testing.T) {
 	}
 	if _, err := store.AddProcessed(ctx, []domain.HistoryEntry{entry("", "<x@x>", "")}); err == nil {
 		t.Fatal("expected error for empty uid")
+	}
+}
+
+func TestGmailIDsBackfillStoredRecords(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	first := entry("60", "<m60@x>", "2026-12-05T19:00:00Z")
+	first.Link = "https://mail.google.com/mail/u/0/#search/rfc822msgid%3Am60%40x"
+	second := entry("61", "<m61@x>", "2026-12-05T20:00:00Z")
+	second.GmailID = "1a2604d840ccc7e3"
+	second.Link = "https://mail.google.com/mail/?authuser=user%40example.com#all/1a2604d840ccc7e3"
+	if _, err := store.AddProcessed(ctx, []domain.HistoryEntry{first, second}); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	missing, err := store.MissingGmailIDs(ctx, 0)
+	if err != nil || len(missing) != 1 || missing[0] != "60" {
+		t.Fatalf("missing=%v err=%v, want only the record without an id", missing, err)
+	}
+	ref := gmail.Ref{
+		ID:   "1a26323d412dc850",
+		Link: gmail.DirectLink("1a26323d412dc850", "user@example.com"),
+	}
+	if err := store.SetGmailIDs(ctx, map[string]gmail.Ref{"60": ref}); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	if missing, err := store.MissingGmailIDs(ctx, 0); err != nil || len(missing) != 0 {
+		t.Fatalf("missing after backfill=%v err=%v", missing, err)
+	}
+	history, err := store.History(ctx, 0)
+	if err != nil || len(history) != 2 {
+		t.Fatalf("history=%+v err=%v", history, err)
+	}
+	for _, row := range history {
+		switch row.UID {
+		case "60":
+			if row.GmailID != ref.ID || row.Link != ref.Link {
+				t.Fatalf("row 60=%+v, want the direct reference", row)
+			}
+		case "61":
+			if row.GmailID != second.GmailID || row.Link != second.Link {
+				t.Fatalf("row 61=%+v, want the stored reference", row)
+			}
+		}
 	}
 }
 

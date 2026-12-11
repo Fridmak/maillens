@@ -1,6 +1,8 @@
 package platform
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -11,9 +13,14 @@ import (
 
 // Lock is an exclusive run marker stored in a file.
 //
+// The file records the owner PID and a random ownership token. Touch and
+// Release verify the token, so a process that lost the lock to a stale
+// takeover cannot refresh or delete the new owner's marker.
+//
 // The zero value is not a valid lock; use Acquire and Release.
 type Lock struct {
-	path string
+	path  string
+	token string
 }
 
 // Acquire creates a lock file at path and writes the current process ID.
@@ -63,13 +70,19 @@ func Acquire(path string, stale time.Duration) (*Lock, error) {
 	return lock, nil
 }
 
-// Touch refreshes the lock modification time.
+// Touch refreshes the lock modification time, but only while this process
+// still owns the lock.
 //
 // A digest run can take longer than the stale window; the owner calls Touch
-// from a heartbeat so a live run is never mistaken for an abandoned one.
+// from a heartbeat so a live run is never mistaken for an abandoned one. An
+// error means the lock was taken over (or removed) and the run must stop
+// touching shared state as the owner.
 func (l *Lock) Touch() error {
 	if l == nil || strings.TrimSpace(l.path) == "" {
 		return errors.New("platform: lock is not held")
+	}
+	if _, token := readLockFields(l.path); token != l.token {
+		return fmt.Errorf("platform: lock %s is no longer owned by this process", l.path)
 	}
 	now := time.Now()
 	if err := os.Chtimes(l.path, now, now); err != nil {
@@ -78,14 +91,20 @@ func (l *Lock) Touch() error {
 	return nil
 }
 
-// Release removes the lock file.
+// Release removes the lock file, but only while this process still owns it.
 //
-// A missing file is not an error, so Release can be deferred safely and called
-// twice. Release does not check which process owns the file: Acquire and
-// Release are expected to be paired inside one run.
+// A missing file is not an error, so Release can be deferred safely and
+// called twice. A foreign lock left behind by a stale takeover is kept: the
+// error tells the caller that ownership was lost.
 func (l *Lock) Release() error {
 	if l == nil || strings.TrimSpace(l.path) == "" {
 		return nil
+	}
+	if _, err := os.Stat(l.path); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if _, token := readLockFields(l.path); token != l.token {
+		return fmt.Errorf("platform: lock %s is no longer owned by this process", l.path)
 	}
 	if err := os.Remove(l.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("platform: release lock %s: %w", l.path, err)
@@ -109,16 +128,21 @@ func Active(path string, stale time.Duration) bool {
 	return time.Since(info.ModTime()) < stale
 }
 
-// createLock creates the file exclusively and writes the PID into it.
+// createLock creates the file exclusively and writes the PID plus an
+// ownership token into it.
 //
 // The file is closed before returning, so the caller can remove it on Windows
 // where an open file cannot be deleted.
 func createLock(path string) (*Lock, error) {
+	token, err := newLockToken()
+	if err != nil {
+		return nil, err
+	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- local run lock path
 	if err != nil {
 		return nil, err
 	}
-	_, writeErr := fmt.Fprintf(file, "%d\n", os.Getpid())
+	_, writeErr := fmt.Fprintf(file, "%d %s\n", os.Getpid(), token)
 	closeErr := file.Close()
 	if writeErr != nil {
 		_ = os.Remove(path)
@@ -128,18 +152,41 @@ func createLock(path string) (*Lock, error) {
 		_ = os.Remove(path)
 		return nil, fmt.Errorf("close: %w", closeErr)
 	}
-	return &Lock{path: path}, nil
+	return &Lock{path: path, token: token}, nil
+}
+
+// newLockToken returns a random ownership token for a lock file.
+func newLockToken() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("platform: lock token: %w", err)
+	}
+	return hex.EncodeToString(buf[:]), nil
 }
 
 // readPID returns the PID recorded in a lock file, or "unknown".
 func readPID(path string) string {
-	data, err := os.ReadFile(path) // #nosec G304 -- local run lock path
-	if err != nil {
-		return "unknown"
-	}
-	pid := strings.TrimSpace(string(data))
+	pid, _ := readLockFields(path)
 	if pid == "" {
 		return "unknown"
 	}
 	return pid
+}
+
+// readLockFields returns the pid and ownership token recorded in a lock file.
+// A legacy file holding only a pid yields an empty token, which never matches
+// a live owner's token.
+func readLockFields(path string) (pid, token string) {
+	data, err := os.ReadFile(path) // #nosec G304 -- local run lock path
+	if err != nil {
+		return "", ""
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) > 0 {
+		pid = fields[0]
+	}
+	if len(fields) > 1 {
+		token = fields[1]
+	}
+	return pid, token
 }

@@ -18,7 +18,7 @@ import (
 // test ends.
 func startTestApp(t *testing.T) *App {
 	t.Helper()
-	instance, err := Start(t.TempDir())
+	instance, err := start(t.TempDir())
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -50,7 +50,7 @@ func get(t *testing.T, client *http.Client, target string, header map[string]str
 
 func TestStartCreatesConfigAndServes(t *testing.T) {
 	dir := t.TempDir()
-	instance, err := Start(dir)
+	instance, err := start(dir)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestBootstrapTokenSetsSessionCookie(t *testing.T) {
 }
 
 func TestStartRejectsEmptyDir(t *testing.T) {
-	if _, err := Start("   "); err == nil {
+	if _, err := start("   "); err == nil {
 		t.Fatal("expected error for empty data dir")
 	}
 }
@@ -150,7 +150,7 @@ func TestLoadLocation(t *testing.T) {
 }
 
 func TestStartInUsesTimeZone(t *testing.T) {
-	instance, err := StartIn(t.TempDir(), "Asia/Yekaterinburg")
+	instance, err := startIn(t.TempDir(), "Asia/Yekaterinburg")
 	if err != nil {
 		t.Fatalf("StartIn: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestStartRemovesStaleLock(t *testing.T) {
 	if err := os.Chtimes(lock, past, past); err != nil {
 		t.Fatal(err)
 	}
-	instance, err := Start(dir)
+	instance, err := start(dir)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -194,7 +194,7 @@ func TestStartRemovesAccountLocks(t *testing.T) {
 		}
 	}
 	// The locks are fresh: only an unconditional startup cleanup removes them.
-	instance, err := Start(dir)
+	instance, err := start(dir)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -232,7 +232,7 @@ func TestStartUsesExistingConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The password file is intentionally absent: lenient startup still works.
-	instance, err := Start(dir)
+	instance, err := start(dir)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}

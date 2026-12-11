@@ -12,7 +12,7 @@ type selfcheckPayload struct {
 }
 
 func (s *Server) handleSelfcheck(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}

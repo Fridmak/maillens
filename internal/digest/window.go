@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/gmail"
+	"github.com/Fridmak/maillens/internal/journal"
 	"github.com/Fridmak/maillens/internal/maildate"
 	"github.com/Fridmak/maillens/internal/timewindow"
 )
@@ -91,16 +93,20 @@ func mergeItems(fresh, previous []domain.Item) []domain.Item {
 		if item.UID != "" && seenUID[item.UID] {
 			return
 		}
-		if item.MessageID != "" && seenID[item.MessageID] {
+		canonicalID := journal.NormalizeMessageID(item.MessageID)
+		if canonicalID != "" && seenID[canonicalID] {
 			return
 		}
 		if item.UID != "" {
 			seenUID[item.UID] = true
 		}
-		if item.MessageID != "" {
-			seenID[item.MessageID] = true
+		if canonicalID != "" {
+			seenID[canonicalID] = true
 		}
 		item.Index = len(merged) + 1
+		if item.Search == "" {
+			item.Search = gmail.SearchQuery(item.MessageID, item.Subject, item.From)
+		}
 		merged = append(merged, item)
 	}
 	for _, item := range fresh {
@@ -119,9 +125,55 @@ func attach(items []domain.Item, messages []domain.Message, start int) {
 			items[i].UID = messages[i].UID
 			items[i].MessageID = messages[i].MessageID
 			items[i].Link = messages[i].Link
+			items[i].GmailID = messages[i].GmailID
 			if items[i].Subject == "" {
 				items[i].Subject = messages[i].Subject
 			}
+			if items[i].From == "" {
+				items[i].From = messages[i].From
+			}
+		}
+		items[i].Search = gmail.SearchQuery(items[i].MessageID, items[i].Subject, items[i].From)
+	}
+}
+
+// FillSearchQueries sets the Gmail search query of every card and history
+// row and rebuilds a missing link with the account attached to the digest.
+//
+// Pages and the digest API build their copy text from this field. Recomputing
+// it on read keeps a digest written by an older version usable without a new
+// run, and a stored query cannot go stale when only the query rules change.
+// Stored links are never overwritten; a missing link falls back to the
+// direct Gmail ID link, then to the search link, both carrying authuser of
+// the digest account when one is attached.
+func FillSearchQueries(d *domain.Digest) {
+	if d == nil {
+		return
+	}
+	for i := range d.Items {
+		d.Items[i].Search = gmail.SearchQuery(d.Items[i].MessageID, d.Items[i].Subject, d.Items[i].From)
+		if d.Items[i].Link == "" {
+			d.Items[i].Link = fallbackLink(d.Items[i].GmailID, d.Items[i].Search, d.AccountEmail)
 		}
 	}
+	for i := range d.History {
+		d.History[i].Search = gmail.SearchQuery(d.History[i].MessageID, d.History[i].Subject, d.History[i].From)
+		if d.History[i].Link == "" {
+			d.History[i].Link = fallbackLink(d.History[i].GmailID, d.History[i].Search, d.AccountEmail)
+		}
+	}
+}
+
+// fallbackLink rebuilds a missing Gmail link for one card.
+//
+// The direct link wins when a Gmail ID is known; otherwise the search query
+// is the fallback. An empty account email produces a default-account link.
+func fallbackLink(gmailID, search, accountEmail string) string {
+	if gmailID != "" {
+		return gmail.DirectLink(gmailID, accountEmail)
+	}
+	if search != "" {
+		return gmail.SearchLink(search, accountEmail)
+	}
+	return ""
 }

@@ -18,9 +18,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Fridmak/maillens/internal/domain"
+	"github.com/Fridmak/maillens/internal/gmail"
 )
 
 const (
@@ -54,15 +56,21 @@ type Options struct {
 //
 // The client implements the IMAP contract from ARCHITECTURE.md. Calls are
 // serialized internally, so the methods may be used from different
-// goroutines, but a command waits for the previous one to finish.
+// goroutines, but a command waits for the previous one to finish. A canceled
+// command desynchronizes the stream: the client then reports itself unusable
+// and must be closed and redialed instead of reused.
 type Client struct {
-	conn    net.Conn
-	reader  *bufio.Reader
-	timeout time.Duration
+	conn         net.Conn
+	reader       *bufio.Reader
+	timeout      time.Duration
+	accountEmail string
 
 	mu     sync.Mutex
 	tag    int
 	closed bool
+	// broken reports the stream is desynchronized after an interrupted
+	// command; the client must be closed and redialed instead of reused.
+	broken atomic.Bool
 }
 
 var _ interface {
@@ -138,6 +146,7 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 			return nil, err
 		}
 	}
+	client.accountEmail = strings.TrimSpace(opts.Email)
 	return client, nil
 }
 
@@ -255,7 +264,7 @@ func (c *Client) Fetch(ctx context.Context, uid string) (domain.Message, error) 
 	headers, _ := splitEntity(headerData)
 	subject := decodeHeader(headers.Get("Subject"))
 	if subject == "" {
-		subject = "(без темы)"
+		subject = domain.NoSubject
 	}
 	rawDate := decodeHeader(headers.Get("Date"))
 	var date time.Time
@@ -265,21 +274,66 @@ func (c *Client) Fetch(ctx context.Context, uid string) (domain.Message, error) 
 		}
 	}
 	messageID := strings.Trim(decodeHeader(headers.Get("Message-ID")), "<> \t\r\n")
-	link := gmailLink(messageID, subject)
-	if gmailID := parseGmailID(headerResponses); gmailID != 0 {
-		link = gmailDirectLink(gmailID)
+	from := decodeHeader(headers.Get("From"))
+	link := gmail.SearchLink(gmail.SearchQuery(messageID, subject, from), c.accountEmail)
+	gmailID := ""
+	if id := parseGmailID(headerResponses); id != 0 {
+		gmailID = gmail.HexID(id)
+		link = gmail.DirectLink(gmailID, c.accountEmail)
 	}
 	message = domain.Message{
 		UID:       uid,
 		MessageID: messageID,
-		From:      decodeHeader(headers.Get("From")),
+		From:      from,
 		Subject:   subject,
 		Date:      date,
 		DateRaw:   rawDate,
 		Body:      extractBody(bodyData),
 		Link:      link,
+		GmailID:   gmailID,
 	}
 	return message, nil
+}
+
+// GmailRefs resolves the direct Gmail reference of already stored UIDs.
+//
+// It upgrades links saved before MailLens kept X-GM-MSGID: one FETCH command
+// asks for the identifier of every UID, so the digest run does not pay a round
+// trip per card. UIDs the server does not know are simply absent from the
+// result. The caller treats an error as a transient network failure: the run
+// continues, the old links stay, and the next run retries.
+func (c *Client) GmailRefs(ctx context.Context, uids []string) (map[string]gmail.Ref, error) {
+	unique := make([]string, 0, len(uids))
+	seen := make(map[string]bool, len(uids))
+	for _, raw := range uids {
+		uid := strings.TrimSpace(raw)
+		if uid == "" || seen[uid] {
+			continue
+		}
+		if !isDigits(uid) {
+			return nil, fmt.Errorf("imap: gmail ids: invalid uid %q", uid)
+		}
+		seen[uid] = true
+		unique = append(unique, uid)
+	}
+	refs := make(map[string]gmail.Ref, len(unique))
+	for start := 0; start < len(unique); start += gmailIDBatch {
+		end := start + gmailIDBatch
+		if end > len(unique) {
+			end = len(unique)
+		}
+		responses, err := c.command(ctx, "UID FETCH %s (X-GM-MSGID)", strings.Join(unique[start:end], ","))
+		if err != nil {
+			// Keep the batches that already resolved: the caller can still
+			// upgrade those links and retry the rest on the next run.
+			return refs, fmt.Errorf("imap: gmail ids: %w", err)
+		}
+		for uid, id := range parseGmailRefs(responses) {
+			hex := gmail.HexID(id)
+			refs[uid] = gmail.Ref{ID: hex, Link: gmail.DirectLink(hex, c.accountEmail)}
+		}
+	}
+	return refs, nil
 }
 
 // Close sends a best-effort LOGOUT and closes the connection.
@@ -335,6 +389,28 @@ func parseGmailID(responses []response) uint64 {
 	return 0
 }
 
+// parseGmailRefs maps every UID in a FETCH response to its X-GM-MSGID value.
+//
+// A batched UID FETCH returns one untagged response per message with both the
+// UID and the vendor item, so the two matches are read from the same text.
+// Responses without either value are ignored instead of aborting the batch.
+func parseGmailRefs(responses []response) map[string]uint64 {
+	refs := make(map[string]uint64, len(responses))
+	for _, response := range responses {
+		uidMatch := fetchUIDPattern.FindStringSubmatch(response.text)
+		idMatch := gmailIDPattern.FindStringSubmatch(response.text)
+		if uidMatch == nil || idMatch == nil {
+			continue
+		}
+		id, err := strconv.ParseUint(idMatch[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		refs[uidMatch[1]] = id
+	}
+	return refs
+}
+
 // isServerRejection reports whether the error is a NO or BAD reply, which is
 // how an IMAP server rejects an unsupported vendor fetch item.
 func isServerRejection(err error) bool {
@@ -359,6 +435,9 @@ func (c *Client) command(ctx context.Context, format string, args ...any) ([]res
 	if c.closed {
 		return nil, errors.New("client is closed")
 	}
+	if c.broken.Load() {
+		return nil, errors.New("imap: connection is unusable after an interrupted command")
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -374,13 +453,15 @@ func (c *Client) command(ctx context.Context, format string, args ...any) ([]res
 	if _, err := io.WriteString(c.conn, tag+" "+command+"\r\n"); err != nil {
 		return nil, err
 	}
-	// Interrupt a blocking read as soon as the context is canceled; the next
-	// command resets the deadline, so the connection stays usable.
+	// Interrupt a blocking read as soon as the context is canceled. The
+	// unread tail of the response would desynchronize the stream, so the
+	// connection is marked broken and must be redialed, never reused.
 	done := make(chan struct{})
 	if ctx.Done() != nil {
 		go func() {
 			select {
 			case <-ctx.Done():
+				c.broken.Store(true)
 				_ = c.conn.SetDeadline(time.Now())
 			case <-done:
 			}
@@ -391,6 +472,9 @@ func (c *Client) command(ctx context.Context, format string, args ...any) ([]res
 	for {
 		item, err := c.readResponse()
 		if err != nil {
+			if ctx.Err() != nil {
+				c.broken.Store(true)
+			}
 			return nil, err
 		}
 		fields := strings.Fields(item.text)
@@ -550,8 +634,13 @@ func isDigits(value string) bool {
 	return true
 }
 
+// gmailIDBatch bounds one UID FETCH command. Gmail accepts long UID sets, but
+// a smaller batch keeps one command well inside a single response budget.
+const gmailIDBatch = 200
+
 var (
 	literalPattern     = regexp.MustCompile(`\{(\d+)\+?\}$`)
 	uidValidityPattern = regexp.MustCompile(`(?i)\[UIDVALIDITY\s+(\d+)\]`)
 	gmailIDPattern     = regexp.MustCompile(`(?i)\bX-GM-MSGID\s+(\d+)`)
+	fetchUIDPattern    = regexp.MustCompile(`(?i)\bUID\s+(\d+)`)
 )

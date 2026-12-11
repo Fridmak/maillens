@@ -26,9 +26,9 @@ func TestAcquireCreatesLockWithPID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lock file is unreadable: %v", err)
 	}
-	pid := strings.TrimSpace(string(data))
-	if pid != strconv.Itoa(os.Getpid()) {
-		t.Errorf("lock file contains pid %q, want %d", pid, os.Getpid())
+	fields := strings.Fields(string(data))
+	if len(fields) != 2 || fields[0] != strconv.Itoa(os.Getpid()) || fields[1] == "" {
+		t.Errorf("lock file contains %q, want pid %d plus an ownership token", string(data), os.Getpid())
 	}
 	if !Active(path, time.Hour) {
 		t.Error("Active is false for a fresh lock")
@@ -117,6 +117,27 @@ func TestReleaseIsIdempotent(t *testing.T) {
 	var nilLock *Lock
 	if err := nilLock.Release(); err != nil {
 		t.Errorf("Release on nil returned an error: %v", err)
+	}
+}
+
+func TestLockLosesOwnershipAfterTakeover(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "run.lock")
+	lock, err := Acquire(path, time.Hour)
+	if err != nil {
+		t.Fatalf("Acquire returned an error: %v", err)
+	}
+	// Simulate a stale takeover by another process.
+	if err := os.WriteFile(path, []byte("999 other-token\n"), 0o600); err != nil {
+		t.Fatalf("replace lock: %v", err)
+	}
+	if err := lock.Touch(); err == nil {
+		t.Error("Touch succeeded after losing ownership")
+	}
+	if err := lock.Release(); err == nil {
+		t.Error("Release succeeded after losing ownership")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("foreign lock was removed: %v", err)
 	}
 }
 

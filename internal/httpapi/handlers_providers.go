@@ -83,7 +83,7 @@ func (p providerPayload) profile() (llmprovider.Profile, error) {
 
 // handleProviderSelect switches the active provider.
 func (s *Server) handleProviderSelect(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
@@ -107,7 +107,7 @@ func (s *Server) handleProviderSelect(w http.ResponseWriter, r *http.Request) {
 
 // handleProviderAdd creates one provider profile and stores its key.
 func (s *Server) handleProviderAdd(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
@@ -135,7 +135,7 @@ func (s *Server) handleProviderAdd(w http.ResponseWriter, r *http.Request) {
 
 // handleProviderUpdate changes one provider profile.
 func (s *Server) handleProviderUpdate(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
@@ -170,7 +170,7 @@ func (s *Server) handleProviderUpdate(w http.ResponseWriter, r *http.Request) {
 
 // handleProviderRemove deletes one provider profile.
 func (s *Server) handleProviderRemove(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
@@ -194,7 +194,7 @@ func (s *Server) handleProviderRemove(w http.ResponseWriter, r *http.Request) {
 
 // handleProviderTest sends one completion through one provider.
 func (s *Server) handleProviderTest(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}
@@ -261,7 +261,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 // It lets the add-provider form load models before the profile exists. The
 // request is local-only and the key is used only for this call.
 func (s *Server) handleProviderModels(w http.ResponseWriter, r *http.Request) {
-	if !localRequest(r) {
+	if !s.localRequest(r) {
 		writeJSON(w, map[string]string{"status": "forbidden"}, http.StatusForbidden)
 		return
 	}

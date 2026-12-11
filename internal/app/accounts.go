@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Fridmak/maillens/internal/config"
@@ -21,6 +22,10 @@ import (
 )
 
 // accountRuntime owns the files and services of one mailbox.
+//
+// mu serializes digest runs and read marks of this mailbox: both rewrite
+// digest.json, and a run holding a stale snapshot must never overwrite a
+// mark that landed meanwhile (or the other way around).
 type accountRuntime struct {
 	id       string
 	paths    digest.Paths
@@ -29,6 +34,19 @@ type accountRuntime struct {
 	dbPath   string
 	lockPath string
 	runState *runstate.Store
+	mu       sync.Mutex
+}
+
+// tryLock takes the account serialization lock without waiting.
+//
+// Runs can take minutes against IMAP and the model, so both runs and marks
+// report contention as busy instead of queueing behind each other. The
+// returned function releases the lock.
+func (r *accountRuntime) tryLock() (func(), bool) {
+	if !r.mu.TryLock() {
+		return nil, false
+	}
+	return r.mu.Unlock, true
 }
 
 // openAccount creates the data files and services of one mailbox.
