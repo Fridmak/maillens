@@ -2,8 +2,8 @@
 
 [![CI](https://github.com/Fridmak/maillens/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Fridmak/maillens/actions/workflows/ci.yml)
 [![Android APK](https://github.com/Fridmak/maillens/actions/workflows/android.yml/badge.svg?branch=main)](https://github.com/Fridmak/maillens/actions/workflows/android.yml)
-[![Release](https://img.shields.io/badge/release-2.0.6-blue)](https://github.com/Fridmak/maillens/releases)
-[![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Release](https://img.shields.io/badge/release-2.1.0-blue)](https://github.com/Fridmak/maillens/releases)
+[![Go](https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go&logoColor=white)](go.mod)
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Android%20%7C%20Linux-informational)](#установка)
 
 Локальный дайджест Gmail: читает непрочитанные письма по IMAP, разбирает их через
@@ -14,6 +14,8 @@ MailLens.
 - **Windows** — отдельное окно Edge/Chrome, PWA, уведомления и автозапуск.
 - **Android** — автономный APK с foreground-службой и фоновым сбором.
 - **Linux** — сервер и веб-интерфейс; уведомления и автозапуск пока только Windows.
+
+Статья на Хабре: [«Надоело пропускать важные письма? — MailLens»](https://habr.com/ru/articles/1120578/).
 
 ## Содержание
 
